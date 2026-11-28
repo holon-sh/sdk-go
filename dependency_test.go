@@ -41,8 +41,8 @@ func addDependencyChecks(peer, app *mcp.Server) {
 		return &mcp.CallToolResult{StructuredContent: request.Params.Arguments}, nil
 	})
 	dependency := &holon.Dependency{Name: "peer", Tools: map[string]holon.ToolSchema{"contract": {
-		Input:  `{"type":"object","properties":{"id":{"type":"string","minLength":1},"note":{"type":["string","null"]}},"required":["id"],"additionalProperties":false}`,
-		Output: `{"type":"object","properties":{"id":{"type":"string"},"note":{"type":["string","null"]}},"required":["id"],"additionalProperties":false}`,
+		Input:  `{"type":"object","properties":{"id":{"type":"string","minLength":1},"note":{"type":["string","null"]},"call":{"type":"object"}},"required":["id"],"additionalProperties":false}`,
+		Output: `{"type":"object","properties":{"id":{"type":"string"},"note":{"type":["string","null"]},"call":{"type":"object"}},"required":["id"],"additionalProperties":false}`,
 	}}}
 
 	type output struct {
@@ -57,6 +57,10 @@ func addDependencyChecks(peer, app *mcp.Server) {
 				if err != nil || got.ID != "ok" || string(got.Note) != string(note) {
 					return fmt.Errorf("nullable result: %+v %v", got, err)
 				}
+			}
+			call := holon.ToolCall{App: "reports", Name: "send_digest", Arguments: map[string]any{"channel": "C1"}}
+			if got, err := holon.Call[json.RawMessage](ctx, dependency, "contract", map[string]any{"id": "ok", "call": call}); err != nil || !sameJSON(string(got), `{"id":"ok","call":{"app":"reports","name":"send_digest","arguments":{"channel":"C1"}}}`) {
+				return fmt.Errorf("tool call argument arrived as %s: %v", got, err)
 			}
 			before := calls.Load()
 			if _, err := dependency.CallTool(ctx, &mcp.CallToolParams{Name: "contract", Arguments: map[string]any{}}); err == nil {
