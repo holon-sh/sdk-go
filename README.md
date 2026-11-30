@@ -15,9 +15,9 @@ This repository contains the Go runtime for [`holon`](https://github.com/holon-s
 go get github.com/holon-sh/sdk-go@latest
 ```
 
-## Invoking MCP Servers
+## Invoking MCP servers
 
-Declare dependencies under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) beside the server, here the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server:
+List the MCP servers your app uses under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) next to your server. This example uses the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server:
 
 ```json
 {
@@ -43,7 +43,7 @@ holon types generate
 go test ./...
 ```
 
-A wrong tool name or argument is a type error:
+`holon types generate` writes a typed client for each server into your project's `holon` package, so the Go compiler checks your calls. A misspelled tool name or a wrong argument fails to compile:
 
 ```go
 import apps "example.com/foo/holon"
