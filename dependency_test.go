@@ -4,25 +4,43 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"testing"
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func addDependencyChecks(peer, app *mcp.Server) {
+type caller interface {
+	CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error)
+}
+
+var (
+	object     = json.RawMessage(`{"type":"object"}`)
+	dependency = &holon.Dependency{Name: "peer", Tools: []*mcp.Tool{
+		{Name: "contract", InputSchema: json.RawMessage(`{"type":"object","required":["id"]}`),
+			OutputSchema: json.RawMessage(`{"type":["object","null"],"properties":{"id":{"type":"string"}}}`)},
+		{Name: "read", InputSchema: object},
+		{Name: "ship", InputSchema: object, OutputSchema: object},
+		{Name: "work", InputSchema: object},
+	}}
+
+	_ caller = dependency
+)
+
+func TestDependency(t *testing.T) {
 	var calls atomic.Int32
 	replies := map[string]string{
 		"incompatible": `{"structuredContent":{"id":1}}`,
-		"error":        `{"resultType":"complete","isError":true,"content":[{"type":"text","text":"specific failure"}],"_meta":{"trace":"kept"}}`,
-		"input":        `{"resultType":"input_required","requestState":"resume-me","inputRequests":{},"_meta":{"trace":"kept"}}`,
+		"missing":      `{"content":[]}`,
+		"error":        `{"isError":true,"content":[{"type":"text","text":"specific failure"}]}`,
 	}
-	peer.AddTool(&mcp.Tool{Name: "contract", InputSchema: json.RawMessage(`{"type":"object"}`)}, func(_ context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	startPeer(t).AddTool(&mcp.Tool{Name: "contract", InputSchema: object}, func(_ context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		calls.Add(1)
 		var input struct {
 			ID string `json:"id"`
@@ -33,80 +51,43 @@ func addDependencyChecks(peer, app *mcp.Server) {
 		if input.ID == "rpc-error" {
 			return nil, &jsonrpc.Error{Code: -32001, Message: "peer rejected", Data: json.RawMessage(`{"reason":"kept"}`)}
 		}
-		if reply, ok := replies[input.ID]; ok {
-			var result mcp.CallToolResult
-			err := json.Unmarshal([]byte(reply), &result)
-			return &result, err
-		}
-		return &mcp.CallToolResult{StructuredContent: request.Params.Arguments}, nil
+		var result mcp.CallToolResult
+		err := json.Unmarshal([]byte(replies[input.ID]), &result)
+		return &result, err
 	})
-	dependency := &holon.Dependency{Name: "peer", Tools: map[string]holon.ToolSchema{"contract": {
-		Input:  `{"type":"object","properties":{"id":{"type":"string","minLength":1},"note":{"type":["string","null"]},"call":{"type":"object"}},"required":["id"],"additionalProperties":false}`,
-		Output: `{"type":"object","properties":{"id":{"type":"string"},"note":{"type":["string","null"]},"call":{"type":"object"}},"required":["id"],"additionalProperties":false}`,
-	}}}
-
-	type output struct {
-		ID   string          `json:"id"`
-		Note json.RawMessage `json:"note,omitempty"`
+	contract := func(arguments map[string]any) (*mcp.CallToolResult, error) {
+		return dependency.CallTool(t.Context(), &mcp.CallToolParams{Name: "contract", Arguments: arguments})
 	}
-	mcp.AddTool(app, &mcp.Tool{Name: "contracts"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, struct{}, error) {
-		check := func() error {
-			for _, note := range []json.RawMessage{nil, json.RawMessage(`null`), json.RawMessage(`"memo"`)} {
-				input := output{ID: "ok", Note: note}
-				got, err := holon.Call[output](ctx, dependency, "contract", input)
-				if err != nil || got.ID != "ok" || string(got.Note) != string(note) {
-					return fmt.Errorf("nullable result: %+v %v", got, err)
-				}
-			}
-			call := holon.ToolCall{App: "reports", Name: "send_digest", Arguments: map[string]any{"channel": "C1"}}
-			if got, err := holon.Call[json.RawMessage](ctx, dependency, "contract", map[string]any{"id": "ok", "call": call}); err != nil || !sameJSON(string(got), `{"id":"ok","call":{"app":"reports","name":"send_digest","arguments":{"channel":"C1"}}}`) {
-				return fmt.Errorf("tool call argument arrived as %s: %v", got, err)
-			}
-			before := calls.Load()
-			if _, err := dependency.CallTool(ctx, &mcp.CallToolParams{Name: "contract", Arguments: map[string]any{}}); err == nil {
-				return fmt.Errorf("invalid arguments accepted: %v", err)
-			}
-			if calls.Load() != before {
-				return errors.New("invalid arguments contacted peer")
-			}
-			_, err := dependency.CallTool(ctx, &mcp.CallToolParams{Name: "contract", Arguments: map[string]any{"id": "rpc-error"}})
-			var rpcError *jsonrpc.Error
-			if !errors.As(err, &rpcError) || rpcError.Code != -32001 || string(rpcError.Data) != `{"reason":"kept"}` {
-				return fmt.Errorf("lost JSON-RPC error: %v", err)
-			}
-			if _, err := dependency.CallTool(ctx, &mcp.CallToolParams{Name: "contract", Arguments: map[string]any{"id": "incompatible"}}); err == nil {
-				return fmt.Errorf("incompatible result accepted: %v", err)
-			}
-			for mode, code := range map[string]string{"error": "tool_error", "input": "input_required"} {
-				_, err := holon.Call[output](ctx, dependency, "contract", map[string]any{"id": mode})
-				var failure *holon.ToolCallError
-				var want mcp.CallToolResult
-				if err := json.Unmarshal([]byte(replies[mode]), &want); err != nil {
-					return err
-				}
-				want.Meta[mcp.MetaKeyServerInfo] = map[string]any{"name": "peer", "version": "1"}
-				if !errors.As(err, &failure) || failure.App != "peer" || failure.Tool != "contract" || failure.Code != code || !reflect.DeepEqual(failure.Result, &want) {
-					return fmt.Errorf("lost MCP result: %v", err)
-				}
-				raw, err := dependency.CallTool(ctx, &mcp.CallToolParams{Name: "contract", Arguments: map[string]any{"id": mode}})
-				if err != nil || !reflect.DeepEqual(raw, &want) {
-					return fmt.Errorf("raw response: %v", err)
-				}
-			}
-			return nil
+	prepared, _ := json.Marshal(dependency.Prepare(func(client struct{ Caller caller }, ctx context.Context, id string) (*mcp.CallToolResult, error) {
+		return client.Caller.CallTool(ctx, &mcp.CallToolParams{Name: "contract", Arguments: map[string]any{"id": id}})
+	}, "later"))
+	if !sameJSON(string(prepared), `{"app":"peer","name":"contract","arguments":{"id":"later"}}`) {
+		t.Errorf("prepared call: %s", prepared)
+	}
+	if _, err := contract(map[string]any{}); err == nil {
+		t.Error("invalid arguments accepted")
+	}
+	if calls.Load() != 0 {
+		t.Error("a prepared call or invalid arguments contacted the peer")
+	}
+	for _, id := range []string{"incompatible", "missing"} {
+		if _, err := contract(map[string]any{"id": id}); err == nil {
+			t.Errorf("%s result accepted", id)
 		}
-		return nil, struct{}{}, errors.Join(check(), checkElicitation(ctx))
-	})
-	addAskingTool(peer)
+	}
+	if result, err := contract(map[string]any{"id": "error"}); err != nil || !result.IsError || !reflect.DeepEqual(result.Content, []mcp.Content{&mcp.TextContent{Text: "specific failure"}}) {
+		t.Errorf("error result: %+v, %v", result, err)
+	}
+	_, err := contract(map[string]any{"id": "rpc-error"})
+	if rpcError, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcError.Code != -32001 || string(rpcError.Data) != `{"reason":"kept"}` {
+		t.Errorf("JSON-RPC error: %v", err)
+	}
+	if calls.Load() != 4 {
+		t.Errorf("four calls reached the peer %d times", calls.Load())
+	}
 }
 
-type shipment struct {
-	Action string `json:"action"`
-	Size   string `json:"size,omitempty"`
-}
-
-// addAskingTool adds a tool that, like a real server, rejects a client that doesn't declare it can be asked.
-func addAskingTool(peer *mcp.Server) {
+func TestElicitation(t *testing.T) {
 	questions := map[string]mcp.InputRequestMap{
 		"form":    {"size": &mcp.ElicitParams{Message: "Which size?"}},
 		"url":     {"size": &mcp.ElicitParams{Message: "Pick a size.", URL: "https://sizes.example/pick", ElicitationID: "pick"}},
@@ -114,7 +95,7 @@ func addAskingTool(peer *mcp.Server) {
 		"endless": {"size": &mcp.ElicitParams{Message: "Again?"}},
 		"busy":    {},
 	}
-	mcp.AddTool(peer, &mcp.Tool{Name: "ship"}, func(_ context.Context, request *mcp.CallToolRequest, input struct {
+	mcp.AddTool(startPeer(t), &mcp.Tool{Name: "ship"}, func(_ context.Context, request *mcp.CallToolRequest, input struct {
 		Ask string `json:"ask"`
 	}) (*mcp.CallToolResult, any, error) {
 		capabilities := request.ClientCapabilities()
@@ -124,78 +105,64 @@ func addAskingTool(peer *mcp.Server) {
 		if request.Params.RequestState == "" || input.Ask == "endless" {
 			return &mcp.CallToolResult{InputRequests: questions[input.Ask], RequestState: "asked"}, nil, nil
 		}
-		responses := request.Params.InputResponses
-		if len(responses) != len(questions[input.Ask]) {
-			return nil, nil, errors.New("a question went unanswered")
-		}
-		answer, ok := responses["size"].(*mcp.ElicitResult)
-		if !ok {
-			return nil, shipment{Action: "retried"}, nil
-		}
-		size, _ := answer.Content["size"].(string)
-		return nil, shipment{Action: answer.Action, Size: size}, nil
+		answers := mcp.InputResponseMap{}
+		maps.Copy(answers, request.Params.InputResponses)
+		return nil, answers, nil
 	})
-}
-
-func checkElicitation(ctx context.Context) error {
-	dependency := &holon.Dependency{Name: "peer", Tools: map[string]holon.ToolSchema{"ship": {Input: `{"type":"object"}`}}}
-	ship := func(ask string, elicit ...holon.ElicitHandler) (shipment, error) {
-		return holon.Call[shipment](ctx, dependency, "ship", map[string]any{"ask": ask}, elicit...)
+	var asked []string
+	answering := func(answer *mcp.ElicitResult, err error) *holon.Dependency {
+		return &holon.Dependency{Name: "peer", Tools: dependency.Tools, Elicit: func(_ context.Context, question *mcp.ElicitParams) (*mcp.ElicitResult, error) {
+			asked = append(asked, strings.TrimSpace(question.Message+" "+question.URL))
+			return answer, err
+		}}
+	}
+	ship := func(d *holon.Dependency, ask string) (*mcp.CallToolResult, error) {
+		return d.CallTool(t.Context(), &mcp.CallToolParams{Name: "ship", Arguments: map[string]any{"ask": ask}})
 	}
 	accepted := &mcp.ElicitResult{Action: "accept", Content: map[string]any{"size": "M"}}
-	var asked []string
-	reply := func(result *mcp.ElicitResult) holon.ElicitHandler {
-		return func(_ context.Context, question *mcp.ElicitParams) (*mcp.ElicitResult, error) {
-			asked = append(asked, strings.TrimSpace(question.Mode+" "+question.Message+" "+question.URL))
-			return result, nil
-		}
-	}
-
 	for _, test := range []struct {
-		ask   string
-		reply *mcp.ElicitResult
-		want  shipment
-		asked []string
+		ask    string
+		answer *mcp.ElicitResult
+		want   string
+		asked  []string
 	}{
-		{"form", accepted, shipment{"accept", "M"}, []string{"form Which size?"}},
-		{"form", &mcp.ElicitResult{Action: "decline"}, shipment{Action: "decline"}, []string{"form Which size?"}},
-		{"url", &mcp.ElicitResult{Action: "accept"}, shipment{Action: "accept"}, []string{"url Pick a size. https://sizes.example/pick"}},
-		{"several", accepted, shipment{"accept", "M"}, []string{"form First?", "form Second?"}},
-		{"busy", accepted, shipment{Action: "retried"}, nil},
+		{"form", accepted, `{"size":{"action":"accept","content":{"size":"M"}}}`, []string{"Which size?"}},
+		{"form", &mcp.ElicitResult{Action: "decline"}, `{"size":{"action":"decline"}}`, []string{"Which size?"}},
+		{"url", &mcp.ElicitResult{Action: "accept"}, `{"size":{"action":"accept"}}`, []string{"Pick a size. https://sizes.example/pick"}},
+		{"several", &mcp.ElicitResult{Action: "cancel"}, `{"size":{"action":"cancel"},"color":{"action":"cancel"}}`, []string{"First?", "Second?"}},
+		{"busy", accepted, `{}`, nil},
 	} {
 		asked = nil
-		got, err := ship(test.ask, reply(test.reply))
+		_, got := describe(ship(answering(test.answer, nil), test.ask))
 		slices.Sort(asked)
-		if err != nil || got != test.want || !slices.Equal(asked, test.asked) {
-			return fmt.Errorf("answering %s with %s: %+v, asked %q, %v", test.ask, test.reply.Action, got, asked, err)
+		if !sameJSON(got, test.want) || !slices.Equal(asked, test.asked) {
+			t.Errorf("answering %s with %s: %s, asked %q", test.ask, test.answer.Action, got, asked)
 		}
 	}
 
-	// A nil handler is no handler, so the question reaches the caller, who answers later.
-	var failure *holon.ToolCallError
-	if _, err := ship("form", nil); !errors.As(err, &failure) {
-		return fmt.Errorf("deferring: %v", err)
+	deferred, err := ship(dependency, "form")
+	if err != nil || !deferred.NeedsInput() {
+		t.Fatalf("deferring: %+v, %v", deferred, err)
 	}
-	result, err := dependency.CallTool(ctx, &mcp.CallToolParams{
-		Name: "ship", Arguments: map[string]any{"ask": "form"}, InputResponses: mcp.InputResponseMap{"size": accepted}, RequestState: failure.Result.RequestState,
-	})
-	if err != nil || !reflect.DeepEqual(result.StructuredContent, map[string]any{"action": "accept", "size": "M"}) {
-		return fmt.Errorf("answering later: %+v, %v", result, err)
+	params := &mcp.CallToolParams{
+		Name: "ship", Arguments: map[string]any{"ask": "form"}, InputResponses: mcp.InputResponseMap{"size": accepted}, RequestState: deferred.RequestState,
+	}
+	if _, got := describe(dependency.CallTool(t.Context(), params)); !sameJSON(got, `{"size":{"action":"accept","content":{"size":"M"}}}`) {
+		t.Errorf("answering later: %s", got)
 	}
 
 	asked = nil
-	if _, err := ship("endless", reply(accepted)); !errors.As(err, &failure) || len(asked) < 2 {
-		return fmt.Errorf("answer limit: %d answers, %v", len(asked), err)
+	if result, err := ship(answering(accepted, nil), "endless"); err != nil || !result.NeedsInput() || len(asked) < 2 {
+		t.Errorf("answer limit: %d answers, %+v, %v", len(asked), result, err)
 	}
 
 	unavailable := errors.New("no one to ask")
-	if _, err := ship("form", func(context.Context, *mcp.ElicitParams) (*mcp.ElicitResult, error) { return nil, unavailable }); !errors.Is(err, unavailable) {
-		return fmt.Errorf("handler error: %v", err)
+	if _, err := ship(answering(nil, unavailable), "form"); !errors.Is(err, unavailable) {
+		t.Errorf("handler error: %v", err)
 	}
 
-	params := &mcp.CallToolParams{Name: "ship", Arguments: map[string]any{"ask": "form"}}
-	if _, err := dependency.CallTool(ctx, params, reply(accepted)); err != nil || params.RequestState != "" || params.InputResponses != nil {
-		return fmt.Errorf("caller's parameters changed: %+v, %v", params, err)
+	params = &mcp.CallToolParams{Name: "ship", Arguments: map[string]any{"ask": "form"}}
+	if _, err := answering(accepted, nil).CallTool(t.Context(), params); err != nil || params.RequestState != "" || params.InputResponses != nil {
+		t.Errorf("caller's parameters changed: %+v, %v", params, err)
 	}
-	return nil
 }

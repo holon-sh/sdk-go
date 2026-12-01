@@ -43,20 +43,26 @@ holon types generate
 go test ./...
 ```
 
-`holon types generate` writes a typed client for each server into your project's `holon` package, so the Go compiler checks your calls. A misspelled tool name or a wrong argument fails to compile:
+`holon types generate` writes a package with a typed client for each server into your project's `holon` directory. Bind a client to its server with a `holon.Dependency`, and the Go compiler checks your calls. A misspelled tool name or a wrong argument fails to compile:
 
 ```go
-import apps "example.com/foo/holon"
+import (
+	holon "github.com/holon-sh/sdk-go"
+
+	"example.com/foo/holon/huggingface"
+)
+
+hub := huggingface.Client{Caller: &holon.Dependency{Name: "huggingface", Tools: huggingface.Tools}}
 
 query, limit := "llama", "3"
 
-apps.Huggingface.HubRepoSearch(ctx, apps.HuggingfaceHubRepoSearchInput{Query: &query})
+hub.HubRepoSearch(ctx, huggingface.HubRepoSearchInput{Query: &query})
 
-apps.Huggingface.HubRepoSearch(ctx, apps.HuggingfaceHubRepoSearchInput{Limit: &limit})
+hub.HubRepoSearch(ctx, huggingface.HubRepoSearchInput{Limit: &limit})
 // cannot use &limit (value of type *string) as *"encoding/json".Number value in struct literal
 
-apps.Huggingface.HubSearch(ctx, apps.HuggingfaceHubRepoSearchInput{Query: &query})
-// apps.Huggingface.HubSearch undefined (type "example.com/foo/holon"._Huggingface has no field or method HubSearch)
+hub.HubSearch(ctx, huggingface.HubRepoSearchInput{Query: &query})
+// hub.HubSearch undefined (type huggingface.Client has no field or method HubSearch)
 ```
 
 ## Community

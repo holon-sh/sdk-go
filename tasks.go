@@ -93,27 +93,18 @@ func (FailedTask) detailed()        {}
 func (CancelledTask) detailed()     {}
 
 // https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks#capability-negotiation
-func (d *Dependency) StartTask(ctx context.Context, params *mcp.CallToolParams, elicit ...ElicitHandler) (Started, error) {
-	tool, err := d.tool(params)
-	if err != nil {
-		return nil, err
-	}
+func (d *Dependency) StartTask(ctx context.Context, params *mcp.CallToolParams) (Started, error) {
 	var created *Task
-	client, err := Connect(ctx, d.Name, tasks, WithTransport(func(next http.RoundTripper) http.RoundTripper {
+	tool, result, err := d.send(ctx, *params, tasks, WithTransport(func(next http.RoundTripper) http.RoundTripper {
 		return creating{next, &created}
 	}))
-	if err != nil {
-		return nil, err
-	}
-	defer client.Close()
-	result, err := send(ctx, client, *params, elicit)
 	if err != nil {
 		return nil, err
 	}
 	if created != nil {
 		return Created{*created}, nil
 	}
-	if err := d.output(params.Name, tool, result); err != nil {
+	if err := d.output(tool, result); err != nil {
 		return nil, err
 	}
 	return Answered{result}, nil

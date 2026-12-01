@@ -131,7 +131,6 @@ func TestTasks(t *testing.T) {
 		"cancelled": taskJSON("cancelled", "cancelled", ""),
 	}
 	received := startTaskPeer(t, created, tasks)
-	worker := &holon.Dependency{Name: "peer", Tools: map[string]holon.ToolSchema{"work": {Input: `{"type":"object"}`}}}
 	work := func(direct, json bool) *mcp.CallToolParams {
 		return &mcp.CallToolParams{Name: "work", Arguments: map[string]any{"direct": direct, "json": json}}
 	}
@@ -145,62 +144,62 @@ func TestTasks(t *testing.T) {
 	}{
 		{
 			name: "an ordinary call to a server of tasks", kind: "*mcp.CallToolResult", json: `{"answer":"direct"}`,
-			call:     func(ctx context.Context) (any, error) { return worker.CallTool(ctx, work(false, false)) },
+			call:     func(ctx context.Context) (any, error) { return dependency.CallTool(ctx, work(false, false)) },
 			received: []string{"tools/call work declared=false"},
 		},
 		{
 			name: "a task", kind: "holon.Created", json: created,
-			call:     func(ctx context.Context) (any, error) { return worker.StartTask(ctx, work(false, false)) },
+			call:     func(ctx context.Context) (any, error) { return dependency.StartTask(ctx, work(false, false)) },
 			received: []string{"tools/call work declared=true"},
 		},
 		{
 			name: "a task in a JSON response", kind: "holon.Created", json: created,
-			call:     func(ctx context.Context) (any, error) { return worker.StartTask(ctx, work(false, true)) },
+			call:     func(ctx context.Context) (any, error) { return dependency.StartTask(ctx, work(false, true)) },
 			received: []string{"tools/call work declared=true"},
 		},
 		{
 			name: "a direct answer to a call that may become a task", kind: "holon.Answered", json: `{"answer":"direct"}`,
-			call:     func(ctx context.Context) (any, error) { return worker.StartTask(ctx, work(true, false)) },
+			call:     func(ctx context.Context) (any, error) { return dependency.StartTask(ctx, work(true, false)) },
 			received: []string{"tools/call work declared=true"},
 		},
 		{
 			name: "a working task", kind: "holon.WorkingTask", json: tasks["working"],
-			call:     func(ctx context.Context) (any, error) { return worker.GetTask(ctx, "working") },
+			call:     func(ctx context.Context) (any, error) { return dependency.GetTask(ctx, "working") },
 			received: []string{"tasks/get working declared=true"},
 		},
 		{
 			name: "a task that asks", kind: "holon.InputRequiredTask", json: tasks["asking"],
-			call:     func(ctx context.Context) (any, error) { return worker.GetTask(ctx, "asking") },
+			call:     func(ctx context.Context) (any, error) { return dependency.GetTask(ctx, "asking") },
 			received: []string{"tasks/get asking declared=true"},
 		},
 		{
 			name: "a completed task", kind: "holon.CompletedTask", json: tasks["completed"],
-			call:     func(ctx context.Context) (any, error) { return worker.GetTask(ctx, "completed") },
+			call:     func(ctx context.Context) (any, error) { return dependency.GetTask(ctx, "completed") },
 			received: []string{"tasks/get completed declared=true"},
 		},
 		{
 			name: "a failed task", kind: "holon.FailedTask", json: tasks["failed"],
-			call:     func(ctx context.Context) (any, error) { return worker.GetTask(ctx, "failed") },
+			call:     func(ctx context.Context) (any, error) { return dependency.GetTask(ctx, "failed") },
 			received: []string{"tasks/get failed declared=true"},
 		},
 		{
 			name: "a cancelled task", kind: "holon.CancelledTask", json: tasks["cancelled"],
-			call:     func(ctx context.Context) (any, error) { return worker.GetTask(ctx, "cancelled") },
+			call:     func(ctx context.Context) (any, error) { return dependency.GetTask(ctx, "cancelled") },
 			received: []string{"tasks/get cancelled declared=true"},
 		},
 		{
 			name: "an answer to a task's question", kind: "<nil>", json: "null",
-			call:     func(ctx context.Context) (any, error) { return nil, worker.UpdateTask(ctx, "asking", answer) },
+			call:     func(ctx context.Context) (any, error) { return nil, dependency.UpdateTask(ctx, "asking", answer) },
 			received: []string{`tasks/update asking declared=true {"size":{"action":"accept","content":{"size":"M"}}}`},
 		},
 		{
 			name: "a cancelled call", kind: "<nil>", json: "null",
-			call:     func(ctx context.Context) (any, error) { return nil, worker.CancelTask(ctx, "working") },
+			call:     func(ctx context.Context) (any, error) { return nil, dependency.CancelTask(ctx, "working") },
 			received: []string{"tasks/cancel working declared=true"},
 		},
 		{
 			name: "an unknown task", kind: "error", json: `{"code":-32602,"message":"Task not found"}`,
-			call:     func(ctx context.Context) (any, error) { return worker.GetTask(ctx, "unknown") },
+			call:     func(ctx context.Context) (any, error) { return dependency.GetTask(ctx, "unknown") },
 			received: []string{"tasks/get unknown declared=true"},
 		},
 	} {
