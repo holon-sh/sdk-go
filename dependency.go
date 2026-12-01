@@ -4,31 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-type ToolSchema struct {
-	Input, Output string
-}
-
 type Dependency struct {
-	Name  string
-	Tools map[string]ToolSchema
+	Name   string
+	Tools  []*mcp.Tool
+	Elicit func(context.Context, *mcp.ElicitParams) (*mcp.ElicitResult, error)
 }
 
-func validate(schema string, value any) error {
-	encoded, err := json.Marshal(value)
+func validate(schema, value any) error {
+	document, err := jsonValue(schema)
 	if err != nil {
 		return err
 	}
-	document, err := jsonschema.UnmarshalJSON(strings.NewReader(schema))
+	instance, err := jsonValue(value)
 	if err != nil {
 		return err
 	}
@@ -41,110 +36,77 @@ func validate(schema string, value any) error {
 	if err != nil {
 		return err
 	}
-	decoded, _ := jsonschema.UnmarshalJSON(bytes.NewReader(encoded))
-	return compiled.Validate(decoded)
+	return compiled.Validate(instance)
 }
 
-// ElicitHandler answers a server's question during one tool call.
-type ElicitHandler func(context.Context, *mcp.ElicitParams) (*mcp.ElicitResult, error)
+func jsonValue(value any) (any, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return jsonschema.UnmarshalJSON(bytes.NewReader(encoded))
+}
 
-func send(ctx context.Context, client *mcp.ClientSession, params mcp.CallToolParams, elicit []ElicitHandler) (*mcp.CallToolResult, error) {
+func (d *Dependency) CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	tool, result, err := d.send(ctx, *params)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.output(tool, result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (d *Dependency) send(ctx context.Context, params mcp.CallToolParams, opts ...ConnectOption) (*mcp.Tool, *mcp.CallToolResult, error) {
+	tool, err := d.tool(params)
+	if err != nil {
+		return nil, nil, err
+	}
+	client, err := Connect(ctx, d.Name, opts...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer client.Close()
 	for round := 0; ; round++ {
 		result, err := client.CallTool(ctx, &params)
 		// A server may keep asking, so answering stops after ten rounds and the last question reaches the caller.
-		if err != nil || !result.NeedsInput() || len(elicit) == 0 || elicit[0] == nil || round == 10 {
-			return result, err
+		if err != nil || !result.NeedsInput() || d.Elicit == nil || round == 10 {
+			return tool, result, err
 		}
 		params.RequestState = result.RequestState
 		params.InputResponses = mcp.InputResponseMap{}
 		for _, key := range slices.Sorted(maps.Keys(result.InputRequests)) {
 			if question, ok := result.InputRequests[key].(*mcp.ElicitParams); ok {
-				if params.InputResponses[key], err = elicit[0](ctx, question); err != nil {
-					return nil, err
+				if params.InputResponses[key], err = d.Elicit(ctx, question); err != nil {
+					return nil, nil, err
 				}
 			}
 		}
 	}
 }
 
-func (d *Dependency) CallTool(ctx context.Context, params *mcp.CallToolParams, elicit ...ElicitHandler) (*mcp.CallToolResult, error) {
-	tool, err := d.tool(params)
-	if err != nil {
-		return nil, err
+func (d *Dependency) tool(params mcp.CallToolParams) (*mcp.Tool, error) {
+	index := slices.IndexFunc(d.Tools, func(tool *mcp.Tool) bool { return tool.Name == params.Name })
+	if index < 0 {
+		return nil, fmt.Errorf("unknown tool %s.%s", d.Name, params.Name)
 	}
-	client, err := Connect(ctx, d.Name)
-	if err != nil {
-		return nil, err
-	}
-	defer client.Close()
-	result, err := send(ctx, client, *params, elicit)
-	if err != nil {
-		return nil, err
-	}
-	if err := d.output(params.Name, tool, result); err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-func (d *Dependency) tool(params *mcp.CallToolParams) (ToolSchema, error) {
-	if params == nil {
-		return ToolSchema{}, errors.New("tool parameters are required")
-	}
-	tool, ok := d.Tools[params.Name]
-	if !ok {
-		return ToolSchema{}, fmt.Errorf("unknown tool %s.%s", d.Name, params.Name)
-	}
-	if err := validate(tool.Input, params.Arguments); err != nil {
-		return ToolSchema{}, fmt.Errorf("arguments for %s.%s: %w", d.Name, params.Name, err)
+	tool := d.Tools[index]
+	if err := validate(tool.InputSchema, params.Arguments); err != nil {
+		return nil, fmt.Errorf("arguments for %s.%s: %w", d.Name, tool.Name, err)
 	}
 	return tool, nil
 }
 
-func (d *Dependency) output(name string, tool ToolSchema, result *mcp.CallToolResult) error {
-	if result.IsError || result.NeedsInput() || len(tool.Output) == 0 {
+func (d *Dependency) output(tool *mcp.Tool, result *mcp.CallToolResult) error {
+	if result.IsError || result.NeedsInput() || tool.OutputSchema == nil {
 		return nil
 	}
 	if result.StructuredContent == nil {
-		return fmt.Errorf("no structured output from %s.%s", d.Name, name)
+		return fmt.Errorf("no structured output from %s.%s", d.Name, tool.Name)
 	}
-	if err := validate(tool.Output, result.StructuredContent); err != nil {
-		return fmt.Errorf("structured output from %s.%s: %w", d.Name, name, err)
+	if err := validate(tool.OutputSchema, result.StructuredContent); err != nil {
+		return fmt.Errorf("structured output from %s.%s: %w", d.Name, tool.Name, err)
 	}
 	return nil
-}
-
-type ToolCallError struct {
-	App    string
-	Tool   string
-	Code   string
-	Result *mcp.CallToolResult
-}
-
-func (e *ToolCallError) Error() string {
-	message := fmt.Sprintf("%s.%s: %s", e.App, e.Tool, e.Code)
-	for _, key := range slices.Sorted(maps.Keys(e.Result.InputRequests)) {
-		if question, ok := e.Result.InputRequests[key].(*mcp.ElicitParams); ok {
-			message = strings.TrimSpace(message + ": " + question.Message + " " + question.URL)
-		}
-	}
-	return message
-}
-
-func Call[Output any](ctx context.Context, dependency *Dependency, name string, input any, elicit ...ElicitHandler) (Output, error) {
-	var output Output
-	result, err := dependency.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: input}, elicit...)
-	if err != nil {
-		return output, err
-	}
-	if result.IsError || result.NeedsInput() {
-		code := "tool_error"
-		if result.NeedsInput() {
-			code = "input_required"
-		}
-		return output, &ToolCallError{App: dependency.Name, Tool: name, Code: code, Result: result}
-	}
-	data, _ := json.Marshal(result.StructuredContent)
-	err = json.Unmarshal(data, &output)
-	return output, err
 }
