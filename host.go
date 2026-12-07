@@ -226,7 +226,7 @@ func frontend(w http.ResponseWriter, r *http.Request, directory string) {
 			reference = strings.TrimPrefix(last+"/index.md", "/")
 		}
 		w.Header().Set("Vary", "Accept")
-		w.Header().Set("Link", "<"+reference+`>; rel="alternate"; type="text/markdown"`)
+		w.Header().Set("Link", "<./"+reference+`>; rel="alternate"; type="text/markdown"`)
 		if prefersMarkdown(r.Header.Values("Accept")) {
 			twin := r.URL.Path + ".md"
 			if file.index {
@@ -235,10 +235,12 @@ func frontend(w http.ResponseWriter, r *http.Request, directory string) {
 			w.Header().Del("Link")
 			if own, found := page(directory, twin); found {
 				defer own.file.Close()
-				if contents, read := readAll(w, own.file); read {
-					writeMarkdown(w, http.StatusOK, markdownType, string(contents))
+				if !own.index {
+					if contents, read := readAll(w, own.file); read {
+						writeMarkdown(w, http.StatusOK, markdownType, string(contents))
+					}
+					return
 				}
-				return
 			}
 			if contents, read := readAll(w, file.file); read {
 				writeMarkdown(w, http.StatusOK, convertedType, toMarkdown(contents))

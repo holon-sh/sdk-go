@@ -204,7 +204,9 @@ func text(n *html.Node) string {
 	}
 	var out strings.Builder
 	for _, child := range children(n) {
-		out.WriteString(text(child))
+		if child.Type != html.ElementNode || shown(child) {
+			out.WriteString(text(child))
+		}
 	}
 	return out.String()
 }
@@ -213,8 +215,12 @@ func blocks(n *html.Node) []string {
 	var out []string
 	var inline strings.Builder
 	flush := func() {
-		if paragraph := strings.Join(lines(inline.String()), "\\\n"); paragraph != "" {
-			out = append(out, guard(paragraph))
+		guarded := lines(inline.String())
+		for at, line := range guarded {
+			guarded[at] = guard(line)
+		}
+		if paragraph := strings.Join(guarded, "\\\n"); paragraph != "" {
+			out = append(out, paragraph)
 		}
 		inline.Reset()
 	}
@@ -315,6 +321,12 @@ func inlineOf(n *html.Node, cell bool) string {
 		}
 		return out.String()
 	}
+	piped := func(value string) string {
+		if cell {
+			return strings.ReplaceAll(value, "|", `\|`)
+		}
+		return value
+	}
 	switch n.Data {
 	case "br":
 		return "\n"
@@ -324,16 +336,13 @@ func inlineOf(n *html.Node, cell bool) string {
 		if alt = collapse(alt); alt == "" || !hasSource {
 			return ""
 		}
-		return "![" + escape(alt) + "](" + destination(src) + ")"
+		return "![" + escape(alt) + "](" + piped(destination(src)) + ")"
 	case "code":
 		code := collapse(text(n))
 		if code == "" {
 			return ""
 		}
-		if cell {
-			code = strings.ReplaceAll(code, "|", "\\|")
-		}
-		return span(code)
+		return span(piped(code))
 	case "a":
 		href, hasHref := attribute(n, "href")
 		label := strings.Join(lines(content()), " ")
@@ -347,7 +356,7 @@ func inlineOf(n *html.Node, cell bool) string {
 		if label == "" {
 			return ""
 		}
-		return "[" + label + "](" + destination(href) + ")"
+		return "[" + label + "](" + piped(destination(href)) + ")"
 	}
 	if block(n.Data) {
 		return " " + content() + " "

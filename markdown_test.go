@@ -73,7 +73,7 @@ func TestPageMarkdownConversion(t *testing.T) {
 }
 
 func TestPageMarkdownNegotiation(t *testing.T) {
-	get := servePages(t, map[string]string{"index.html": "<h1>Home</h1>"})
+	get := servePages(t, map[string]string{"index.html": "<h1>Home</h1>", "index.md/index.html": "<h1>Other</h1>"})
 	html := "text/html; charset=utf-8"
 	for _, c := range []struct{ accept, contentType string }{
 		{"text/markdown", markdownType},
@@ -98,9 +98,9 @@ func TestPageMarkdownTwins(t *testing.T) {
 		"data.css":         "text",
 	})
 	for _, c := range []struct{ page, reference, twin, markdown string }{
-		{"/", "<index.md>", "/index.md", "# Home\n"},
-		{"/docs", "<docs/index.md>", "/docs/index.md", "# Docs\n"},
-		{"/about.html", "<about.html.md>", "/about.html.md", "# About\n"},
+		{"/", "<./index.md>", "/index.md", "# Home\n"},
+		{"/docs", "<./docs/index.md>", "/docs/index.md", "# Docs\n"},
+		{"/about.html", "<./about.html.md>", "/about.html.md", "# About\n"},
 	} {
 		if link := get(c.page, "text/html").link; link != c.reference+`; rel="alternate"; type="text/markdown"` {
 			t.Errorf("%s: link %q", c.page, link)
