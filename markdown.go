@@ -91,7 +91,7 @@ func toMarkdown(page []byte) string {
 			}
 		}
 	}
-	root := find(document, named("main"))
+	root := find(document, func(n *html.Node) bool { return n.Data == "main" && rendered(n) })
 	if root == nil {
 		root = find(document, named("body"))
 	}
@@ -187,9 +187,20 @@ func shown(n *html.Node) bool {
 	return !slices.Contains(skipped, n.Data) && !hidden && ariaHidden != "true"
 }
 
+// rendered reports whether an element and every element around it are shown: a page may hold several [main] elements but
+// shows one.
+//
+// [main]: https://html.spec.whatwg.org/multipage/grouping-content.html#the-main-element
+func rendered(n *html.Node) bool {
+	return shown(n) && (n.Parent == nil || n.Parent.Type != html.ElementNode || rendered(n.Parent))
+}
+
 func text(n *html.Node) string {
 	if n.Type == html.TextNode {
 		return n.Data
+	}
+	if n.Type == html.ElementNode && n.Data == "br" {
+		return "\n"
 	}
 	var out strings.Builder
 	for _, child := range children(n) {

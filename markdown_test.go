@@ -78,7 +78,7 @@ func TestPageMarkdownNegotiation(t *testing.T) {
 	for _, c := range []struct{ accept, contentType string }{
 		{"text/markdown", markdownType},
 		{"*/*", html},
-		{"text/markdown, text/html", markdownType},
+		{"text/html, text/markdown", markdownType},
 		{"text/html, text/markdown;q=0.5", html},
 		{"text/markdown;q=0", html},
 	} {
