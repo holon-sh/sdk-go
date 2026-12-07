@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -170,7 +171,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 			case o.frontend != "" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 				frontend(w, r, o.frontend)
 			default:
-				http.NotFound(w, r)
+				missing(w, r, o.frontend)
 			}
 		}),
 	}
@@ -192,35 +193,158 @@ func credentialHeader(name string) bool {
 }
 
 // frontend serves the file at the request's path in directory, or a directory's index.html. Like Holon, it serves
-// nothing hidden, however its dot is encoded, and nothing a symlink leads to outside directory.
+// nothing hidden, however its dot is encoded, and nothing a symlink leads to outside directory. An HTML page names its
+// Markdown twin ([RFC 8288 §3]), and which of the two a request gets depends on its Accept ([RFC 9110 §12.5.5]).
+//
+// [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
+// [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
 func frontend(w http.ResponseWriter, r *http.Request, directory string) {
-	name, err := filepath.Localize(cmp.Or(strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), "/"), "."))
-	if err != nil || strings.Contains("/"+r.URL.Path, "/.") {
-		http.NotFound(w, r)
+	escaped := r.URL.EscapedPath()
+	file, found := page(directory, r.URL.Path)
+	if !found {
+		source, twin := pageFile{}, false
+		if strings.HasSuffix(escaped, ".md") {
+			source, twin = twinned(directory, r.URL.Path)
+		}
+		if !twin {
+			missing(w, r, directory)
+			return
+		}
+		defer source.file.Close()
+		if contents, read := readAll(w, source.file); read {
+			writeMarkdown(w, http.StatusOK, convertedType, toMarkdown(contents))
+		}
 		return
+	}
+	defer file.file.Close()
+	w.Header().Set("Content-Type", fileType(file.name))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if hypertext(file.name) {
+		last := escaped[strings.LastIndex(escaped, "/")+1:]
+		reference := last + ".md"
+		if file.index {
+			reference = strings.TrimPrefix(last+"/index.md", "/")
+		}
+		w.Header().Set("Vary", "Accept")
+		w.Header().Set("Link", "<./"+reference+`>; rel="alternate"; type="text/markdown"`)
+		if prefersMarkdown(r.Header.Values("Accept")) {
+			twin := r.URL.Path + ".md"
+			if file.index {
+				twin = strings.TrimSuffix(r.URL.Path, "/") + "/index.md"
+			}
+			w.Header().Del("Link")
+			if own, found := page(directory, twin); found {
+				defer own.file.Close()
+				if !own.index {
+					if contents, read := readAll(w, own.file); read {
+						writeMarkdown(w, http.StatusOK, markdownType, string(contents))
+					}
+					return
+				}
+			}
+			if contents, read := readAll(w, file.file); read {
+				writeMarkdown(w, http.StatusOK, convertedType, toMarkdown(contents))
+			}
+			return
+		}
+	}
+	http.ServeContent(w, r, file.name, file.info.ModTime(), file.file)
+}
+
+type pageFile struct {
+	file  *os.File
+	info  os.FileInfo
+	name  string
+	index bool
+}
+
+func page(directory, urlPath string) (pageFile, bool) {
+	name, err := filepath.Localize(cmp.Or(strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/"), "."))
+	if err != nil || strings.Contains("/"+urlPath, "/.") {
+		return pageFile{}, false
 	}
 	root, err := os.OpenRoot(directory)
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return pageFile{}, false
 	}
 	defer root.Close()
 	info, err := root.Stat(name)
-	if err == nil && info.IsDir() {
+	index := err == nil && info.IsDir()
+	if index {
 		name = filepath.Join(name, "index.html")
 		info, err = root.Stat(name)
 	}
 	if err != nil || !info.Mode().IsRegular() {
-		http.NotFound(w, r)
-		return
+		return pageFile{}, false
 	}
 	file, err := root.Open(name)
 	if err != nil {
-		http.NotFound(w, r)
+		return pageFile{}, false
+	}
+	return pageFile{file, info, name, index}, true
+}
+
+// fileType is a file's media type by its extension, with .md registered as Markdown's by [RFC 7763 §2].
+//
+// [RFC 7763 §2]: https://www.rfc-editor.org/rfc/rfc7763.html#section-2
+func fileType(name string) string {
+	if filepath.Ext(name) == ".md" {
+		return markdownType
+	}
+	return cmp.Or(mime.TypeByExtension(filepath.Ext(name)), "application/octet-stream")
+}
+
+func hypertext(name string) bool {
+	mediaType, _, _ := mime.ParseMediaType(fileType(name))
+	return mediaType == "text/html"
+}
+
+func twinned(directory, urlPath string) (pageFile, bool) {
+	base := strings.TrimSuffix(urlPath, ".md")
+	index := strings.HasSuffix(base, "/index")
+	if index {
+		base = strings.TrimSuffix(base, "index")
+	}
+	source, found := page(directory, base)
+	if found && (source.index != index || !hypertext(source.name)) {
+		source.file.Close()
+		return pageFile{}, false
+	}
+	return source, found
+}
+
+// missing answers a 404 that explains itself to a request that prefers Markdown ([RFC 9110 §15.5.5]).
+//
+// [RFC 9110 §15.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5
+func missing(w http.ResponseWriter, r *http.Request, directory string) {
+	w.Header().Set("Vary", "Accept")
+	if !prefersMarkdown(r.Header.Values("Accept")) {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	defer file.Close()
-	w.Header().Set("Content-Type", cmp.Or(mime.TypeByExtension(filepath.Ext(name)), "application/octet-stream"))
+	next := ""
+	if home, found := page(directory, "/"); found {
+		home.file.Close()
+		up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
+		next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
+	}
+	writeMarkdown(w, http.StatusNotFound, convertedType, "# Not found\n\nThere is no page at this address."+next+"\n")
+}
+
+// readAll reads a page's file, or answers 500 when it cannot ([RFC 9110 §15.6.1]).
+//
+// [RFC 9110 §15.6.1]: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6.1
+func readAll(w http.ResponseWriter, file *os.File) ([]byte, bool) {
+	contents, err := io.ReadAll(file)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+	return contents, err == nil
+}
+
+func writeMarkdown(w http.ResponseWriter, status int, contentType, body string) {
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, name, info.ModTime(), file)
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, body)
 }
