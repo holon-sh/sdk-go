@@ -212,7 +212,7 @@ func frontend(w http.ResponseWriter, r *http.Request, directory string) {
 		}
 		defer source.file.Close()
 		if contents, read := readAll(w, source.file); read {
-			writeMarkdown(w, http.StatusOK, convertedType, toMarkdown(contents))
+			writeMarkdown(w, http.StatusOK, toMarkdown(contents))
 		}
 		return
 	}
@@ -237,13 +237,13 @@ func frontend(w http.ResponseWriter, r *http.Request, directory string) {
 				defer own.file.Close()
 				if !own.index {
 					if contents, read := readAll(w, own.file); read {
-						writeMarkdown(w, http.StatusOK, markdownType, string(contents))
+						writeMarkdown(w, http.StatusOK, string(contents))
 					}
 					return
 				}
 			}
 			if contents, read := readAll(w, file.file); read {
-				writeMarkdown(w, http.StatusOK, convertedType, toMarkdown(contents))
+				writeMarkdown(w, http.StatusOK, toMarkdown(contents))
 			}
 			return
 		}
@@ -328,7 +328,7 @@ func missing(w http.ResponseWriter, r *http.Request, directory string) {
 		up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
 		next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
 	}
-	writeMarkdown(w, http.StatusNotFound, convertedType, "# Not found\n\nThere is no page at this address."+next+"\n")
+	writeMarkdown(w, http.StatusNotFound, "# Not found\n\nThere is no page at this address."+next+"\n")
 }
 
 // readAll reads a page's file, or answers 500 when it cannot ([RFC 9110 §15.6.1]).
@@ -342,8 +342,8 @@ func readAll(w http.ResponseWriter, file *os.File) ([]byte, bool) {
 	return contents, err == nil
 }
 
-func writeMarkdown(w http.ResponseWriter, status int, contentType, body string) {
-	w.Header().Set("Content-Type", contentType)
+func writeMarkdown(w http.ResponseWriter, status int, body string) {
+	w.Header().Set("Content-Type", markdownType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_, _ = io.WriteString(w, body)

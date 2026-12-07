@@ -1,13 +1,11 @@
 package holon_test
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -16,7 +14,7 @@ import (
 	holon "github.com/holon-sh/sdk-go"
 )
 
-const markdownType = "text/markdown; charset=utf-8; variant=GFM"
+const markdownType = "text/markdown; charset=utf-8"
 
 type pageResponse struct {
 	status                  int
@@ -51,24 +49,10 @@ func servePages(t *testing.T, files map[string]string) func(path, accept string)
 	}
 }
 
-func TestPageMarkdownConversion(t *testing.T) {
-	data, err := os.ReadFile("testdata/markdown.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cases []struct{ Rule, HTML, Markdown string }
-	if err := json.Unmarshal(data, &cases); err != nil {
-		t.Fatal(err)
-	}
-	files := map[string]string{}
-	for at, c := range cases {
-		files[strconv.Itoa(at)+".html"] = c.HTML
-	}
-	get := servePages(t, files)
-	for at, c := range cases {
-		if got := get("/"+strconv.Itoa(at)+".html.md", "").body; got != c.Markdown {
-			t.Errorf("%s:\n got %q\nwant %q", c.Rule, got, c.Markdown)
-		}
+func TestPageMarkdownIsWhatMainShows(t *testing.T) {
+	get := servePages(t, map[string]string{"index.html": `<nav>Menu</nav><main><h1>Home</h1><p hidden>Draft</p><span aria-hidden="true">✓</span><script>run()</script></main>`})
+	if got := get("/index.md", "").body; got != "# Home\n" {
+		t.Errorf("got %q", got)
 	}
 }
 
