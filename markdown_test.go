@@ -22,7 +22,7 @@ type pageResponse struct {
 	body                    string
 }
 
-func servePages(t *testing.T, files map[string]string) func(path, accept string) pageResponse {
+func servePage(t *testing.T, files map[string]string) string {
 	t.Helper()
 	root := t.TempDir()
 	for name, content := range files {
@@ -32,6 +32,12 @@ func servePages(t *testing.T, files map[string]string) func(path, accept string)
 		}
 	}
 	origin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend(root))
+	return origin
+}
+
+func servePages(t *testing.T, files map[string]string) func(path, accept string) pageResponse {
+	t.Helper()
+	origin := servePage(t, files)
 	return func(path, accept string) pageResponse {
 		t.Helper()
 		request, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+path, nil)
