@@ -88,7 +88,7 @@ func withPreview(page string, r *http.Request, m media) string {
 		first, _, _ := strings.Cut(values[0], ",")
 		return strings.TrimSpace(first)
 	}
-	origin := forwarded("X-Forwarded-Proto", "http") + "://" + forwarded("X-Forwarded-Host", r.Host)
+	origin := forwarded("X-Forwarded-Proto", "http") + "://" + forwarded("X-Forwarded-Host", r.Host) + forwarded("X-Forwarded-Prefix", "")
 	width, height := strconv.FormatUint(uint64(m.width), 10), strconv.FormatUint(uint64(m.height), 10)
 	own := has["og:image"] || has["og:image:url"] || has["og:video"] || has["og:video:url"] || has["twitter:image"] || has["twitter:player"]
 	playing := m.video && !own
