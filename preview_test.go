@@ -76,7 +76,7 @@ func TestPagePreview(t *testing.T) {
 		request, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/docs/", nil)
 		request.Header.Set("X-Forwarded-Proto", "https, http")
 		request.Header.Set("X-Forwarded-Host", "board.example, gateway.internal")
-		request.Header.Set("X-Forwarded-Prefix", "/board")
+		request.Header.Set("X-Forwarded-Prefix", "/board/")
 		response, err := http.DefaultClient.Do(request)
 		if err != nil {
 			t.Fatal(err)
