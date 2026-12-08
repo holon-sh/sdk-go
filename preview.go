@@ -1,7 +1,6 @@
 package holon
 
 import (
-	"cmp"
 	"encoding/binary"
 	"io"
 	"net/http"
@@ -35,23 +34,22 @@ func previewed(directory string) (media, bool) {
 	return media{binary.BigEndian.Uint32(header[16:]), binary.BigEndian.Uint32(header[20:]), filmed}, true
 }
 
-var (
-	headEnd = regexp.MustCompile(`(?i)</head\s*>`)
-	escaper = strings.NewReplacer("&", "&#38;", `"`, "&#34;", "<", "&#60;")
-)
+// prolog is the whitespace, comments, doctype and html and head start tags before a [head]'s content, the head start tag
+// being optional.
+//
+// [head]: https://html.spec.whatwg.org/multipage/semantics.html#the-head-element
+var prolog = regexp.MustCompile(`(?i)^\x{FEFF}?(?:\s+|<!--[\s\S]*?-->|<!doctype[^>]*>|<(?:html|head)(?:\s+[^\s/>=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*\s*/?>)*`)
 
-// withPreview is a page with the [Open Graph] and [X card] tags it lacks for its og.png and og.mp4, before its
-// `</head>`. A tag the page has keeps its [structured properties] too, and a page that names its own image or video gets
-// none of these.
+var escaper = strings.NewReplacer("&", "&#38;", `"`, "&#34;", "<", "&#60;")
+
+// withPreview is a page with the [Open Graph] and [X card] tags it lacks for its og.png and og.mp4, first in its head. A
+// tag the page has keeps its [structured properties] too, and a page that names its own image or video gets no media
+// tags. X reads the image from og:image.
 //
 // [Open Graph]: https://ogp.me/
 // [X card]: https://developer.x.com/en/docs/x-for-websites/cards/overview/markup
 // [structured properties]: https://ogp.me/#structured
 func withPreview(page string, r *http.Request, m media) string {
-	end := headEnd.FindStringIndex(page)
-	if end == nil {
-		return page
-	}
 	document, _ := html.Parse(strings.NewReader(page))
 	has := map[string]bool{}
 	title, titled, description, described := "", false, "", false
@@ -82,9 +80,17 @@ func withPreview(page string, r *http.Request, m media) string {
 			titled = true
 		}
 	}
-	origin := cmp.Or(r.Header.Get("X-Forwarded-Proto"), "http") + "://" + cmp.Or(r.Header.Get("X-Forwarded-Host"), r.Host)
+	forwarded := func(name, otherwise string) string {
+		values := r.Header.Values(name)
+		if len(values) == 0 {
+			return otherwise
+		}
+		first, _, _ := strings.Cut(values[0], ",")
+		return strings.TrimSpace(first)
+	}
+	origin := forwarded("X-Forwarded-Proto", "http") + "://" + forwarded("X-Forwarded-Host", r.Host)
 	width, height := strconv.FormatUint(uint64(m.width), 10), strconv.FormatUint(uint64(m.height), 10)
-	own := has["og:image"] || has["og:video"] || has["twitter:image"] || has["twitter:player"]
+	own := has["og:image"] || has["og:image:url"] || has["og:video"] || has["og:video:url"] || has["twitter:image"] || has["twitter:player"]
 	playing := m.video && !own
 	card := "summary_large_image"
 	if playing {
@@ -97,15 +103,12 @@ func withPreview(page string, r *http.Request, m media) string {
 		{{"og:url", origin + r.URL.EscapedPath()}},
 	}
 	if !own {
-		groups = append(groups, [][2]string{{"og:image", origin + "/og.png"}, {"og:image:type", "image/png"}, {"og:image:width", width}, {"og:image:height", height}})
+		groups = append(groups, [][2]string{{"og:image", origin + "/og.png"}, {"og:image:width", width}, {"og:image:height", height}})
 	}
 	if playing {
-		groups = append(groups, [][2]string{{"og:video", origin + "/og.mp4"}, {"og:video:type", "video/mp4"}, {"og:video:width", width}, {"og:video:height", height}})
+		groups = append(groups, [][2]string{{"og:video", origin + "/og.mp4"}, {"og:video:type", "video/mp4"}})
 	}
 	groups = append(groups, [][2]string{{"twitter:card", card}})
-	if !own {
-		groups = append(groups, [][2]string{{"twitter:image", origin + "/og.png"}})
-	}
 	if playing {
 		groups = append(groups, [][2]string{
 			{"twitter:player", origin + "/og-player.html"}, {"twitter:player:width", width}, {"twitter:player:height", height},
@@ -125,7 +128,8 @@ func withPreview(page string, r *http.Request, m media) string {
 			tags.WriteString("<meta " + key + `="` + tag[0] + `" content="` + escaper.Replace(tag[1]) + `">`)
 		}
 	}
-	return page[:end[0]] + tags.String() + page[end[0]:]
+	at := len(prolog.FindString(page))
+	return page[:at] + tags.String() + page[at:]
 }
 
 func attribute(n *html.Node, key string) (string, bool) {
