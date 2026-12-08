@@ -34,11 +34,11 @@ func previewed(directory string) (media, bool) {
 	return media{binary.BigEndian.Uint32(header[16:]), binary.BigEndian.Uint32(header[20:]), filmed}, true
 }
 
-// prolog is the whitespace, comments, doctype and html and head start tags before a [head]'s content, the head start tag
+// prolog is the whitespace, comments, declarations such as the doctype, and html and head start tags before a [head]'s content, the head start tag
 // being optional.
 //
 // [head]: https://html.spec.whatwg.org/multipage/semantics.html#the-head-element
-var prolog = regexp.MustCompile(`(?i)^\x{FEFF}?(?:\s+|<!--[\s\S]*?-->|<!doctype[^>]*>|<(?:html|head)(?:\s+[^\s/>=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*\s*/?>)*`)
+var prolog = regexp.MustCompile(`(?i)^\x{FEFF}?(?:\s+|<!--[\s\S]*?-->|<[!?][^>]*>|<(?:html|head)(?:\s+[^\s/>=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*\s*/?>)*`)
 
 var escaper = strings.NewReplacer("&", "&#38;", `"`, "&#34;", "<", "&#60;")
 

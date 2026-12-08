@@ -37,7 +37,7 @@ func TestPagePreview(t *testing.T) {
 			name:  "image and video",
 			files: map[string]string{"og.png": png, "og.mp4": "video"},
 			page: func(head string) string {
-				return `<!doctype html><!-- <head> --><html lang="en"><head>` + head + about + `<script>const end = "</head>";</script></head><body></body></html>`
+				return `<?xml version=1.0?><!doctype html><!-- <head> --><html lang="en"><head>` + head + about + `<script>const end = "</head>";</script></head><body></body></html>`
 			},
 			added: slices.Concat(text, image, [][2]string{
 				{"og:video", "https://board.example/board/og.mp4"}, {"og:video:type", "video/mp4"},
