@@ -201,6 +201,14 @@ func credentialHeader(name string) bool {
 func frontend(w http.ResponseWriter, r *http.Request, directory string) {
 	escaped := r.URL.EscapedPath()
 	file, found := page(directory, r.URL.Path)
+	if !found && escaped == "/og-player.html" {
+		if preview, _ := previewed(directory); preview.video {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			_, _ = io.WriteString(w, player)
+			return
+		}
+	}
 	if !found {
 		source, twin := pageFile{}, false
 		if strings.HasSuffix(escaped, ".md") {
@@ -217,6 +225,7 @@ func frontend(w http.ResponseWriter, r *http.Request, directory string) {
 		return
 	}
 	defer file.file.Close()
+	var content io.ReadSeeker = file.file
 	w.Header().Set("Content-Type", fileType(file.name))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if hypertext(file.name) {
@@ -247,8 +256,15 @@ func frontend(w http.ResponseWriter, r *http.Request, directory string) {
 			}
 			return
 		}
+		if preview, previewing := previewed(directory); previewing {
+			contents, read := readAll(w, file.file)
+			if !read {
+				return
+			}
+			content = strings.NewReader(withPreview(string(contents), r, preview))
+		}
 	}
-	http.ServeContent(w, r, file.name, file.info.ModTime(), file.file)
+	http.ServeContent(w, r, file.name, file.info.ModTime(), content)
 }
 
 type pageFile struct {
