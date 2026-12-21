@@ -15,13 +15,20 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	markdownType    = "text/markdown; charset=utf-8"
+	shutdownTimeout = 5 * time.Second
 )
 
 type Principal struct {
@@ -47,9 +54,9 @@ type RequestContext struct {
 type scopeKey struct{}
 
 type requestScope struct {
-	ctx      context.Context //nolint:containedctx
 	token    string
 	identity RequestContext
+	ended    atomic.Bool
 }
 
 func Context(ctx context.Context) RequestContext {
@@ -59,16 +66,12 @@ func Context(ctx context.Context) RequestContext {
 	return RequestContext{}
 }
 
-// The forms of the headers Holon's waypoint sets: a context is a compact JWS, whose payload segment is matched, and a
-// caller is an app of the session, as <session>/<app>.
 var (
 	contextForm = regexp.MustCompile(`^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$`)
 	callerForm  = regexp.MustCompile(`^([^/]+)/([^/]+)$`)
+	qvalue      = regexp.MustCompile(`^(0(\.[0-9]{0,3})?|1(\.0{0,3})?)$`)
 )
 
-// admit reads the caller from the headers Holon's waypoint sets once it has verified the context's signature and
-// expiry, and reports false when they are malformed. The waypoint names the calling app of the session, a lifecycle
-// hook's job as its app.
 func admit(r *http.Request) (*requestScope, bool) {
 	contexts, callers := r.Header.Values(runtimecontract.ContextHeader), r.Header.Values(runtimecontract.CallerHeader)
 	if len(contexts) > 1 || len(callers) > 1 {
@@ -84,7 +87,7 @@ func admit(r *http.Request) (*requestScope, bool) {
 			Actor    map[string]json.RawMessage `json:"act"`
 		} `json:"principal"`
 	}
-	scope := &requestScope{ctx: r.Context()}
+	scope := &requestScope{}
 	if len(contexts) == 1 {
 		scope.token = contexts[0]
 		form := contextForm.FindStringSubmatch(scope.token)
@@ -105,6 +108,9 @@ func admit(r *http.Request) (*requestScope, bool) {
 	}
 	if claims != nil && claims.Principal != nil {
 		p := claims.Principal
+		if p.Issuer == "" || p.Subject == "" {
+			return nil, false
+		}
 		scope.identity.Principal = &Principal{
 			Issuer: p.Issuer, Subject: p.Subject, ClientID: p.ClientID, Claims: p.Claims,
 			Scopes: strings.FieldsFunc(p.Scope, func(char rune) bool { return char == ' ' }),
@@ -146,21 +152,21 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true})
 	app := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			dir, file := path.Split(r.URL.Path)
 			switch {
 			case r.URL.EscapedPath() == "/mcp" || strings.HasPrefix(r.URL.EscapedPath(), "/mcp/") && dir == "/mcp/" &&
 				file != "" && file != "." && file != "..":
-				scope := &requestScope{ctx: r.Context()}
+				scope := &requestScope{}
 				if platform {
 					var ok bool
-					// A context the waypoint could not have sent is a malformed request (RFC 9110 §15.5.1).
 					if scope, ok = admit(r); !ok {
 						http.Error(w, "Malformed Holon context", http.StatusBadRequest)
 						return
 					}
 				}
+				defer scope.ended.Store(true)
 				r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
 				for name := range r.Header {
 					if credentialHeader(name) {
@@ -184,7 +190,9 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	case <-terminated.Done():
 	}
 	stop()
-	err = app.Shutdown(ctx)
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+	defer cancel()
+	err = app.Shutdown(shutdownCtx)
 	return cmp.Or(ctx.Err(), err)
 }
 
@@ -192,79 +200,40 @@ func credentialHeader(name string) bool {
 	return strings.EqualFold(name, protocol.HeaderAuthorization) || strings.HasPrefix(strings.ToLower(name), "x-holon-")
 }
 
-// frontend serves the file at the request's path in directory, or a directory's index.html. Like Holon, it serves
-// nothing hidden, however its dot is encoded, and nothing a symlink leads to outside directory. An HTML page names its
-// Markdown twin ([RFC 8288 §3]), and which of the two a request gets depends on its Accept ([RFC 9110 §12.5.5]).
-//
-// [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
-// [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
 func frontend(w http.ResponseWriter, r *http.Request, directory string) {
-	escaped := r.URL.EscapedPath()
 	file, found := page(directory, r.URL.Path)
-	if !found && escaped == "/og-player.html" {
-		if preview, _ := previewed(directory); preview.video {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			_, _ = io.WriteString(w, player)
-			return
-		}
-	}
 	if !found {
-		source, twin := pageFile{}, false
-		if strings.HasSuffix(escaped, ".md") {
-			source, twin = twinned(directory, r.URL.Path)
-		}
-		if !twin {
-			missing(w, r, directory)
-			return
-		}
-		defer source.file.Close()
-		if contents, read := readAll(w, source.file); read {
-			writeMarkdown(w, http.StatusOK, toMarkdown(contents))
-		}
+		missing(w, r, directory)
 		return
 	}
 	defer file.file.Close()
-	var content io.ReadSeeker = file.file
 	w.Header().Set("Content-Type", fileType(file.name))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if hypertext(file.name) {
-		last := escaped[strings.LastIndex(escaped, "/")+1:]
-		reference := last + ".md"
+		twin := r.URL.Path + ".md"
 		if file.index {
-			reference = strings.TrimPrefix(last+"/index.md", "/")
+			twin = strings.TrimSuffix(r.URL.Path, "/") + "/index.md"
 		}
-		w.Header().Set("Vary", "Accept")
-		w.Header().Set("Link", "<./"+reference+`>; rel="alternate"; type="text/markdown"`)
-		if prefersMarkdown(r.Header.Values("Accept")) {
-			twin := r.URL.Path + ".md"
-			if file.index {
-				twin = strings.TrimSuffix(r.URL.Path, "/") + "/index.md"
-			}
-			w.Header().Del("Link")
-			if own, found := page(directory, twin); found {
-				defer own.file.Close()
-				if !own.index {
-					if contents, read := readAll(w, own.file); read {
-						writeMarkdown(w, http.StatusOK, string(contents))
-					}
+		if md, hasTwin := page(directory, twin); hasTwin {
+			defer md.file.Close()
+			if !md.index {
+				w.Header().Set("Vary", "Accept")
+				if prefersMarkdown(r.Header.Values("Accept")) {
+					w.Header().Set("Content-Type", markdownType)
+					http.ServeContent(w, r, md.name, md.info.ModTime(), md.file)
 					return
 				}
+				escaped := r.URL.EscapedPath()
+				last := escaped[strings.LastIndex(escaped, "/")+1:]
+				reference := last + ".md"
+				if file.index {
+					reference = strings.TrimPrefix(last+"/index.md", "/")
+				}
+				w.Header().Set("Link", "<./"+reference+`>; rel="alternate"; type="text/markdown"`)
 			}
-			if contents, read := readAll(w, file.file); read {
-				writeMarkdown(w, http.StatusOK, toMarkdown(contents))
-			}
-			return
-		}
-		if preview, previewing := previewed(directory); previewing {
-			contents, read := readAll(w, file.file)
-			if !read {
-				return
-			}
-			content = strings.NewReader(withPreview(string(contents), r, preview))
 		}
 	}
-	http.ServeContent(w, r, file.name, file.info.ModTime(), content)
+	http.ServeContent(w, r, file.name, file.info.ModTime(), file.file)
 }
 
 type pageFile struct {
@@ -300,9 +269,6 @@ func page(directory, urlPath string) (pageFile, bool) {
 	return pageFile{file, info, name, index}, true
 }
 
-// fileType is a file's media type by its extension, with .md registered as Markdown's by [RFC 7763 §2].
-//
-// [RFC 7763 §2]: https://www.rfc-editor.org/rfc/rfc7763.html#section-2
 func fileType(name string) string {
 	if filepath.Ext(name) == ".md" {
 		return markdownType
@@ -315,23 +281,35 @@ func hypertext(name string) bool {
 	return mediaType == "text/html"
 }
 
-func twinned(directory, urlPath string) (pageFile, bool) {
-	base := strings.TrimSuffix(urlPath, ".md")
-	index := strings.HasSuffix(base, "/index")
-	if index {
-		base = strings.TrimSuffix(base, "index")
+func prefersMarkdown(accept []string) bool {
+	ranges := map[string]float64{}
+	for field := range strings.SplitSeq(strings.Join(accept, ","), ",") {
+		mediaRange, parameters, _ := strings.Cut(strings.ToLower(field), ";")
+		name, q := strings.Trim(mediaRange, " \t"), "1"
+		for parameter := range strings.SplitSeq(parameters, ";") {
+			if value, found := strings.CutPrefix(strings.Trim(parameter, " \t"), "q="); found {
+				q = value
+				break
+			}
+		}
+		if _, seen := ranges[name]; !seen && qvalue.MatchString(q) {
+			ranges[name], _ = strconv.ParseFloat(q, 64)
+		}
 	}
-	source, found := page(directory, base)
-	if found && (source.index != index || !hypertext(source.name)) {
-		source.file.Close()
-		return pageFile{}, false
+	quality := func(name string) (float64, bool) {
+		major, _, _ := strings.Cut(name, "/")
+		for _, candidate := range []string{name, major + "/*", "*/*"} {
+			if q, found := ranges[candidate]; found {
+				return q, candidate == name
+			}
+		}
+		return 0, false
 	}
-	return source, found
+	markdown, named := quality("text/markdown")
+	html, _ := quality("text/html")
+	return markdown > 0 && (markdown > html || markdown == html && named)
 }
 
-// missing answers a 404 that explains itself to a request that prefers Markdown ([RFC 9110 §15.5.5]).
-//
-// [RFC 9110 §15.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5
 func missing(w http.ResponseWriter, r *http.Request, directory string) {
 	w.Header().Set("Vary", "Accept")
 	if !prefersMarkdown(r.Header.Values("Accept")) {
@@ -339,28 +317,13 @@ func missing(w http.ResponseWriter, r *http.Request, directory string) {
 		return
 	}
 	next := ""
-	if home, found := page(directory, "/"); found {
+	if home, found := page(directory, "/index.md"); found {
 		home.file.Close()
 		up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
 		next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
 	}
-	writeMarkdown(w, http.StatusNotFound, "# Not found\n\nThere is no page at this address."+next+"\n")
-}
-
-// readAll reads a page's file, or answers 500 when it cannot ([RFC 9110 §15.6.1]).
-//
-// [RFC 9110 §15.6.1]: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6.1
-func readAll(w http.ResponseWriter, file *os.File) ([]byte, bool) {
-	contents, err := io.ReadAll(file)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-	}
-	return contents, err == nil
-}
-
-func writeMarkdown(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", markdownType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(status)
-	_, _ = io.WriteString(w, body)
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = io.WriteString(w, "# Not found\n\nThere is no page at this address."+next+"\n")
 }
