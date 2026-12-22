@@ -13,6 +13,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const protocolVersion = "2026-07-28"
+
 // Environment proxy settings would send a peer's cluster-local address elsewhere.
 var direct = func() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -25,19 +27,17 @@ var ErrNotBound = errors.New("not bound")
 type ConnectOption func(*connecting)
 
 type connecting struct {
-	wraps      []func(http.RoundTripper) http.RoundTripper
+	peer       peerTransport
+	http       http.RoundTripper
 	extensions map[string]any
+	transport  func(mcp.Transport) mcp.Transport
 }
 
 func WithTransport(wrap func(http.RoundTripper) http.RoundTripper) ConnectOption {
-	return func(c *connecting) { c.wraps = append(c.wraps, wrap) }
+	return func(c *connecting) { c.http = wrap(c.http) }
 }
 
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
-	var options connecting
-	for _, opt := range opts {
-		opt(&options)
-	}
 	variable := protocol.DependencyEnvName(name)
 	endpoint := os.Getenv(variable)
 	if endpoint == "" {
@@ -49,11 +49,12 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		return nil, errors.New("ActAs needs the subject of a person")
 	}
 	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
-	var transport http.RoundTripper = peerTransport{scope: scope, acting: as, token: token}
-	for _, wrap := range options.wraps {
-		transport = wrap(transport)
+	options := connecting{peer: peerTransport{scope: scope, acting: as, token: token}}
+	options.http = &options.peer
+	for _, opt := range opts {
+		opt(&options)
 	}
-	httpClient := &http.Client{Transport: transport, CheckRedirect: noRedirect}
+	httpClient := &http.Client{Transport: options.http, CheckRedirect: noRedirect}
 	// Every client can be asked. Servers must not assume a client answers: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr#server-requirements-basic-workflow
 	client := mcp.NewClient(&mcp.Implementation{Name: "holon-go", Version: "0.1.0"}, &mcp.ClientOptions{
 		Capabilities:   &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}, URL: &mcp.URLElicitationCapabilities{}}, Extensions: options.extensions},
@@ -61,11 +62,15 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	})
 	addTaskMethods(client)
 	client.AddSendingMiddleware(knownPeer)
-	return client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
+	var transport mcp.Transport = &mcp.StreamableClientTransport{
 		Endpoint:   endpoint,
 		HTTPClient: httpClient,
 		MaxRetries: -1,
-	}, nil)
+	}
+	if options.transport != nil {
+		transport = options.transport(transport)
+	}
+	return client.Connect(context.WithValue(ctx, connectingKey{}, true), transport, nil)
 }
 
 type connectingKey struct{}
@@ -76,7 +81,7 @@ func knownPeer(next mcp.MethodHandler) mcp.MethodHandler {
 		if method != "server/discover" || ctx.Value(connectingKey{}) == nil {
 			return next(ctx, method, request)
 		}
-		return &mcp.DiscoverResult{SupportedVersions: []string{"2026-07-28"}}, nil
+		return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
 	}
 }
 
@@ -110,12 +115,13 @@ func WithActor(app string) ActAsOption {
 }
 
 type peerTransport struct {
-	scope  *requestScope
-	acting *acting
-	token  string
+	scope   *requestScope
+	acting  *acting
+	token   string
+	mcpName string
 }
 
-func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+func (t *peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	switch {
 	case t.acting != nil:
@@ -128,6 +134,12 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if t.token != "" {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
+	}
+	if t.mcpName != "" {
+		r.Header.Set(nameHeader, t.mcpName)
+	}
+	if r.Header.Get("Mcp-Protocol-Version") == "" {
+		r.Header.Set("Mcp-Protocol-Version", protocolVersion)
 	}
 	return direct.RoundTrip(r)
 }
