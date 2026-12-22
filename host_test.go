@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,12 +39,15 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-// token builds a context as Holon's waypoint passes it on, with a signature nothing checks.
+func sameJSON(got, want string) bool {
+	var a, b any
+	return json.Unmarshal([]byte(got), &a) == nil && json.Unmarshal([]byte(want), &b) == nil && reflect.DeepEqual(a, b)
+}
+
 func token(claims string) string {
 	return base64.RawURLEncoding.EncodeToString([]byte("{}")) + "." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".signature"
 }
 
-// serve runs Serve on a free port and returns its origin once it accepts connections.
 func serve(ctx context.Context, t *testing.T, server *mcp.Server, opts ...holon.Option) (string, <-chan error) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -84,9 +88,17 @@ func (b *closing) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// callTool calls an app's tool with forged headers, and returns once its request has ended: a server ends a response only
-// after the request's context is done.
 func callTool(t *testing.T, endpoint string, header http.Header, name string) *mcp.CallToolResult {
+	t.Helper()
+	result := callToolResult(t, endpoint, header, name)
+	if result.IsError {
+		data, _ := json.Marshal(result)
+		t.Fatalf("%s: %s", name, data)
+	}
+	return result
+}
+
+func callToolResult(t *testing.T, endpoint string, header http.Header, name string) *mcp.CallToolResult {
 	t.Helper()
 	var open sync.WaitGroup
 	transport := roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -110,9 +122,8 @@ func callTool(t *testing.T, endpoint string, header http.Header, name string) *m
 	result, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{}})
 	client.Close()
 	open.Wait()
-	if err != nil || result.IsError {
-		data, _ := json.Marshal(result)
-		t.Fatalf("%s: %v %s", name, err, data)
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
 	}
 	return result
 }
@@ -146,12 +157,13 @@ type credentials struct {
 	Context       string `json:"context"`
 	Subject       string `json:"subject"`
 	Actor         string `json:"actor"`
+	ActorPresent  bool   `json:"actorPresent"`
 	Authorization string `json:"authorization"`
 }
 
-func read(ctx context.Context) (credentials, error) {
+func readFrom(ctx context.Context, session *mcp.ClientSession) (credentials, error) {
 	var got credentials
-	result, err := dependency.CallTool(ctx, &mcp.CallToolParams{Name: "read", Arguments: map[string]any{}})
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "read", Arguments: map[string]any{}})
 	if err != nil {
 		return got, err
 	}
@@ -159,12 +171,26 @@ func read(ctx context.Context) (credentials, error) {
 	return got, json.Unmarshal(data, &got)
 }
 
-// startPeer binds the dependency peer, whose read tool returns the credentials it was called with.
+func read(ctx context.Context) (credentials, error) {
+	session, err := holon.Connect(ctx, "peer")
+	if err != nil {
+		return credentials{}, err
+	}
+	defer session.Close()
+	return readFrom(ctx, session)
+}
+
 func startPeer(t *testing.T) *mcp.Server {
 	peer := mcp.NewServer(&mcp.Implementation{Name: "peer", Version: "1"}, nil)
 	mcp.AddTool(peer, &mcp.Tool{Name: "read"}, func(_ context.Context, r *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, credentials, error) {
-		return nil, credentials{r.Extra.Header.Get("X-Holon-Context"), r.Extra.Header.Get("X-Holon-Subject"),
-			r.Extra.Header.Get("X-Holon-Actor"), r.Extra.Header.Get("Authorization")}, nil
+		_, actorPresent := r.Extra.Header["X-Holon-Actor"]
+		return nil, credentials{
+			Context:       r.Extra.Header.Get("X-Holon-Context"),
+			Subject:       r.Extra.Header.Get("X-Holon-Subject"),
+			Actor:         r.Extra.Header.Get("X-Holon-Actor"),
+			ActorPresent:  actorPresent,
+			Authorization: r.Extra.Header.Get("Authorization"),
+		}, nil
 	})
 	peer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
@@ -192,14 +218,30 @@ type inspection struct {
 	Leaked  []string    `json:"leaked"`
 	Peer    credentials `json:"peer"`
 	Acting  credentials `json:"acting"`
+	AppOnly credentials `json:"appOnly"`
 }
 
 func TestRequestContext(t *testing.T) {
 	startPeer(t)
 	t.Setenv("PEER_MCP_TOKEN", "peer-secret")
+	shared, err := holon.Connect(t.Context(), "peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shared.Close()
+
 	retained := make(chan context.Context, 1)
+	var overlapBarrier chan struct{}
+	var overlapArrived atomic.Int32
 	app := mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil)
 	mcp.AddTool(app, &mcp.Tool{Name: "inspect"}, func(ctx context.Context, r *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, inspection, error) {
+		if r.Extra.Header.Get("X-Overlap") == "1" {
+			if overlapArrived.Add(1) == 2 {
+				close(overlapBarrier)
+			} else {
+				<-overlapBarrier
+			}
+		}
 		var leaked []string
 		for name := range r.Extra.Header {
 			if strings.EqualFold(name, "Authorization") || strings.HasPrefix(strings.ToLower(name), "x-holon-") {
@@ -207,13 +249,14 @@ func TestRequestContext(t *testing.T) {
 			}
 		}
 		identity, _ := json.Marshal(holon.Context(ctx))
-		peer, err := read(ctx)
-		acting, actingErr := read(holon.ActAs(ctx, "bob", holon.WithActor("onboarding")))
+		peer, err := readFrom(ctx, shared)
+		acting, actingErr := readFrom(holon.ActAs(ctx, "bob", holon.WithActor("onboarding")), shared)
+		appOnly, appErr := readFrom(holon.AsApp(ctx), shared)
 		select {
 		case retained <- context.WithoutCancel(ctx):
 		default:
 		}
-		return nil, inspection{Context: string(identity), Leaked: leaked, Peer: peer, Acting: acting}, errors.Join(err, actingErr)
+		return nil, inspection{Context: string(identity), Leaked: leaked, Peer: peer, Acting: acting, AppOnly: appOnly}, errors.Join(err, actingErr, appErr)
 	})
 	const reporter = "session/reporter"
 	person := `{"exp":4102444800,"aud":["https://holon.example"],"principal":{"iss":"issuer","sub":"user","client_id":"client",` +
@@ -262,15 +305,58 @@ func TestRequestContext(t *testing.T) {
 			if got.Peer != (credentials{Context: forwarded, Authorization: "Bearer peer-secret"}) {
 				t.Fatalf("peer call during the request: context %t, authorization %q", got.Peer.Context != "", got.Peer.Authorization)
 			}
-			if got.Acting != (credentials{Subject: "bob", Actor: "onboarding", Authorization: "Bearer peer-secret"}) {
+			if got.Acting != (credentials{Subject: "bob", Actor: "onboarding", ActorPresent: true, Authorization: "Bearer peer-secret"}) {
 				t.Fatalf("peer call acting for bob during the request: %+v", got.Acting)
 			}
-			late, err := read(receive(t, retained))
-			if err != nil || late != (credentials{Authorization: "Bearer peer-secret"}) {
-				t.Fatalf("peer call after the request: context %t, authorization %q, %v", late.Context != "", late.Authorization, err)
+			if got.AppOnly != (credentials{Authorization: "Bearer peer-secret"}) {
+				t.Fatalf("peer call as app during the request: %+v", got.AppOnly)
+			}
+			lateCtx := receive(t, retained)
+			late, err := readFrom(lateCtx, shared)
+			if tc.origin == platformOrigin && strings.Contains(tc.identity, `"principal":{`) {
+				if err == nil {
+					t.Fatalf("peer call after ended authenticated request succeeded: %+v", late)
+				}
+			} else if err != nil || late != (credentials{Authorization: "Bearer peer-secret"}) {
+				t.Fatalf("peer call after standalone/anonymous request: %+v, %v", late, err)
+			}
+			if lateApp, err := readFrom(holon.AsApp(lateCtx), shared); err != nil || lateApp != (credentials{Authorization: "Bearer peer-secret"}) {
+				t.Fatalf("AsApp after ended request: %+v, %v", lateApp, err)
+			}
+			if lateAct, err := readFrom(holon.ActAs(lateCtx, "bob"), shared); err != nil || lateAct != (credentials{Subject: "bob", Authorization: "Bearer peer-secret"}) {
+				t.Fatalf("ActAs after ended request: %+v, %v", lateAct, err)
 			}
 		})
 	}
+	t.Run("shared session isolates concurrent callers", func(t *testing.T) {
+		overlapBarrier = make(chan struct{})
+		overlapArrived.Store(0)
+		alice := token(`{"principal":{"iss":"issuer","sub":"alice"}}`)
+		mallory := token(`{"principal":{"iss":"issuer","sub":"mallory"}}`)
+		var wg sync.WaitGroup
+		for _, tok := range []string{alice, mallory} {
+			wg.Go(func() {
+				var got inspection
+				data, _ := json.Marshal(callTool(t, platformOrigin+"/mcp", http.Header{"X-Holon-Context": {tok}, "X-Overlap": {"1"}}, "inspect").StructuredContent)
+				if err := json.Unmarshal(data, &got); err != nil {
+					t.Errorf("unmarshal: %v", err)
+					return
+				}
+				if got.Peer.Context != tok {
+					t.Errorf("peer context leaked: got %q want %q", got.Peer.Context, tok)
+				}
+			})
+		}
+		wg.Wait()
+	})
+	t.Run("expired context fails locally", func(t *testing.T) {
+		for _, exp := range []string{"1", "-1"} {
+			res := callToolResult(t, platformOrigin+"/mcp", http.Header{"X-Holon-Context": {token(`{"exp":` + exp + `,"principal":{"iss":"issuer","sub":"alice"}}`)}}, "inspect")
+			if !res.IsError {
+				t.Errorf("exp=%s: expected peer call to fail locally, got %+v", exp, res.StructuredContent)
+			}
+		}
+	})
 	t.Run("malformed", func(t *testing.T) {
 		for name, header := range map[string]http.Header{
 			"two contexts":                {"X-Holon-Context": {token(person), token(person)}},
@@ -280,6 +366,10 @@ func TestRequestContext(t *testing.T) {
 			"payload that is not JSON":    {"X-Holon-Context": {token("person")}},
 			"payload that is null":        {"X-Holon-Context": {token("null")}},
 			"principal that is a string":  {"X-Holon-Context": {token(`{"principal":"user"}`)}},
+			"principal without issuer":    {"X-Holon-Context": {token(`{"principal":{"sub":"user"}}`)}},
+			"principal without subject":   {"X-Holon-Context": {token(`{"principal":{"iss":"issuer"}}`)}},
+			"issuer that is a number":     {"X-Holon-Context": {token(`{"principal":{"iss":1}}`)}},
+			"claims that are an array":    {"X-Holon-Context": {token(`{"principal":{"claims":[]}}`)}},
 			"actor that is not an object": {"X-Holon-Context": {token(strings.Replace(person, `{"sub":"agent"}`, `[{"sub":"agent"}]`, 1))}},
 		} {
 			request, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, platformOrigin+"/mcp", strings.NewReader(`{}`))
@@ -297,7 +387,7 @@ func TestRequestContext(t *testing.T) {
 }
 
 func TestPeerCalls(t *testing.T) {
-	startPeer(t)
+	peer := startPeer(t)
 	for secret, want := range map[string]string{"": "", "secret": "Bearer secret"} {
 		t.Setenv("PEER_MCP_TOKEN", secret)
 		if got, err := read(t.Context()); err != nil || got != (credentials{Authorization: want}) {
@@ -307,16 +397,45 @@ func TestPeerCalls(t *testing.T) {
 	if _, err := holon.Connect(t.Context(), "missing"); !errors.Is(err, holon.ErrNotBound) {
 		t.Errorf("unbound dependency: %v", err)
 	}
-	if got, err := read(holon.ActAs(t.Context(), "bob")); err != nil || got.Subject != "bob" || got.Actor != "" {
-		t.Errorf("acting for bob outside a request: %+v, %v", got, err)
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		wantErr bool
+	}{
+		{"subject only", holon.ActAs(t.Context(), "bob"), false},
+		{"empty actor omitted", holon.ActAs(t.Context(), "bob", holon.WithActor("")), false},
+		{"blank subject fails", holon.ActAs(t.Context(), "   "), true},
+	} {
+		got, err := read(tc.ctx)
+		if tc.wantErr && err == nil || !tc.wantErr && (err != nil || got.Subject != "bob" || got.ActorPresent) {
+			t.Errorf("%s: %+v, %v", tc.name, got, err)
+		}
 	}
 	discovering, _ := holon.Connect(t.Context(), "peer")
+	defer discovering.Close()
 	_, err := discovering.Discover(t.Context(), nil)
 	if refused, ok := errors.AsType[*jsonrpc.Error](err); !ok || refused.Code != 1001 {
 		t.Errorf("discovery the caller asks for: %v", err)
 	}
-	if _, err := holon.Connect(holon.ActAs(t.Context(), ""), "peer"); err == nil {
-		t.Errorf("acting for no one: %v", err)
+	mcp.AddTool(peer, &mcp.Tool{Name: "ask"}, func(_ context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
+		if req.Params.RequestState == "" {
+			return &mcp.CallToolResult{
+				InputRequests: mcp.InputRequestMap{"size": &mcp.ElicitParams{Message: "Size?"}},
+				RequestState:  "s1",
+			}, nil, nil
+		}
+		return nil, map[string]any{"answered": len(req.Params.InputResponses)}, nil
+	})
+	eliciting, err := holon.Connect(t.Context(), "peer", holon.WithElicitation(func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"size": "M"}}, nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eliciting.Close()
+	res, err := eliciting.CallTool(t.Context(), &mcp.CallToolParams{Name: "ask", Arguments: map[string]any{}})
+	if err != nil || res.NeedsInput() {
+		t.Errorf("elicitation handler did not complete: %+v, %v", res, err)
 	}
 	var followed atomic.Bool
 	moved := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -336,8 +455,85 @@ func TestPeerCalls(t *testing.T) {
 		})
 	})
 	moving, _ := holon.Connect(t.Context(), "moved", watch)
+	defer moving.Close()
 	if _, err := moving.ListTools(t.Context(), nil); err == nil || followed.Load() || seen.Load() != http.StatusTemporaryRedirect {
 		t.Errorf("redirect followed or unseen: %v, saw %d", err, seen.Load())
+	}
+
+	var resourceHits atomic.Int32
+	peer.AddResource(&mcp.Resource{URI: "secret://item", Name: "item"}, func(_ context.Context, r *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		hit := resourceHits.Add(1)
+		return &mcp.ReadResourceResult{
+			Cacheable: mcp.Cacheable{TTLMs: 60000, CacheScope: "private"},
+			Contents:  []*mcp.ResourceContents{{URI: r.Params.URI, Text: r.Extra.Header.Get("X-Holon-Subject") + "#" + strconv.Itoa(int(hit))}},
+		}, nil
+	})
+	shared, err := holon.Connect(t.Context(), "peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shared.Close()
+	r1, err := shared.ReadResource(holon.ActAs(t.Context(), "alice"), &mcp.ReadResourceParams{URI: "secret://item"})
+	if err != nil || r1.Contents[0].Text != "alice#1" {
+		t.Fatalf("first private read: %+v, %v", r1, err)
+	}
+	r2, err := shared.ReadResource(holon.ActAs(t.Context(), "bob"), &mcp.ReadResourceParams{URI: "secret://item"})
+	if err != nil || r2.Contents[0].Text != "bob#2" {
+		t.Fatalf("second private read leaked cache: %+v, %v", r2, err)
+	}
+	r3, err := shared.ReadResource(holon.AsApp(t.Context()), &mcp.ReadResourceParams{URI: "secret://item"})
+	if err != nil || r3.Contents[0].Text != "#3" {
+		t.Fatalf("asApp read leaked cache: %+v, %v", r3, err)
+	}
+
+	var listenHits atomic.Int32
+	peer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if method == "subscriptions/listen" {
+				listenHits.Add(1)
+			}
+			return next(ctx, method, request)
+		}
+	})
+	_ = shared.Subscribe(holon.ActAs(t.Context(), "alice"), &mcp.SubscribeParams{URI: "secret://item"})
+	time.Sleep(30 * time.Millisecond)
+	if listenHits.Load() != 0 {
+		t.Errorf("subscriptions/listen reached peer %d times", listenHits.Load())
+	}
+	var gotElicitCap atomic.Bool
+	mcp.AddTool(peer, &mcp.Tool{Name: "checkcap"}, func(_ context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
+		gotElicitCap.Store(req.ClientCapabilities().Elicitation != nil)
+		return nil, map[string]any{"ok": true}, nil
+	})
+	if _, err := shared.CallTool(t.Context(), &mcp.CallToolParams{Name: "checkcap", Arguments: map[string]any{}}); err != nil {
+		t.Fatalf("checkcap: %v", err)
+	}
+	if gotElicitCap.Load() {
+		t.Error("default Connect advertised elicitation without WithElicitation")
+	}
+
+	var gotTenant atomic.Value
+	mcp.AddTool(peer, &mcp.Tool{
+		Name: "routed",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"tenant": map[string]any{"type": "string", "x-mcp-header": "Tenant"},
+			},
+			"required": []string{"tenant"},
+		},
+	}, func(_ context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
+		gotTenant.Store(req.Extra.Header.Get("Mcp-Param-Tenant"))
+		return nil, map[string]any{"ok": true}, nil
+	})
+	if _, err := shared.ListTools(t.Context(), nil); err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if _, err := shared.CallTool(t.Context(), &mcp.CallToolParams{Name: "routed", Arguments: map[string]any{"tenant": "acme"}}); err != nil {
+		t.Fatalf("routed CallTool: %v", err)
+	}
+	if gotTenant.Load() != "acme" {
+		t.Errorf("Mcp-Param-Tenant = %v, want acme", gotTenant.Load())
 	}
 }
 
@@ -348,15 +544,16 @@ func TestFrontend(t *testing.T) {
 		t.Fatalf("unbuilt frontend: %d", response.StatusCode)
 	}
 	writeFiles(t, ".", map[string]string{
-		"web/index.html": "<h1>Page</h1>", "web/style.css": "h1 {}", "web/LICENSE": "Licence",
+		"web/index.html": "<h1>Page</h1>", "web/index.md": "# Page\n", "web/style.css": "h1 {}", "web/LICENSE": "Licence",
 		"web/docs/index.html": "<h1>Docs</h1>", "web/empty/.keep": "", "web/.private": "Hidden", "secret": "Outside",
 	})
 	if err := errors.Join(os.Symlink("../secret", "web/escape"), os.Symlink("style.css", "web/alias.css")); err != nil {
 		t.Fatal(err)
 	}
-	html, css := "text/html; charset=utf-8", "text/css; charset=utf-8"
+	html, css, md := "text/html; charset=utf-8", "text/css; charset=utf-8", "text/markdown; charset=utf-8"
 	for path, want := range map[string]struct{ contentType, body string }{
 		"/":                       {html, "<h1>Page</h1>"},
+		"/index.md":               {md, "# Page\n"},
 		"/style.css":              {css, "h1 {}"},
 		"/alias.css":              {css, "h1 {}"},
 		"/LICENSE":                {"application/octet-stream", "Licence"},
@@ -380,6 +577,15 @@ func TestFrontend(t *testing.T) {
 			response.Header.Get("Content-Type") != want.contentType || response.Header.Get("X-Content-Type-Options") != "nosniff") {
 			t.Errorf("%s: %d %v %q", path, response.StatusCode, response.Header, body)
 		}
+		if path == "/" && (response.Header.Get("Link") != `<./index.md>; rel="alternate"; type="text/markdown"` || response.Header.Get("Vary") != "Accept") {
+			t.Errorf("/: link=%q vary=%q", response.Header.Get("Link"), response.Header.Get("Vary"))
+		}
+	}
+	if response, body := fetch(t, http.MethodGet, origin+"/", http.Header{"Accept": {"text/markdown"}}); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != md || body != "# Page\n" {
+		t.Errorf("markdown twin negotiation: %d %v %q", response.StatusCode, response.Header, body)
+	}
+	if response, body := fetch(t, http.MethodGet, origin+"/missing", http.Header{"Accept": {"text/markdown"}}); response.StatusCode != http.StatusNotFound || !strings.Contains(body, "[./index.md](./index.md)") {
+		t.Errorf("markdown 404: %d %q", response.StatusCode, body)
 	}
 	if response, _ := fetch(t, http.MethodHead, origin+"/", nil); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != html {
 		t.Errorf("HEAD: %d %v", response.StatusCode, response.Header)
@@ -450,30 +656,22 @@ func TestFrontendFallback(t *testing.T) {
 		return resp, string(body)
 	}
 
+	const md = "text/markdown; charset=utf-8"
 	if resp, body := get(http.MethodGet, "/reports/printful/", ""); resp.StatusCode != http.StatusOK || body != "<main><h1>Printful</h1></main>" {
 		t.Errorf("existing file should beat fallback: %d %q", resp.StatusCode, body)
 	}
 	if resp, body := get(http.MethodGet, "/reports/acme.com/", ""); resp.StatusCode != http.StatusOK ||
 		body != "<main><h1>Live</h1></main>" ||
 		resp.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
-		resp.Header.Get("X-Content-Type-Options") != "nosniff" ||
-		resp.Header.Get("Link") != `<./index.md>; rel="alternate"; type="text/markdown"` {
+		resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("fallback file: %d %v %q", resp.StatusCode, resp.Header, body)
-	}
-	if resp, body := get(http.MethodGet, "/reports/acme.com/", "text/markdown"); resp.StatusCode != http.StatusOK ||
-		resp.Header.Get("Content-Type") != markdownType || body != "# Live\n" {
-		t.Errorf("fallback markdown negotiation: %d %v %q", resp.StatusCode, resp.Header, body)
-	}
-	if resp, body := get(http.MethodGet, "/reports/acme.com/index.md", ""); resp.StatusCode != http.StatusOK ||
-		resp.Header.Get("Content-Type") != markdownType || body != "# Live\n" {
-		t.Errorf("fallback markdown twin: %d %v %q", resp.StatusCode, resp.Header, body)
 	}
 	for _, tc := range []struct{ path, accept string }{
 		{"/reports/handwritten/", "text/markdown"},
 		{"/reports/handwritten/index.md", ""},
 	} {
 		if resp, body := get(http.MethodGet, tc.path, tc.accept); resp.StatusCode != http.StatusOK ||
-			resp.Header.Get("Content-Type") != markdownType || body != "# Handwritten\n" {
+			resp.Header.Get("Content-Type") != md || body != "# Handwritten\n" {
 			t.Errorf("handwritten twin %s (%s): %d %v %q", tc.path, tc.accept, resp.StatusCode, resp.Header, body)
 		}
 	}
@@ -516,54 +714,66 @@ func TestFrontendFallback(t *testing.T) {
 }
 
 func TestShutdown(t *testing.T) {
-	started, release := make(chan struct{}), make(chan struct{})
-	app := mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil)
-	mcp.AddTool(app, &mcp.Tool{Name: "wait"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct{}, error) {
-		started <- struct{}{}
-		<-release
-		return nil, struct{}{}, nil
-	})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	origin, done := serve(ctx, t, app)
-	transport := &http.Transport{}
-	client, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint: origin + "/mcp", HTTPClient: &http.Client{Transport: transport}, DisableStandaloneSSE: true, MaxRetries: -1,
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	called := make(chan error, 1)
-	go func() {
-		_, err := client.CallTool(ctx, &mcp.CallToolParams{Name: "wait"})
-		called <- err
-	}()
-	receive(t, started)
-	process, _ := os.FindProcess(os.Getpid())
-	if err := process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(5 * time.Second); listening(origin); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("still listening after SIGTERM")
-		}
-	}
-	close(release)
-	if err := receive(t, called); err != nil {
-		t.Errorf("call in flight: %v", err)
-	}
-	transport.CloseIdleConnections()
-	if err := receive(t, done); err != nil {
-		t.Errorf("SIGTERM: %v", err)
-	}
-	origin, done = serve(ctx, t, app)
-	cancel()
-	if err := receive(t, done); !errors.Is(err, context.Canceled) {
-		t.Errorf("ending ctx: %v", err)
-	}
-	if listening(origin) {
-		t.Error("listener survived shutdown")
+	for _, tc := range []struct {
+		name    string
+		trigger func(*testing.T, context.CancelFunc)
+		wantErr error
+	}{
+		{
+			name: "SIGTERM",
+			trigger: func(t *testing.T, _ context.CancelFunc) {
+				process, _ := os.FindProcess(os.Getpid())
+				if err := process.Signal(syscall.SIGTERM); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:    "context cancel",
+			trigger: func(_ *testing.T, cancel context.CancelFunc) { cancel() },
+			wantErr: context.Canceled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			app := mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil)
+			mcp.AddTool(app, &mcp.Tool{Name: "wait"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct{}, error) {
+				started <- struct{}{}
+				<-release
+				return nil, struct{}{}, nil
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			origin, done := serve(ctx, t, app)
+			transport := &http.Transport{}
+			client, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(t.Context(), &mcp.StreamableClientTransport{
+				Endpoint: origin + "/mcp", HTTPClient: &http.Client{Transport: transport}, DisableStandaloneSSE: true, MaxRetries: -1,
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			called := make(chan error, 1)
+			go func() {
+				_, err := client.CallTool(t.Context(), &mcp.CallToolParams{Name: "wait"})
+				called <- err
+			}()
+			receive(t, started)
+			tc.trigger(t, cancel)
+			for deadline := time.Now().Add(5 * time.Second); listening(origin); time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("still listening after shutdown trigger")
+				}
+			}
+			close(release)
+			if err := receive(t, called); err != nil {
+				t.Errorf("call in flight: %v", err)
+			}
+			transport.CloseIdleConnections()
+			if err := receive(t, done); !errors.Is(err, tc.wantErr) {
+				t.Errorf("%s: got %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -27,14 +28,16 @@ var ErrNotBound = errors.New("not bound")
 type ConnectOption func(*connecting)
 
 type connecting struct {
-	peer       peerTransport
-	http       http.RoundTripper
-	extensions map[string]any
-	transport  func(mcp.Transport) mcp.Transport
+	http   http.RoundTripper
+	elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 }
 
 func WithTransport(wrap func(http.RoundTripper) http.RoundTripper) ConnectOption {
 	return func(c *connecting) { c.http = wrap(c.http) }
+}
+
+func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) ConnectOption {
+	return func(c *connecting) { c.elicit = handler }
 }
 
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
@@ -43,45 +46,63 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	if endpoint == "" {
 		return nil, fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, variable)
 	}
-	scope, _ := ctx.Value(scopeKey{}).(*requestScope)
-	as, _ := ctx.Value(actingKey{}).(*acting)
-	if as != nil && as.subject == "" {
-		return nil, errors.New("ActAs needs the subject of a person")
-	}
 	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
-	options := connecting{peer: peerTransport{scope: scope, acting: as, token: token}}
-	options.http = &options.peer
+	options := connecting{http: peerTransport{token: token}}
 	for _, opt := range opts {
 		opt(&options)
 	}
 	httpClient := &http.Client{Transport: options.http, CheckRedirect: noRedirect}
-	// Every client can be asked. Servers must not assume a client answers: https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr#server-requirements-basic-workflow
-	client := mcp.NewClient(&mcp.Implementation{Name: "holon-go", Version: "0.1.0"}, &mcp.ClientOptions{
-		Capabilities:   &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}, URL: &mcp.URLElicitationCapabilities{}}, Extensions: options.extensions},
-		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
-	})
-	addTaskMethods(client)
-	client.AddSendingMiddleware(knownPeer)
-	var transport mcp.Transport = &mcp.StreamableClientTransport{
+	caps := &mcp.ClientCapabilities{}
+	if options.elicit != nil {
+		caps.Elicitation = &mcp.ElicitationCapabilities{
+			Form: &mcp.FormElicitationCapabilities{},
+			URL:  &mcp.URLElicitationCapabilities{},
+		}
+	}
+	clientOpts := &mcp.ClientOptions{
+		Capabilities:       caps,
+		ElicitationHandler: options.elicit,
+		MultiRoundTrip:     &mcp.MultiRoundTripOptions{Disabled: options.elicit == nil},
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "holon-go", Version: "0.1.0"}, clientOpts)
+	client.AddSendingMiddleware(peerMiddleware)
+	return client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
 		Endpoint:   endpoint,
 		HTTPClient: httpClient,
 		MaxRetries: -1,
-	}
-	if options.transport != nil {
-		transport = options.transport(transport)
-	}
-	return client.Connect(context.WithValue(ctx, connectingKey{}, true), transport, nil)
+	}, nil)
 }
 
 type connectingKey struct{}
 
-// https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
-func knownPeer(next mcp.MethodHandler) mcp.MethodHandler {
+func peerMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-		if method != "server/discover" || ctx.Value(connectingKey{}) == nil {
-			return next(ctx, method, request)
+		switch method {
+		// https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
+		case "server/discover":
+			if ctx.Value(connectingKey{}) != nil {
+				return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
+			}
+		case "subscriptions/listen":
+			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}
-		return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
+		result, err := next(ctx, method, request)
+		if err != nil {
+			return nil, err
+		}
+		switch r := result.(type) {
+		case *mcp.ListToolsResult:
+			r.TTLMs = 0
+		case *mcp.ListPromptsResult:
+			r.TTLMs = 0
+		case *mcp.ListResourcesResult:
+			r.TTLMs = 0
+		case *mcp.ListResourceTemplatesResult:
+			r.TTLMs = 0
+		case *mcp.ReadResourceResult:
+			r.TTLMs = 0
+		}
+		return result, nil
 	}
 }
 
@@ -89,7 +110,11 @@ func noRedirect(*http.Request, []*http.Request) error {
 	return errors.New("MCP endpoint redirects are not allowed")
 }
 
-type acting struct{ subject, actor string }
+type acting struct {
+	subject string
+	actor   string
+	asApp   bool
+}
 
 type actingKey struct{}
 
@@ -100,7 +125,7 @@ type ActAsOption func(*acting)
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
 func ActAs(ctx context.Context, subject string, opts ...ActAsOption) context.Context {
-	a := &acting{subject: subject}
+	a := &acting{subject: strings.TrimSpace(subject)}
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -108,38 +133,51 @@ func ActAs(ctx context.Context, subject string, opts ...ActAsOption) context.Con
 }
 
 // WithActor names app, when it is not this app, as the one acting for the subject, the actor of [RFC 8693 §2.1].
+// An empty app omits the actor header.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
 func WithActor(app string) ActAsOption {
-	return func(a *acting) { a.actor = app }
+	return func(a *acting) { a.actor = strings.TrimSpace(app) }
+}
+
+// AsApp returns a context in which calls to other apps are made as this app alone, carrying no person.
+func AsApp(ctx context.Context) context.Context {
+	return context.WithValue(ctx, actingKey{}, &acting{asApp: true})
 }
 
 type peerTransport struct {
-	scope   *requestScope
-	acting  *acting
-	token   string
-	mcpName string
+	token string
 }
 
-func (t *peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
+func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	ctx := r.Context()
+	as, _ := ctx.Value(actingKey{}).(*acting)
+	scope, _ := ctx.Value(scopeKey{}).(*requestScope)
+	r = r.Clone(ctx)
 	switch {
-	case t.acting != nil:
-		r.Header.Set(runtimecontract.SubjectHeader, t.acting.subject)
-		if t.acting.actor != "" {
-			r.Header.Set(runtimecontract.ActorHeader, t.acting.actor)
+	case as != nil && as.asApp:
+	case as != nil:
+		if as.subject == "" {
+			return nil, errors.New("ActAs needs the subject of a person")
 		}
-	case t.scope != nil && t.scope.token != "" && t.scope.ctx.Err() == nil:
-		r.Header.Set(runtimecontract.ContextHeader, t.scope.token)
+		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
+		if as.actor != "" {
+			r.Header.Set(runtimecontract.ActorHeader, as.actor)
+		}
+	case scope != nil && scope.token != "":
+		if scope.ended.Load() {
+			if scope.identity.Principal != nil {
+				return nil, errors.New("the request this call began in has ended; pass holon.ActAs or holon.AsApp")
+			}
+			break
+		}
+		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
+			return nil, errors.New("the active request's caller context has expired; pass holon.ActAs or holon.AsApp")
+		}
+		r.Header.Set(runtimecontract.ContextHeader, scope.token)
 	}
 	if t.token != "" {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
-	}
-	if t.mcpName != "" {
-		r.Header.Set(nameHeader, t.mcpName)
-	}
-	if r.Header.Get("Mcp-Protocol-Version") == "" {
-		r.Header.Set("Mcp-Protocol-Version", protocolVersion)
 	}
 	return direct.RoundTrip(r)
 }

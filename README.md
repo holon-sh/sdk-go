@@ -43,7 +43,7 @@ holon types generate
 go test ./...
 ```
 
-`holon types generate` writes a package with a typed client for each server into your project's `holon` directory. Bind a client to its server with a `holon.Dependency`, and the Go compiler checks your calls. A misspelled tool name or a wrong argument fails to compile:
+`holon types generate` writes a package with a typed client for each server into your project's `holon` directory. Connect with `holon.Connect` and pass the `*mcp.ClientSession` to the generated client:
 
 ```go
 import (
@@ -52,7 +52,13 @@ import (
 	"example.com/foo/holon/huggingface"
 )
 
-hub := huggingface.Client{Caller: &holon.Dependency{Name: "huggingface", Tools: huggingface.Tools}}
+session, err := holon.Connect(ctx, "huggingface")
+if err != nil {
+	return err
+}
+defer session.Close()
+
+hub := huggingface.Client{Caller: session}
 
 query, limit := "llama", "3"
 
@@ -64,6 +70,8 @@ hub.HubRepoSearch(ctx, huggingface.HubRepoSearchInput{Limit: &limit})
 hub.HubSearch(ctx, huggingface.HubRepoSearchInput{Query: &query})
 // hub.HubSearch undefined (type huggingface.Client has no field or method HubSearch)
 ```
+
+Sessions can be shared across requests. Calls carry the requester's identity from `ctx` (valid for up to 5 minutes per request), or override it per call with `holon.ActAs(ctx, subject)` or `holon.AsApp(ctx)`. Pass `holon.WithActor(app)` only when calling on behalf of another app whose `mayAct` lists this app. Resource subscriptions (`Subscribe`) are not supported on shared sessions.
 
 ## Community
 
