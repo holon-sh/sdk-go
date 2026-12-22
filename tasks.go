@@ -1,13 +1,9 @@
 package holon
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"mime"
-	"net/http"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -95,9 +91,9 @@ func (CancelledTask) detailed()     {}
 // https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks#capability-negotiation
 func (d *Dependency) StartTask(ctx context.Context, params *mcp.CallToolParams) (Started, error) {
 	var created *Task
-	tool, result, err := d.send(ctx, *params, tasks, WithTransport(func(next http.RoundTripper) http.RoundTripper {
-		return creating{next, &created}
-	}))
+	tool, result, err := d.send(ctx, *params, tasks, func(c *connecting) {
+		c.transport = func(t mcp.Transport) mcp.Transport { return observingTransport{t, &created} }
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -154,9 +150,7 @@ func addTaskMethods(client *mcp.Client) {
 }
 
 func requestTask(ctx context.Context, app, method string, params *taskParams) (*taskAnswer, error) {
-	client, err := Connect(ctx, app, tasks, WithTransport(func(next http.RoundTripper) http.RoundTripper {
-		return naming{next, params.TaskID}
-	}))
+	client, err := Connect(ctx, app, tasks, func(c *connecting) { c.peer.mcpName = string(params.TaskID) })
 	if err != nil {
 		return nil, err
 	}
@@ -180,81 +174,34 @@ func (a *taskAnswer) detailed() (DetailedTask, error) {
 	return nil, fmt.Errorf("task %s has unknown status %q", a.ID, a.Status)
 }
 
-type naming struct {
-	next http.RoundTripper
-	id   TaskID
-}
-
-func (n naming) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	r.Header.Set(nameHeader, string(n.id))
-	return n.next.RoundTrip(r)
-}
-
-type creating struct {
-	next    http.RoundTripper
+type observingTransport struct {
+	mcp.Transport
 	created **Task
 }
 
-func (c creating) RoundTrip(r *http.Request) (*http.Response, error) {
-	response, err := c.next.RoundTrip(r)
+func (t observingTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.Transport.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type")); mediaType == "text/event-stream" {
-		response.Body = &eventReader{ReadCloser: response.Body, created: c.created}
-		return response, nil
-	}
-	body, err := io.ReadAll(response.Body)
-	response.Body.Close()
-	if err != nil {
-		return nil, err
-	}
-	response.Body = io.NopCloser(bytes.NewReader(body))
-	observe(body, c.created)
-	return response, nil
+	return observingConn{conn, t.created}, nil
 }
 
-type eventReader struct {
-	io.ReadCloser
-	line    []byte
-	data    []byte
+type observingConn struct {
+	mcp.Connection
 	created **Task
 }
 
-func (r *eventReader) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
-	unread := p[:n]
-	for {
-		line, rest, found := bytes.Cut(unread, []byte("\n"))
-		r.line = append(r.line, line...)
-		if !found {
-			return n, err
-		}
-		r.field(bytes.TrimSuffix(r.line, []byte("\r")))
-		r.line = r.line[:0]
-		unread = rest
-	}
-}
-
-// https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation
-func (r *eventReader) field(line []byte) {
-	if len(line) == 0 {
-		observe(r.data, r.created)
-		r.data = nil
-	} else if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-		r.data = append(append(r.data, bytes.TrimPrefix(value, []byte(" "))...), '\n')
-	}
-}
-
-func observe(message []byte, created **Task) {
-	var response struct {
-		Result struct {
+func (c observingConn) Read(ctx context.Context) (jsonrpc.Message, error) {
+	msg, err := c.Connection.Read(ctx)
+	if resp, ok := msg.(*jsonrpc.Response); ok && resp.Error == nil {
+		var result struct {
 			ResultType string `json:"resultType"`
 			Task
-		} `json:"result"`
+		}
+		if json.Unmarshal(resp.Result, &result) == nil && result.ResultType == resultTypeTask {
+			*c.created = &result.Task
+		}
 	}
-	if json.Unmarshal(message, &response) == nil && response.Result.ResultType == resultTypeTask {
-		*created = &response.Result.Task
-	}
+	return msg, err
 }
