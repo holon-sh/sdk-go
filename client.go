@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -52,18 +53,20 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		transport = wrap(transport)
 	}
 	httpClient := &http.Client{Transport: transport, CheckRedirect: noRedirect}
+	caps := &mcp.ClientCapabilities{}
+	if options.elicit != nil {
+		caps.Elicitation = &mcp.ElicitationCapabilities{
+			Form: &mcp.FormElicitationCapabilities{},
+			URL:  &mcp.URLElicitationCapabilities{},
+		}
+	}
 	clientOpts := &mcp.ClientOptions{
-		Capabilities: &mcp.ClientCapabilities{
-			Elicitation: &mcp.ElicitationCapabilities{
-				Form: &mcp.FormElicitationCapabilities{},
-				URL:  &mcp.URLElicitationCapabilities{},
-			},
-		},
+		Capabilities:       caps,
 		ElicitationHandler: options.elicit,
 		MultiRoundTrip:     &mcp.MultiRoundTripOptions{Disabled: options.elicit == nil},
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "holon-go", Version: "0.1.0"}, clientOpts)
-	client.AddSendingMiddleware(knownPeer)
+	client.AddSendingMiddleware(peerMiddleware)
 	return client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
 		Endpoint:   endpoint,
 		HTTPClient: httpClient,
@@ -73,12 +76,33 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 
 type connectingKey struct{}
 
-func knownPeer(next mcp.MethodHandler) mcp.MethodHandler {
+func peerMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-		if method != "server/discover" || ctx.Value(connectingKey{}) == nil {
-			return next(ctx, method, request)
+		switch method {
+		case "server/discover":
+			if ctx.Value(connectingKey{}) != nil {
+				return &mcp.DiscoverResult{SupportedVersions: []string{"2026-07-28"}}, nil
+			}
+		case "subscriptions/listen":
+			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}
-		return &mcp.DiscoverResult{SupportedVersions: []string{"2026-07-28"}}, nil
+		result, err := next(ctx, method, request)
+		if err != nil {
+			return nil, err
+		}
+		switch r := result.(type) {
+		case *mcp.ListToolsResult:
+			r.TTLMs = 0
+		case *mcp.ListPromptsResult:
+			r.TTLMs = 0
+		case *mcp.ListResourcesResult:
+			r.TTLMs = 0
+		case *mcp.ListResourceTemplatesResult:
+			r.TTLMs = 0
+		case *mcp.ReadResourceResult:
+			r.TTLMs = 0
+		}
+		return result, nil
 	}
 }
 
@@ -146,6 +170,9 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 				return nil, errors.New("the request this call began in has ended; pass holon.ActAs or holon.AsApp")
 			}
 			break
+		}
+		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
+			return nil, errors.New("the active request's caller context has expired; pass holon.ActAs or holon.AsApp")
 		}
 		r.Header.Set(runtimecontract.ContextHeader, scope.token)
 	}

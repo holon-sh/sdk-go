@@ -54,9 +54,10 @@ type RequestContext struct {
 type scopeKey struct{}
 
 type requestScope struct {
-	token    string
-	identity RequestContext
-	ended    atomic.Bool
+	token     string
+	identity  RequestContext
+	expiresAt time.Time
+	ended     atomic.Bool
 }
 
 func Context(ctx context.Context) RequestContext {
@@ -78,6 +79,7 @@ func admit(r *http.Request) (*requestScope, bool) {
 		return nil, false
 	}
 	var claims *struct {
+		Exp       float64 `json:"exp"`
 		Principal *struct {
 			Issuer   string                     `json:"iss"`
 			Subject  string                     `json:"sub"`
@@ -97,6 +99,9 @@ func admit(r *http.Request) (*requestScope, bool) {
 		payload, err := base64.RawURLEncoding.DecodeString(form[1])
 		if err != nil || jsonv2.Unmarshal(payload, &claims) != nil || claims == nil {
 			return nil, false
+		}
+		if claims.Exp > 0 {
+			scope.expiresAt = time.Unix(int64(claims.Exp), 0)
 		}
 	}
 	if len(callers) == 1 {

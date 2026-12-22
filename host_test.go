@@ -309,6 +309,22 @@ func TestRequestContext(t *testing.T) {
 			})
 		}
 		wg.Wait()
+
+		expiredApp := mcp.NewServer(&mcp.Implementation{Name: "expired", Version: "1"}, nil)
+		mcp.AddTool(expiredApp, &mcp.Tool{Name: "check"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]string, error) {
+			_, err := readFrom(ctx, shared)
+			msg := ""
+			if err != nil {
+				msg = err.Error()
+			}
+			return nil, map[string]string{"err": msg}, nil
+		})
+		expOrigin, _ := serve(t.Context(), t, expiredApp)
+		expRes := callTool(t, expOrigin+"/mcp", http.Header{"X-Holon-Context": {token(`{"exp":1,"principal":{"iss":"issuer","sub":"alice"}}`)}}, "check")
+		raw, _ := json.Marshal(expRes.StructuredContent)
+		if !strings.Contains(string(raw), "has expired") {
+			t.Errorf("expired context call did not fail fast: %s", raw)
+		}
 	})
 	t.Run("malformed", func(t *testing.T) {
 		t.Setenv("HOLON_PLATFORM", "1")
@@ -412,6 +428,83 @@ func TestPeerCalls(t *testing.T) {
 	defer moving.Close()
 	if _, err := moving.ListTools(t.Context(), nil); err == nil || followed.Load() || seen.Load() != http.StatusTemporaryRedirect {
 		t.Errorf("redirect followed or unseen: %v, saw %d", err, seen.Load())
+	}
+
+	var resourceHits atomic.Int32
+	peer.AddResource(&mcp.Resource{URI: "secret://item", Name: "item"}, func(_ context.Context, r *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		hit := resourceHits.Add(1)
+		return &mcp.ReadResourceResult{
+			Cacheable: mcp.Cacheable{TTLMs: 60000, CacheScope: "private"},
+			Contents:  []*mcp.ResourceContents{{URI: r.Params.URI, Text: r.Extra.Header.Get("X-Holon-Subject") + "#" + strconv.Itoa(int(hit))}},
+		}, nil
+	})
+	shared, err := holon.Connect(t.Context(), "peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shared.Close()
+	r1, err := shared.ReadResource(holon.ActAs(t.Context(), "alice"), &mcp.ReadResourceParams{URI: "secret://item"})
+	if err != nil || r1.Contents[0].Text != "alice#1" {
+		t.Fatalf("first private read: %+v, %v", r1, err)
+	}
+	r2, err := shared.ReadResource(holon.ActAs(t.Context(), "bob"), &mcp.ReadResourceParams{URI: "secret://item"})
+	if err != nil || r2.Contents[0].Text != "bob#2" {
+		t.Fatalf("second private read leaked cache: %+v, %v", r2, err)
+	}
+	r3, err := shared.ReadResource(holon.AsApp(t.Context()), &mcp.ReadResourceParams{URI: "secret://item"})
+	if err != nil || r3.Contents[0].Text != "#3" {
+		t.Fatalf("asApp read leaked cache: %+v, %v", r3, err)
+	}
+
+	var listenHits atomic.Int32
+	peer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if method == "subscriptions/listen" {
+				listenHits.Add(1)
+			}
+			return next(ctx, method, request)
+		}
+	})
+	_ = shared.Subscribe(holon.ActAs(t.Context(), "alice"), &mcp.SubscribeParams{URI: "secret://item"})
+	time.Sleep(30 * time.Millisecond)
+	if listenHits.Load() != 0 {
+		t.Errorf("subscriptions/listen reached peer %d times", listenHits.Load())
+	}
+	var gotElicitCap atomic.Bool
+	mcp.AddTool(peer, &mcp.Tool{Name: "checkcap"}, func(_ context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
+		raw, _ := json.Marshal(req.Params.Meta)
+		gotElicitCap.Store(strings.Contains(string(raw), `"elicitation"`))
+		return nil, map[string]any{"ok": true}, nil
+	})
+	if _, err := shared.CallTool(t.Context(), &mcp.CallToolParams{Name: "checkcap", Arguments: map[string]any{}}); err != nil {
+		t.Fatalf("checkcap: %v", err)
+	}
+	if gotElicitCap.Load() {
+		t.Error("default Connect advertised elicitation without WithElicitation")
+	}
+
+	var gotTenant atomic.Value
+	mcp.AddTool(peer, &mcp.Tool{
+		Name: "routed",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"tenant": map[string]any{"type": "string", "x-mcp-header": "Tenant"},
+			},
+			"required": []string{"tenant"},
+		},
+	}, func(_ context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
+		gotTenant.Store(req.Extra.Header.Get("Mcp-Param-Tenant"))
+		return nil, map[string]any{"ok": true}, nil
+	})
+	if _, err := shared.ListTools(t.Context(), nil); err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if _, err := shared.CallTool(t.Context(), &mcp.CallToolParams{Name: "routed", Arguments: map[string]any{"tenant": "acme"}}); err != nil {
+		t.Fatalf("routed CallTool: %v", err)
+	}
+	if gotTenant.Load() != "acme" {
+		t.Errorf("Mcp-Param-Tenant = %v, want acme", gotTenant.Load())
 	}
 }
 

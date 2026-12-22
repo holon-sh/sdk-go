@@ -71,7 +71,7 @@ hub.HubSearch(ctx, huggingface.HubRepoSearchInput{Query: &query})
 // hub.HubSearch undefined (type huggingface.Client has no field or method HubSearch)
 ```
 
-Sessions can be shared across requests. Calls carry the requester's identity from `ctx`, or override it per call with `holon.ActAs(ctx, subject, holon.WithActor(app))` or `holon.AsApp(ctx)`.
+Sessions can be shared across requests. Calls carry the requester's identity from `ctx` (valid for up to 5 minutes per request), or override it per call with `holon.ActAs(ctx, subject)` or `holon.AsApp(ctx)`. Pass `holon.WithActor(app)` only when calling on behalf of another app whose `mayAct` lists this app. Resource subscriptions (`Subscribe`) are not supported on shared sessions.
 
 ## Community
 
