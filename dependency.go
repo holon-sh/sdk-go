@@ -59,9 +59,13 @@ func (d *Dependency) CallTool(ctx context.Context, params *mcp.CallToolParams) (
 }
 
 func (d *Dependency) send(ctx context.Context, params mcp.CallToolParams, opts ...ConnectOption) (*mcp.Tool, *mcp.CallToolResult, error) {
-	tool, err := d.tool(params)
-	if err != nil {
-		return nil, nil, err
+	index := slices.IndexFunc(d.Tools, func(tool *mcp.Tool) bool { return tool.Name == params.Name })
+	if index < 0 {
+		return nil, nil, fmt.Errorf("unknown tool %s.%s", d.Name, params.Name)
+	}
+	tool := d.Tools[index]
+	if err := validate(tool.InputSchema, params.Arguments); err != nil {
+		return nil, nil, fmt.Errorf("arguments for %s.%s: %w", d.Name, tool.Name, err)
 	}
 	client, err := Connect(ctx, d.Name, opts...)
 	if err != nil {
@@ -84,18 +88,6 @@ func (d *Dependency) send(ctx context.Context, params mcp.CallToolParams, opts .
 			}
 		}
 	}
-}
-
-func (d *Dependency) tool(params mcp.CallToolParams) (*mcp.Tool, error) {
-	index := slices.IndexFunc(d.Tools, func(tool *mcp.Tool) bool { return tool.Name == params.Name })
-	if index < 0 {
-		return nil, fmt.Errorf("unknown tool %s.%s", d.Name, params.Name)
-	}
-	tool := d.Tools[index]
-	if err := validate(tool.InputSchema, params.Arguments); err != nil {
-		return nil, fmt.Errorf("arguments for %s.%s: %w", d.Name, tool.Name, err)
-	}
-	return tool, nil
 }
 
 func (d *Dependency) output(tool *mcp.Tool, result *mcp.CallToolResult) error {
