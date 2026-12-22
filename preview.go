@@ -1,6 +1,7 @@
 package holon
 
 import (
+	"cmp"
 	"encoding/binary"
 	"io"
 	"net/http"
@@ -81,52 +82,41 @@ func withPreview(page string, r *http.Request, m media) string {
 		}
 	}
 	forwarded := func(name, otherwise string) string {
-		values := r.Header.Values(name)
-		if len(values) == 0 {
-			return otherwise
-		}
-		first, _, _ := strings.Cut(values[0], ",")
-		return strings.TrimSpace(first)
+		first, _, _ := strings.Cut(r.Header.Get(name), ",")
+		return cmp.Or(strings.TrimSpace(first), otherwise)
 	}
 	origin := forwarded("X-Forwarded-Proto", "http") + "://" + forwarded("X-Forwarded-Host", r.Host) + strings.TrimRight(forwarded("X-Forwarded-Prefix", ""), "/")
 	width, height := strconv.FormatUint(uint64(m.width), 10), strconv.FormatUint(uint64(m.height), 10)
 	own := has["og:image"] || has["og:image:url"] || has["og:video"] || has["og:video:url"] || has["twitter:image"] || has["twitter:player"]
-	playing := m.video && !own
-	card := "summary_large_image"
-	if playing {
-		card = "player"
-	}
-	groups := [][][2]string{
-		{{"og:type", "website"}},
-		{{"og:title", title}},
-		{{"og:description", description}},
-		{{"og:url", origin + r.URL.EscapedPath()}},
-	}
-	if !own {
-		groups = append(groups, [][2]string{{"og:image", origin + "/og.png"}, {"og:image:width", width}, {"og:image:height", height}})
-	}
-	if playing {
-		groups = append(groups, [][2]string{{"og:video", origin + "/og.mp4"}, {"og:video:type", "video/mp4"}})
-	}
-	groups = append(groups, [][2]string{{"twitter:card", card}})
-	if playing {
-		groups = append(groups, [][2]string{
-			{"twitter:player", origin + "/og-player.html"}, {"twitter:player:width", width}, {"twitter:player:height", height},
-			{"twitter:player:stream", origin + "/og.mp4"}, {"twitter:player:stream:content_type", "video/mp4"},
-		})
-	}
 	var tags strings.Builder
-	for _, group := range groups {
-		if group[0][1] == "" || has[group[0][0]] {
-			continue
+	emit := func(pairs ...[2]string) {
+		if pairs[0][1] == "" || has[pairs[0][0]] {
+			return
 		}
-		for _, tag := range group {
+		for _, tag := range pairs {
 			key := "name"
 			if strings.HasPrefix(tag[0], "og:") {
 				key = "property"
 			}
 			tags.WriteString("<meta " + key + `="` + tag[0] + `" content="` + escaper.Replace(tag[1]) + `">`)
 		}
+	}
+	emit([2]string{"og:type", "website"})
+	emit([2]string{"og:title", title})
+	emit([2]string{"og:description", description})
+	emit([2]string{"og:url", origin + r.URL.EscapedPath()})
+	if !own {
+		emit([2]string{"og:image", origin + "/og.png"}, [2]string{"og:image:width", width}, [2]string{"og:image:height", height})
+	}
+	if m.video && !own {
+		emit([2]string{"og:video", origin + "/og.mp4"}, [2]string{"og:video:type", "video/mp4"})
+		emit([2]string{"twitter:card", "player"})
+		emit(
+			[2]string{"twitter:player", origin + "/og-player.html"}, [2]string{"twitter:player:width", width}, [2]string{"twitter:player:height", height},
+			[2]string{"twitter:player:stream", origin + "/og.mp4"}, [2]string{"twitter:player:stream:content_type", "video/mp4"},
+		)
+	} else {
+		emit([2]string{"twitter:card", "summary_large_image"})
 	}
 	at := len(prolog.FindString(page))
 	return page[:at] + tags.String() + page[at:]
