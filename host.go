@@ -27,6 +27,9 @@ import (
 )
 
 const (
+	// markdownType is Markdown's media type with the charset that [RFC 7763 §2] requires.
+	//
+	// [RFC 7763 §2]: https://www.rfc-editor.org/rfc/rfc7763.html#section-2
 	markdownType    = "text/markdown; charset=utf-8"
 	shutdownTimeout = 5 * time.Second
 )
@@ -70,7 +73,10 @@ func Context(ctx context.Context) RequestContext {
 var (
 	contextForm = regexp.MustCompile(`^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$`)
 	callerForm  = regexp.MustCompile(`^([^/]+)/([^/]+)$`)
-	qvalue      = regexp.MustCompile(`^(0(\.[0-9]{0,3})?|1(\.0{0,3})?)$`)
+	// qvalue is at most three decimals between 0 and 1 ([RFC 9110 §12.4.2]).
+	//
+	// [RFC 9110 §12.4.2]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2
+	qvalue = regexp.MustCompile(`^(0(\.[0-9]{0,3})?|1(\.0{0,3})?)$`)
 )
 
 func admit(r *http.Request) (*requestScope, bool) {
@@ -100,7 +106,7 @@ func admit(r *http.Request) (*requestScope, bool) {
 		if err != nil || jsonv2.Unmarshal(payload, &claims) != nil || claims == nil {
 			return nil, false
 		}
-		if claims.Exp > 0 {
+		if claims.Exp != 0 {
 			scope.expiresAt = time.Unix(int64(claims.Exp), 0)
 		}
 	}
@@ -161,11 +167,12 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			dir, file := path.Split(r.URL.Path)
 			switch {
-			case r.URL.EscapedPath() == "/mcp" || strings.HasPrefix(r.URL.EscapedPath(), "/mcp/") && dir == "/mcp/" &&
+			case r.URL.EscapedPath() == protocol.MCPPath || strings.HasPrefix(r.URL.EscapedPath(), protocol.MCPPathPrefix) && dir == protocol.MCPPathPrefix &&
 				file != "" && file != "." && file != "..":
 				scope := &requestScope{}
 				if platform {
 					var ok bool
+					// A context the waypoint could not have sent is a malformed request (RFC 9110 §15.5.1).
 					if scope, ok = admit(r); !ok {
 						http.Error(w, "Malformed Holon context", http.StatusBadRequest)
 						return
@@ -174,7 +181,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 				defer scope.ended.Store(true)
 				r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
 				for name := range r.Header {
-					if credentialHeader(name) {
+					if strings.EqualFold(name, protocol.HeaderAuthorization) || strings.HasPrefix(strings.ToLower(name), "x-holon-") {
 						r.Header.Del(name)
 					}
 				}
@@ -201,10 +208,11 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	return cmp.Or(ctx.Err(), err)
 }
 
-func credentialHeader(name string) bool {
-	return strings.EqualFold(name, protocol.HeaderAuthorization) || strings.HasPrefix(strings.ToLower(name), "x-holon-")
-}
-
+// An HTML page names its Markdown twin ([RFC 8288 §3]), and which of the two a request gets depends on its Accept
+// ([RFC 9110 §12.5.5]).
+//
+// [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
+// [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
 func frontend(w http.ResponseWriter, r *http.Request, directory string) {
 	root, err := os.OpenRoot(directory)
 	if err != nil {
@@ -219,7 +227,8 @@ func frontend(w http.ResponseWriter, r *http.Request, directory string) {
 	}
 	defer file.file.Close()
 	contentType := fileType(file.name)
-	if hypertext(contentType) {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	if strings.TrimSpace(mediaType) == "text/html" {
 		twin := file.name + ".md"
 		if file.index {
 			twin = strings.TrimSuffix(file.name, "html") + "md"
@@ -228,18 +237,16 @@ func frontend(w http.ResponseWriter, r *http.Request, directory string) {
 			defer md.file.Close()
 			w.Header().Set("Vary", "Accept")
 			if prefersMarkdown(r.Header.Values("Accept")) {
-				w.Header().Set("Content-Type", markdownType)
-				w.Header().Set("X-Content-Type-Options", "nosniff")
-				http.ServeContent(w, r, md.name, md.info.ModTime(), md.file)
-				return
+				file, contentType = md, markdownType
+			} else {
+				escaped := r.URL.EscapedPath()
+				last := escaped[strings.LastIndex(escaped, "/")+1:]
+				reference := last + ".md"
+				if file.index {
+					reference = strings.TrimPrefix(last+"/index.md", "/")
+				}
+				w.Header().Set("Link", "<./"+reference+`>; rel="alternate"; type="text/markdown"`)
 			}
-			escaped := r.URL.EscapedPath()
-			last := escaped[strings.LastIndex(escaped, "/")+1:]
-			reference := last + ".md"
-			if file.index {
-				reference = strings.TrimPrefix(last+"/index.md", "/")
-			}
-			w.Header().Set("Link", "<./"+reference+`>; rel="alternate"; type="text/markdown"`)
 		}
 	}
 	w.Header().Set("Content-Type", contentType)
@@ -255,12 +262,13 @@ type pageFile struct {
 }
 
 func openRegular(root *os.Root, name string) (pageFile, bool) {
-	info, err := root.Stat(name)
-	if err != nil || !info.Mode().IsRegular() {
-		return pageFile{}, false
-	}
 	file, err := root.Open(name)
 	if err != nil {
+		return pageFile{}, false
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		file.Close()
 		return pageFile{}, false
 	}
 	return pageFile{file, info, name, false}, true
@@ -279,6 +287,9 @@ func page(root *os.Root, urlPath string) (pageFile, bool) {
 	return openRegular(root, name)
 }
 
+// fileType is a file's media type by its extension, with .md registered as Markdown's by [RFC 7763 §2].
+//
+// [RFC 7763 §2]: https://www.rfc-editor.org/rfc/rfc7763.html#section-2
 func fileType(name string) string {
 	if filepath.Ext(name) == ".md" {
 		return markdownType
@@ -286,11 +297,10 @@ func fileType(name string) string {
 	return cmp.Or(mime.TypeByExtension(filepath.Ext(name)), "application/octet-stream")
 }
 
-func hypertext(contentType string) bool {
-	mediaType, _, _ := strings.Cut(contentType, ";")
-	return strings.TrimSpace(mediaType) == "text/html"
-}
-
+// prefersMarkdown reports whether a request's [Accept] prefers Markdown to HTML, by the quality of each one's most
+// specific range, with a tie going to Markdown only when the field names it.
+//
+// [Accept]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1
 func prefersMarkdown(accept []string) bool {
 	ranges := map[string]float64{}
 	for field := range strings.SplitSeq(strings.Join(accept, ","), ",") {
@@ -320,6 +330,9 @@ func prefersMarkdown(accept []string) bool {
 	return markdown > 0 && (markdown > html || markdown == html && named)
 }
 
+// missing answers a 404 that explains itself to a request that prefers Markdown ([RFC 9110 §15.5.5]).
+//
+// [RFC 9110 §15.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5
 func missing(w http.ResponseWriter, r *http.Request, directory string) {
 	w.Header().Set("Vary", "Accept")
 	if !prefersMarkdown(r.Header.Values("Accept")) {

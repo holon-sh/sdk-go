@@ -78,6 +78,7 @@ type connectingKey struct{}
 func peerMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
 		switch method {
+		// https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
 		case "server/discover":
 			if ctx.Value(connectingKey{}) != nil {
 				return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
@@ -177,9 +178,6 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if t.token != "" {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
-	}
-	if r.Header.Get("Mcp-Protocol-Version") == "" {
-		r.Header.Set("Mcp-Protocol-Version", protocolVersion)
 	}
 	return direct.RoundTrip(r)
 }
