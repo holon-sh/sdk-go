@@ -204,7 +204,12 @@ func WithFrontend(dir string, opts ...FrontendOption) Option {
 
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
 // the process receives SIGTERM, after which requests in flight finish.
+// When HOLON_EXTRACT=1 is set, Serve writes the server's MCP catalog as JSON to stdout over an in-memory transport and
+// returns without opening a network listener.
 func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
+	if os.Getenv(extractEnv) == "1" {
+		return extractCatalog(ctx, server, os.Stdout, os.Getenv(extractExtensionsEnv))
+	}
 	var o options
 	for _, opt := range opts {
 		opt(&o)
