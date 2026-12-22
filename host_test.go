@@ -72,25 +72,6 @@ func listening(address string) bool {
 	return err == nil
 }
 
-// forging sends headers only Holon's waypoint may set, and counts the responses still open.
-type forging struct {
-	header http.Header
-	open   *sync.WaitGroup
-}
-
-func (f forging) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	for name, values := range f.header {
-		r.Header[name] = values
-	}
-	response, err := http.DefaultTransport.RoundTrip(r)
-	if err == nil {
-		f.open.Add(1)
-		response.Body = &closing{ReadCloser: response.Body, close: sync.OnceFunc(f.open.Done)}
-	}
-	return response, err
-}
-
 type closing struct {
 	io.ReadCloser
 
@@ -107,8 +88,20 @@ func (b *closing) Close() error {
 func callTool(t *testing.T, endpoint string, header http.Header, name string) *mcp.CallToolResult {
 	t.Helper()
 	var open sync.WaitGroup
+	transport := roundTrip(func(r *http.Request) (*http.Response, error) {
+		r = r.Clone(r.Context())
+		for k, values := range header {
+			r.Header[k] = values
+		}
+		response, err := http.DefaultTransport.RoundTrip(r)
+		if err == nil {
+			open.Add(1)
+			response.Body = &closing{ReadCloser: response.Body, close: sync.OnceFunc(open.Done)}
+		}
+		return response, err
+	})
 	client, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(t.Context(), &mcp.StreamableClientTransport{
-		Endpoint: endpoint, HTTPClient: &http.Client{Transport: forging{header, &open}}, DisableStandaloneSSE: true, MaxRetries: -1,
+		Endpoint: endpoint, HTTPClient: &http.Client{Transport: transport}, DisableStandaloneSSE: true, MaxRetries: -1,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -121,6 +114,31 @@ func callTool(t *testing.T, endpoint string, header http.Header, name string) *m
 		t.Fatalf("%s: %v %s", name, err, data)
 	}
 	return result
+}
+
+func fetch(t *testing.T, method, url string, header http.Header) (*http.Response, string) {
+	t.Helper()
+	request, _ := http.NewRequestWithContext(t.Context(), method, url, nil)
+	if header != nil {
+		request.Header = header
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	return response, string(body)
+}
+
+func writeFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		path := filepath.Join(root, name)
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(content), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 type credentials struct {
@@ -330,28 +348,13 @@ func TestPeerCalls(t *testing.T) {
 func TestFrontend(t *testing.T) {
 	t.Chdir(t.TempDir())
 	origin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend("web"))
-	fetch := func(method, path string) (*http.Response, string) {
-		t.Helper()
-		request, _ := http.NewRequestWithContext(t.Context(), method, origin+path, nil)
-		response, err := http.DefaultClient.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer response.Body.Close()
-		body, _ := io.ReadAll(response.Body)
-		return response, string(body)
-	}
-	if response, _ := fetch(http.MethodGet, "/"); response.StatusCode != http.StatusNotFound {
+	if response, _ := fetch(t, http.MethodGet, origin+"/", nil); response.StatusCode != http.StatusNotFound {
 		t.Fatalf("unbuilt frontend: %d", response.StatusCode)
 	}
-	for name, content := range map[string]string{
+	writeFiles(t, ".", map[string]string{
 		"web/index.html": "<h1>Page</h1>", "web/style.css": "h1 {}", "web/LICENSE": "Licence",
 		"web/docs/index.html": "<h1>Docs</h1>", "web/empty/.keep": "", "web/.private": "Hidden", "secret": "Outside",
-	} {
-		if err := errors.Join(os.MkdirAll(filepath.Dir(name), 0o755), os.WriteFile(name, []byte(content), 0o644)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 	if err := errors.Join(os.Symlink("../secret", "web/escape"), os.Symlink("style.css", "web/alias.css")); err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +375,7 @@ func TestFrontend(t *testing.T) {
 		"/missing":                {},
 		"/mcp/app/page":           {},
 	} {
-		response, body := fetch(http.MethodGet, path)
+		response, body := fetch(t, http.MethodGet, origin+path, nil)
 		status := http.StatusOK
 		if want.body == "" {
 			status = http.StatusNotFound
@@ -382,10 +385,10 @@ func TestFrontend(t *testing.T) {
 			t.Errorf("%s: %d %v %q", path, response.StatusCode, response.Header, body)
 		}
 	}
-	if response, _ := fetch(http.MethodHead, "/"); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != html {
+	if response, _ := fetch(t, http.MethodHead, origin+"/", nil); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != html {
 		t.Errorf("HEAD: %d %v", response.StatusCode, response.Header)
 	}
-	if response, _ := fetch(http.MethodPost, "/"); response.StatusCode != http.StatusNotFound {
+	if response, _ := fetch(t, http.MethodPost, origin+"/", nil); response.StatusCode != http.StatusNotFound {
 		t.Errorf("POST: %d", response.StatusCode)
 	}
 }

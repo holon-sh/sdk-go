@@ -1,11 +1,7 @@
 package holon_test
 
 import (
-	"errors"
-	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -25,12 +21,7 @@ type pageResponse struct {
 func servePage(t *testing.T, files map[string]string) string {
 	t.Helper()
 	root := t.TempDir()
-	for name, content := range files {
-		path := filepath.Join(root, name)
-		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(content), 0o644)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeFiles(t, root, files)
 	origin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend(root))
 	return origin
 }
@@ -40,18 +31,13 @@ func servePages(t *testing.T, files map[string]string) func(path, accept string)
 	origin := servePage(t, files)
 	return func(path, accept string) pageResponse {
 		t.Helper()
-		request, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+path, nil)
+		var header http.Header
 		if accept != "" {
-			request.Header.Set("Accept", accept)
+			header = http.Header{"Accept": {accept}}
 		}
-		response, err := http.DefaultClient.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer response.Body.Close()
-		body, _ := io.ReadAll(response.Body)
-		header := response.Header.Get
-		return pageResponse{response.StatusCode, header("Content-Type"), header("Vary"), header("Link"), string(body)}
+		response, body := fetch(t, http.MethodGet, origin+path, header)
+		headerGet := response.Header.Get
+		return pageResponse{response.StatusCode, headerGet("Content-Type"), headerGet("Vary"), headerGet("Link"), body}
 	}
 }
 

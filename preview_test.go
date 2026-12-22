@@ -2,7 +2,6 @@ package holon_test
 
 import (
 	"encoding/binary"
-	"io"
 	"maps"
 	"net/http"
 	"slices"
@@ -73,26 +72,15 @@ func TestPagePreview(t *testing.T) {
 		files := map[string]string{"docs/index.html": c.page("")}
 		maps.Copy(files, c.files)
 		origin := servePage(t, files)
-		request, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/docs/", nil)
-		request.Header.Set("X-Forwarded-Proto", "https, http")
-		request.Header.Set("X-Forwarded-Host", "board.example, gateway.internal")
-		request.Header.Set("X-Forwarded-Prefix", "/board/")
-		response, err := http.DefaultClient.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, _ := io.ReadAll(response.Body)
-		response.Body.Close()
-		if want := c.page(tags(c.added)); string(body) != want {
+		_, body := fetch(t, http.MethodGet, origin+"/docs/", http.Header{
+			"X-Forwarded-Proto":  {"https, http"},
+			"X-Forwarded-Host":   {"board.example, gateway.internal"},
+			"X-Forwarded-Prefix": {"/board/"},
+		})
+		if want := c.page(tags(c.added)); body != want {
 			t.Errorf("%s: got %q, want %q", c.name, body, want)
 		}
-		request, _ = http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/og-player.html", nil)
-		response, err = http.DefaultClient.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		response.Body.Close()
-		if response.StatusCode != c.player {
+		if response, _ := fetch(t, http.MethodGet, origin+"/og-player.html", nil); response.StatusCode != c.player {
 			t.Errorf("%s: player %d", c.name, response.StatusCode)
 		}
 	}
