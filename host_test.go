@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -591,6 +592,124 @@ func TestFrontend(t *testing.T) {
 	}
 	if response, _ := fetch(t, http.MethodPost, origin+"/", nil); response.StatusCode != http.StatusNotFound {
 		t.Errorf("POST: %d", response.StatusCode)
+	}
+}
+
+func TestFrontendFallback(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeFiles(t, ".", map[string]string{
+		"web/reports/index.html":          "<main><h1>Live</h1></main>",
+		"web/reports/printful/index.html": "<main><h1>Printful</h1></main>",
+		"web/handwritten/index.html":      "<main><h1>Generated</h1></main>",
+		"web/handwritten/index.md":        "# Handwritten\n",
+		"web/.private":                    "Hidden",
+		"secret":                          "Outside",
+	})
+	var seen []string
+	var seenMu sync.Mutex
+	fallback := holon.WithFallback(func(u url.URL) holon.Fallback {
+		seenMu.Lock()
+		seen = append(seen, u.Path)
+		seenMu.Unlock()
+		switch u.Path {
+		case "/reports/printful/":
+			return holon.ServeFile("/reports/index.html")
+		case "/reports/acme.com/":
+			return holon.ServeFile("/reports/index.html")
+		case "/reports/handwritten/":
+			return holon.ServeFile("/handwritten/")
+		case "/reports/acme.com":
+			return holon.PermanentRedirect("/reports/acme.com/")
+		case "/old":
+			return holon.Redirect("/reports/?domain=" + u.Query().Get("domain"))
+		case "/escape":
+			return holon.ServeFile("../secret")
+		case "/hidden-target":
+			return holon.ServeFile("/.private")
+		case "/missing-target":
+			return holon.ServeFile("/reports/missing.html")
+		case "/.private", "/reports/.env", "/reports/acme.com/.md":
+			return holon.ServeFile("/reports/index.html")
+		}
+		return holon.Fallback{}
+	})
+	origin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend("web", fallback))
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	get := func(method, path string, accept string) (*http.Response, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, origin+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		resp, err := noRedirect.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, string(body)
+	}
+
+	const md = "text/markdown; charset=utf-8"
+	if resp, body := get(http.MethodGet, "/reports/printful/", ""); resp.StatusCode != http.StatusOK || body != "<main><h1>Printful</h1></main>" {
+		t.Errorf("existing file should beat fallback: %d %q", resp.StatusCode, body)
+	}
+	if resp, body := get(http.MethodGet, "/reports/acme.com/", ""); resp.StatusCode != http.StatusOK ||
+		body != "<main><h1>Live</h1></main>" ||
+		resp.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
+		resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("fallback file: %d %v %q", resp.StatusCode, resp.Header, body)
+	}
+	for _, tc := range []struct{ path, accept string }{
+		{"/reports/handwritten/", "text/markdown"},
+		{"/reports/handwritten/index.md", ""},
+	} {
+		if resp, body := get(http.MethodGet, tc.path, tc.accept); resp.StatusCode != http.StatusOK ||
+			resp.Header.Get("Content-Type") != md || body != "# Handwritten\n" {
+			t.Errorf("handwritten twin %s (%s): %d %v %q", tc.path, tc.accept, resp.StatusCode, resp.Header, body)
+		}
+	}
+	for _, tc := range []struct {
+		method, path, location string
+		status                 int
+	}{
+		{http.MethodGet, "/reports/acme.com", "/reports/acme.com/", http.StatusMovedPermanently},
+		{http.MethodHead, "/reports/acme.com", "/reports/acme.com/", http.StatusMovedPermanently},
+		{http.MethodGet, "/old?domain=acme.com", "/reports/?domain=acme.com", http.StatusFound},
+	} {
+		if resp, _ := get(tc.method, tc.path, ""); resp.StatusCode != tc.status || resp.Header.Get("Location") != tc.location {
+			t.Errorf("%s %s: %d %q", tc.method, tc.path, resp.StatusCode, resp.Header.Get("Location"))
+		}
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/reports/acme.com/trace.json"},
+		{http.MethodGet, "/reports/acme.com.md"},
+		{http.MethodGet, "/reports/acme.com/.md"},
+		{http.MethodGet, "/.md"},
+		{http.MethodGet, "/.private"},
+		{http.MethodGet, "/%2eprivate"},
+		{http.MethodGet, "/reports/.env"},
+		{http.MethodGet, "/escape"},
+		{http.MethodGet, "/hidden-target"},
+		{http.MethodGet, "/missing-target"},
+		{http.MethodPost, "/reports/acme.com/"},
+	} {
+		if resp, _ := get(tc.method, tc.path, ""); resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s %s: expected 404, got %d", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	for _, p := range seen {
+		if strings.Contains("/"+p, "/.") {
+			t.Errorf("fallback resolver was called for hidden path %q", p)
+		}
 	}
 }
 

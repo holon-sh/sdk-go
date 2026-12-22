@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -136,12 +137,69 @@ func admit(r *http.Request) (*requestScope, bool) {
 // Option configures Serve.
 type Option func(*options)
 
-type options struct{ frontend string }
+type options struct{ frontend frontendConfig }
+
+type FrontendOption func(*frontendConfig)
+
+type frontendConfig struct {
+	dir      string
+	fallback func(url.URL) Fallback
+}
+
+type fallbackKind uint8
+
+const (
+	fallbackNone fallbackKind = iota
+	fallbackFile
+	fallbackRedirect
+)
+
+// Fallback is how a frontend answers a GET or HEAD request that matches no file on disk. The zero value answers 404.
+type Fallback struct {
+	kind   fallbackKind
+	target string
+	status int
+}
+
+// ServeFile answers a missing request with path inside the frontend directory.
+func ServeFile(path string) Fallback {
+	if path == "" {
+		return Fallback{}
+	}
+	return Fallback{kind: fallbackFile, target: path}
+}
+
+// Redirect answers a missing request with a 302 redirect to location.
+func Redirect(location string) Fallback {
+	if location == "" {
+		return Fallback{}
+	}
+	return Fallback{kind: fallbackRedirect, target: location, status: http.StatusFound}
+}
+
+// PermanentRedirect answers a missing request with a 301 redirect to location.
+func PermanentRedirect(location string) Fallback {
+	if location == "" {
+		return Fallback{}
+	}
+	return Fallback{kind: fallbackRedirect, target: location, status: http.StatusMovedPermanently}
+}
+
+// WithFallback resolves GET and HEAD requests that match no file in the frontend directory.
+func WithFallback(resolve func(url.URL) Fallback) FrontendOption {
+	return func(c *frontendConfig) { c.fallback = resolve }
+}
 
 // WithFrontend serves dir, such as a built view, as the application's page: its files answer every GET and HEAD outside
 // the MCP endpoint. A relative dir is resolved against the working directory.
-func WithFrontend(dir string) Option {
-	return func(o *options) { o.frontend = dir }
+func WithFrontend(dir string, opts ...FrontendOption) Option {
+	return func(o *options) {
+		cfg := frontendConfig{dir: dir}
+		for _, opt := range opts {
+			opt(&cfg)
+		}
+		o.frontend = cfg
+	}
 }
 
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
@@ -186,10 +244,10 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 					}
 				}
 				handler.ServeHTTP(w, r)
-			case o.frontend != "" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+			case o.frontend.dir != "" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 				frontend(w, r, o.frontend)
 			default:
-				missing(w, r, o.frontend)
+				missing(w, r, o.frontend.dir)
 			}
 		}),
 	}
@@ -208,38 +266,74 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	return cmp.Or(ctx.Err(), err)
 }
 
+func hiddenPath(urlPath string) bool {
+	return strings.Contains("/"+urlPath, "/.")
+}
+
+func markdownTwin(root *os.Root, file pageFile) (pageFile, bool) {
+	twin := file.name + ".md"
+	if file.index || filepath.Base(file.name) == "index.html" {
+		twin = strings.TrimSuffix(file.name, "html") + "md"
+	}
+	return openRegular(root, twin)
+}
+
 // An HTML page names its Markdown twin ([RFC 8288 §3]), and which of the two a request gets depends on its Accept
 // ([RFC 9110 §12.5.5]).
 //
 // [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
 // [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
-func frontend(w http.ResponseWriter, r *http.Request, directory string) {
-	root, err := os.OpenRoot(directory)
+func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
+	root, err := os.OpenRoot(cfg.dir)
 	if err != nil {
 		missing(w, r, "")
 		return
 	}
 	defer root.Close()
+	escaped := r.URL.EscapedPath()
 	file, found := page(root, r.URL.Path)
 	if !found {
-		missing(w, r, directory)
-		return
+		if strings.HasSuffix(escaped, ".md") {
+			if source, ok := twinned(root, r.URL, cfg.fallback); ok {
+				defer source.file.Close()
+				if own, ok := markdownTwin(root, source); ok {
+					defer own.file.Close()
+					w.Header().Set("Content-Type", markdownType)
+					w.Header().Set("X-Content-Type-Options", "nosniff")
+					http.ServeContent(w, r, own.name, own.info.ModTime(), own.file)
+					return
+				}
+			}
+			missing(w, r, cfg.dir)
+			return
+		}
+		if cfg.fallback != nil && !hiddenPath(r.URL.Path) {
+			fb := cfg.fallback(*r.URL)
+			switch fb.kind {
+			case fallbackRedirect:
+				http.Redirect(w, r, fb.target, fb.status)
+				return
+			case fallbackFile:
+				file, found = page(root, fb.target)
+				if found && strings.HasSuffix(r.URL.Path, "/") {
+					file.index = true
+				}
+			}
+		}
+		if !found {
+			missing(w, r, cfg.dir)
+			return
+		}
 	}
 	defer file.file.Close()
 	contentType := fileType(file.name)
-	mediaType, _, _ := strings.Cut(contentType, ";")
-	if strings.TrimSpace(mediaType) == "text/html" {
-		twin := file.name + ".md"
-		if file.index {
-			twin = strings.TrimSuffix(file.name, "html") + "md"
-		}
-		if md, hasTwin := openRegular(root, twin); hasTwin {
+	if hypertext(contentType) {
+		if md, hasTwin := markdownTwin(root, file); hasTwin {
 			defer md.file.Close()
 			w.Header().Set("Vary", "Accept")
 			if prefersMarkdown(r.Header.Values("Accept")) {
 				file, contentType = md, markdownType
 			} else {
-				escaped := r.URL.EscapedPath()
 				last := escaped[strings.LastIndex(escaped, "/")+1:]
 				reference := last + ".md"
 				if file.index {
@@ -276,7 +370,7 @@ func openRegular(root *os.Root, name string) (pageFile, bool) {
 
 func page(root *os.Root, urlPath string) (pageFile, bool) {
 	name, err := filepath.Localize(cmp.Or(strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/"), "."))
-	if err != nil || strings.Contains("/"+urlPath, "/.") {
+	if err != nil || hiddenPath(urlPath) {
 		return pageFile{}, false
 	}
 	if info, err := root.Stat(name); err == nil && info.IsDir() {
@@ -295,6 +389,38 @@ func fileType(name string) string {
 		return markdownType
 	}
 	return cmp.Or(mime.TypeByExtension(filepath.Ext(name)), "application/octet-stream")
+}
+
+func hypertext(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	return strings.TrimSpace(mediaType) == "text/html"
+}
+
+func twinned(root *os.Root, reqURL *url.URL, fallback func(url.URL) Fallback) (pageFile, bool) {
+	if hiddenPath(reqURL.Path) {
+		return pageFile{}, false
+	}
+	base := strings.TrimSuffix(reqURL.Path, ".md")
+	index := strings.HasSuffix(base, "/index")
+	if index {
+		base = strings.TrimSuffix(base, "index")
+	}
+	source, found := page(root, base)
+	if !found && fallback != nil && !hiddenPath(base) {
+		candidate := *reqURL
+		candidate.Path = base
+		if fb := fallback(candidate); fb.kind == fallbackFile {
+			source, found = page(root, fb.target)
+			if found && strings.HasSuffix(base, "/") {
+				source.index = true
+			}
+		}
+	}
+	if found && (source.index != index || !hypertext(fileType(source.name))) {
+		source.file.Close()
+		return pageFile{}, false
+	}
+	return source, found
 }
 
 // prefersMarkdown reports whether a request's [Accept] prefers Markdown to HTML, by the quality of each one's most
