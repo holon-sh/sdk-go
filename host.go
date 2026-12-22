@@ -199,71 +199,72 @@ func credentialHeader(name string) bool {
 // [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
 // [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
 func frontend(w http.ResponseWriter, r *http.Request, directory string) {
-	escaped := r.URL.EscapedPath()
-	file, found := page(directory, r.URL.Path)
-	if !found && escaped == "/og-player.html" {
-		if preview, _ := previewed(directory); preview.video {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			_, _ = io.WriteString(w, player)
-			return
-		}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		missing(w, r, "")
+		return
 	}
+	defer root.Close()
+	escaped := r.URL.EscapedPath()
+	file, found := page(root, r.URL.Path)
 	if !found {
-		source, twin := pageFile{}, false
+		if escaped == "/og-player.html" {
+			if preview, _ := previewed(root); preview.video {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				_, _ = io.WriteString(w, player)
+				return
+			}
+		}
 		if strings.HasSuffix(escaped, ".md") {
-			source, twin = twinned(directory, r.URL.Path)
+			if source, ok := twinned(root, r.URL.Path); ok {
+				defer source.file.Close()
+				if contents, read := readAll(w, source.file); read {
+					writeMarkdown(w, http.StatusOK, toMarkdown(contents))
+				}
+				return
+			}
 		}
-		if !twin {
-			missing(w, r, directory)
-			return
-		}
-		defer source.file.Close()
-		if contents, read := readAll(w, source.file); read {
-			writeMarkdown(w, http.StatusOK, toMarkdown(contents))
-		}
+		missing(w, r, directory)
 		return
 	}
 	defer file.file.Close()
+	contentType := fileType(file.name)
 	var content io.ReadSeeker = file.file
-	w.Header().Set("Content-Type", fileType(file.name))
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if hypertext(file.name) {
-		last := escaped[strings.LastIndex(escaped, "/")+1:]
-		reference := last + ".md"
-		if file.index {
-			reference = strings.TrimPrefix(last+"/index.md", "/")
-		}
+	if hypertext(contentType) {
 		w.Header().Set("Vary", "Accept")
-		w.Header().Set("Link", "<./"+reference+`>; rel="alternate"; type="text/markdown"`)
 		if prefersMarkdown(r.Header.Values("Accept")) {
-			twin := r.URL.Path + ".md"
+			twin := file.name + ".md"
 			if file.index {
-				twin = strings.TrimSuffix(r.URL.Path, "/") + "/index.md"
+				twin = strings.TrimSuffix(file.name, "html") + "md"
 			}
-			w.Header().Del("Link")
-			if own, found := page(directory, twin); found {
+			if own, ok := openRegular(root, twin); ok {
 				defer own.file.Close()
-				if !own.index {
-					if contents, read := readAll(w, own.file); read {
-						writeMarkdown(w, http.StatusOK, string(contents))
-					}
-					return
+				file, content, contentType = own, own.file, markdownType
+			} else {
+				if contents, read := readAll(w, file.file); read {
+					writeMarkdown(w, http.StatusOK, toMarkdown(contents))
 				}
-			}
-			if contents, read := readAll(w, file.file); read {
-				writeMarkdown(w, http.StatusOK, toMarkdown(contents))
-			}
-			return
-		}
-		if preview, previewing := previewed(directory); previewing {
-			contents, read := readAll(w, file.file)
-			if !read {
 				return
 			}
-			content = strings.NewReader(withPreview(string(contents), r, preview))
+		} else {
+			last := escaped[strings.LastIndex(escaped, "/")+1:]
+			reference := last + ".md"
+			if file.index {
+				reference = strings.TrimPrefix(last+"/index.md", "/")
+			}
+			w.Header().Set("Link", "<./"+reference+`>; rel="alternate"; type="text/markdown"`)
+			if preview, ok := previewed(root); ok {
+				contents, read := readAll(w, file.file)
+				if !read {
+					return
+				}
+				content = strings.NewReader(withPreview(string(contents), r, preview))
+			}
 		}
 	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	http.ServeContent(w, r, file.name, file.info.ModTime(), content)
 }
 
@@ -274,22 +275,8 @@ type pageFile struct {
 	index bool
 }
 
-func page(directory, urlPath string) (pageFile, bool) {
-	name, err := filepath.Localize(cmp.Or(strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/"), "."))
-	if err != nil || strings.Contains("/"+urlPath, "/.") {
-		return pageFile{}, false
-	}
-	root, err := os.OpenRoot(directory)
-	if err != nil {
-		return pageFile{}, false
-	}
-	defer root.Close()
+func openRegular(root *os.Root, name string) (pageFile, bool) {
 	info, err := root.Stat(name)
-	index := err == nil && info.IsDir()
-	if index {
-		name = filepath.Join(name, "index.html")
-		info, err = root.Stat(name)
-	}
 	if err != nil || !info.Mode().IsRegular() {
 		return pageFile{}, false
 	}
@@ -297,7 +284,20 @@ func page(directory, urlPath string) (pageFile, bool) {
 	if err != nil {
 		return pageFile{}, false
 	}
-	return pageFile{file, info, name, index}, true
+	return pageFile{file, info, name, false}, true
+}
+
+func page(root *os.Root, urlPath string) (pageFile, bool) {
+	name, err := filepath.Localize(cmp.Or(strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/"), "."))
+	if err != nil || strings.Contains("/"+urlPath, "/.") {
+		return pageFile{}, false
+	}
+	if info, err := root.Stat(name); err == nil && info.IsDir() {
+		file, ok := openRegular(root, filepath.Join(name, "index.html"))
+		file.index = true
+		return file, ok
+	}
+	return openRegular(root, name)
 }
 
 // fileType is a file's media type by its extension, with .md registered as Markdown's by [RFC 7763 §2].
@@ -310,19 +310,19 @@ func fileType(name string) string {
 	return cmp.Or(mime.TypeByExtension(filepath.Ext(name)), "application/octet-stream")
 }
 
-func hypertext(name string) bool {
-	mediaType, _, _ := mime.ParseMediaType(fileType(name))
-	return mediaType == "text/html"
+func hypertext(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	return strings.TrimSpace(mediaType) == "text/html"
 }
 
-func twinned(directory, urlPath string) (pageFile, bool) {
+func twinned(root *os.Root, urlPath string) (pageFile, bool) {
 	base := strings.TrimSuffix(urlPath, ".md")
 	index := strings.HasSuffix(base, "/index")
 	if index {
 		base = strings.TrimSuffix(base, "index")
 	}
-	source, found := page(directory, base)
-	if found && (source.index != index || !hypertext(source.name)) {
+	source, found := page(root, base)
+	if found && (source.index != index || !hypertext(fileType(source.name))) {
 		source.file.Close()
 		return pageFile{}, false
 	}
@@ -339,10 +339,12 @@ func missing(w http.ResponseWriter, r *http.Request, directory string) {
 		return
 	}
 	next := ""
-	if home, found := page(directory, "/"); found {
-		home.file.Close()
-		up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
-		next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
+	if root, err := os.OpenRoot(directory); err == nil {
+		defer root.Close()
+		if info, err := root.Stat("index.html"); err == nil && info.Mode().IsRegular() {
+			up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
+			next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
+		}
 	}
 	writeMarkdown(w, http.StatusNotFound, "# Not found\n\nThere is no page at this address."+next+"\n")
 }

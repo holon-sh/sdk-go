@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,19 +20,16 @@ type media struct {
 // previewed is og.png's size, from its [IHDR] chunk, and whether og.mp4 is beside it.
 //
 // [IHDR]: https://www.w3.org/TR/png-3/#11IHDR
-func previewed(directory string) (media, bool) {
-	png, found := page(directory, "/og.png")
+func previewed(root *os.Root) (media, bool) {
+	png, found := openRegular(root, "og.png")
 	if !found {
 		return media{}, false
 	}
 	defer png.file.Close()
-	video, filmed := page(directory, "/og.mp4")
-	if filmed {
-		video.file.Close()
-	}
+	info, err := root.Stat("og.mp4")
 	var header [24]byte
 	_, _ = io.ReadFull(png.file, header[:])
-	return media{binary.BigEndian.Uint32(header[16:]), binary.BigEndian.Uint32(header[20:]), filmed}, true
+	return media{binary.BigEndian.Uint32(header[16:]), binary.BigEndian.Uint32(header[20:]), err == nil && info.Mode().IsRegular()}, true
 }
 
 // prolog is the whitespace, comments, declarations such as the doctype, and html and head start tags before a [head]'s content, the head start tag
