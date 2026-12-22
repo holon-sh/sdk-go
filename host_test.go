@@ -76,24 +76,6 @@ func listening(address string) bool {
 	return err == nil
 }
 
-type forging struct {
-	header http.Header
-	open   *sync.WaitGroup
-}
-
-func (f forging) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	for name, values := range f.header {
-		r.Header[name] = values
-	}
-	response, err := http.DefaultTransport.RoundTrip(r)
-	if err == nil {
-		f.open.Add(1)
-		response.Body = &closing{ReadCloser: response.Body, close: sync.OnceFunc(f.open.Done)}
-	}
-	return response, err
-}
-
 type closing struct {
 	io.ReadCloser
 
@@ -108,8 +90,20 @@ func (b *closing) Close() error {
 func callTool(t *testing.T, endpoint string, header http.Header, name string) *mcp.CallToolResult {
 	t.Helper()
 	var open sync.WaitGroup
+	transport := roundTrip(func(r *http.Request) (*http.Response, error) {
+		r = r.Clone(r.Context())
+		for k, values := range header {
+			r.Header[k] = values
+		}
+		response, err := http.DefaultTransport.RoundTrip(r)
+		if err == nil {
+			open.Add(1)
+			response.Body = &closing{ReadCloser: response.Body, close: sync.OnceFunc(open.Done)}
+		}
+		return response, err
+	})
 	client, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(t.Context(), &mcp.StreamableClientTransport{
-		Endpoint: endpoint, HTTPClient: &http.Client{Transport: forging{header, &open}}, DisableStandaloneSSE: true, MaxRetries: -1,
+		Endpoint: endpoint, HTTPClient: &http.Client{Transport: transport}, DisableStandaloneSSE: true, MaxRetries: -1,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -122,6 +116,31 @@ func callTool(t *testing.T, endpoint string, header http.Header, name string) *m
 		t.Fatalf("%s: %v %s", name, err, data)
 	}
 	return result
+}
+
+func fetch(t *testing.T, method, url string, header http.Header) (*http.Response, string) {
+	t.Helper()
+	request, _ := http.NewRequestWithContext(t.Context(), method, url, nil)
+	if header != nil {
+		request.Header = header
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	return response, string(body)
+}
+
+func writeFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		path := filepath.Join(root, name)
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(content), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 type credentials struct {
@@ -230,20 +249,21 @@ func TestRequestContext(t *testing.T) {
 	subject := strings.Repeat("u", 9000)
 	large := token(strings.Replace(person, `"sub":"user"`, `"sub":"`+subject+`"`, 1))
 	large += strings.Repeat("s", 16<<10-len(large))
+	t.Setenv("HOLON_PLATFORM", "1")
+	platformOrigin, _ := serve(t.Context(), t, app)
+	t.Setenv("HOLON_PLATFORM", "")
+	localOrigin, _ := serve(t.Context(), t, app)
 	for _, tc := range []struct {
-		name, platform, path, context, caller, identity string
+		name, origin, path, context, caller, identity string
 	}{
-		{"signed-in person", "1", "/mcp", token(person), "", `{"principal":` + user + `,"caller":null}`},
-		{"app for a signed-in person", "1", "/mcp/app", token(person), reporter, `{"principal":` + user + `,"caller":` + reporting + `}`},
-		{"signed-out person", "1", "/mcp", token(`{"exp":4102444800,"aud":"https://holon.example"}`), "", anonymous},
-		{"app outside a request", "1", "/mcp", "", reporter, `{"principal":null,"caller":` + reporting + `}`},
-		{"app for a signed-out person", "1", "/mcp", token(`{"exp":4102444800,"aud":"https://holon.example"}`), reporter, `{"principal":null,"caller":` + reporting + `}`},
-		{"16 KiB context", "1", "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`},
-		{"outside Holon", "", "/mcp", token(person), reporter, anonymous},
+		{"signed-in person", platformOrigin, "/mcp", token(person), "", `{"principal":` + user + `,"caller":null}`},
+		{"app for a signed-in person", platformOrigin, "/mcp/app", token(person), reporter, `{"principal":` + user + `,"caller":` + reporting + `}`},
+		{"signed-out person", platformOrigin, "/mcp", token(`{"exp":4102444800,"aud":"https://holon.example"}`), "", anonymous},
+		{"app outside a request", platformOrigin, "/mcp", "", reporter, `{"principal":null,"caller":` + reporting + `}`},
+		{"16 KiB context", platformOrigin, "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`},
+		{"outside Holon", localOrigin, "/mcp", token(person), reporter, anonymous},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOLON_PLATFORM", tc.platform)
-			origin, _ := serve(t.Context(), t, app)
 			header := http.Header{"Authorization": {"Bearer forged"}, "X-Holon-Scope": {"forged"}}
 			if tc.context != "" {
 				header.Set("X-Holon-Context", tc.context)
@@ -252,7 +272,7 @@ func TestRequestContext(t *testing.T) {
 				header.Set("X-Holon-Caller", tc.caller)
 			}
 			var got inspection
-			data, _ := json.Marshal(callTool(t, origin+tc.path, header, "inspect").StructuredContent)
+			data, _ := json.Marshal(callTool(t, tc.origin+tc.path, header, "inspect").StructuredContent)
 			if err := json.Unmarshal(data, &got); err != nil {
 				t.Fatal(err)
 			}
@@ -260,7 +280,7 @@ func TestRequestContext(t *testing.T) {
 				t.Fatalf("request: %.300s, leaked %v", got.Context, got.Leaked)
 			}
 			forwarded := ""
-			if tc.platform == "1" {
+			if tc.origin == platformOrigin {
 				forwarded = tc.context
 			}
 			if got.Peer != (credentials{Context: forwarded, Authorization: "Bearer peer-secret"}) {
@@ -274,7 +294,7 @@ func TestRequestContext(t *testing.T) {
 			}
 			lateCtx := receive(t, retained)
 			late, err := readFrom(lateCtx, shared)
-			if tc.platform == "1" && strings.Contains(tc.identity, `"principal":{`) {
+			if tc.origin == platformOrigin && strings.Contains(tc.identity, `"principal":{`) {
 				if err == nil {
 					t.Fatalf("peer call after ended authenticated request succeeded: %+v", late)
 				}
@@ -327,8 +347,6 @@ func TestRequestContext(t *testing.T) {
 		}
 	})
 	t.Run("malformed", func(t *testing.T) {
-		t.Setenv("HOLON_PLATFORM", "1")
-		origin, _ := serve(t.Context(), t, app)
 		for name, header := range map[string]http.Header{
 			"two contexts":                {"X-Holon-Context": {token(person), token(person)}},
 			"two callers":                 {"X-Holon-Caller": {reporter, reporter}},
@@ -344,7 +362,7 @@ func TestRequestContext(t *testing.T) {
 			"claims that are an array":    {"X-Holon-Context": {token(`{"principal":{"claims":[]}}`)}},
 			"actor that is not an object": {"X-Holon-Context": {token(strings.Replace(person, `{"sub":"agent"}`, `[{"sub":"agent"}]`, 1))}},
 		} {
-			request, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/mcp", strings.NewReader(`{}`))
+			request, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, platformOrigin+"/mcp", strings.NewReader(`{}`))
 			request.Header = header
 			response, err := http.DefaultClient.Do(request)
 			if err != nil {
@@ -511,31 +529,13 @@ func TestPeerCalls(t *testing.T) {
 func TestFrontend(t *testing.T) {
 	t.Chdir(t.TempDir())
 	origin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend("web"))
-	fetch := func(method, path string, accept ...string) (*http.Response, string) {
-		t.Helper()
-		request, _ := http.NewRequestWithContext(t.Context(), method, origin+path, nil)
-		for _, a := range accept {
-			request.Header.Add("Accept", a)
-		}
-		response, err := http.DefaultClient.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer response.Body.Close()
-		body, _ := io.ReadAll(response.Body)
-		return response, string(body)
-	}
-	if response, _ := fetch(http.MethodGet, "/"); response.StatusCode != http.StatusNotFound {
+	if response, _ := fetch(t, http.MethodGet, origin+"/", nil); response.StatusCode != http.StatusNotFound {
 		t.Fatalf("unbuilt frontend: %d", response.StatusCode)
 	}
-	for name, content := range map[string]string{
+	writeFiles(t, ".", map[string]string{
 		"web/index.html": "<h1>Page</h1>", "web/index.md": "# Page\n", "web/style.css": "h1 {}", "web/LICENSE": "Licence",
 		"web/docs/index.html": "<h1>Docs</h1>", "web/empty/.keep": "", "web/.private": "Hidden", "secret": "Outside",
-	} {
-		if err := errors.Join(os.MkdirAll(filepath.Dir(name), 0o755), os.WriteFile(name, []byte(content), 0o644)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 	if err := errors.Join(os.Symlink("../secret", "web/escape"), os.Symlink("style.css", "web/alias.css")); err != nil {
 		t.Fatal(err)
 	}
@@ -557,7 +557,7 @@ func TestFrontend(t *testing.T) {
 		"/missing":                {},
 		"/mcp/app/page":           {},
 	} {
-		response, body := fetch(http.MethodGet, path)
+		response, body := fetch(t, http.MethodGet, origin+path, nil)
 		status := http.StatusOK
 		if want.body == "" {
 			status = http.StatusNotFound
@@ -567,19 +567,19 @@ func TestFrontend(t *testing.T) {
 			t.Errorf("%s: %d %v %q", path, response.StatusCode, response.Header, body)
 		}
 	}
-	if response, body := fetch(http.MethodGet, "/", "text/markdown"); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != md || body != "# Page\n" {
+	if response, body := fetch(t, http.MethodGet, origin+"/", http.Header{"Accept": {"text/markdown"}}); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != md || body != "# Page\n" {
 		t.Errorf("markdown twin negotiation: %d %v %q", response.StatusCode, response.Header, body)
 	}
-	if response, _ := fetch(http.MethodGet, "/"); response.Header.Get("Link") != `<./index.md>; rel="alternate"; type="text/markdown"` {
+	if response, _ := fetch(t, http.MethodGet, origin+"/", nil); response.Header.Get("Link") != `<./index.md>; rel="alternate"; type="text/markdown"` {
 		t.Errorf("link header: %q", response.Header.Get("Link"))
 	}
-	if response, body := fetch(http.MethodGet, "/missing", "text/markdown"); response.StatusCode != http.StatusNotFound || !strings.Contains(body, "[./index.md](./index.md)") {
+	if response, body := fetch(t, http.MethodGet, origin+"/missing", http.Header{"Accept": {"text/markdown"}}); response.StatusCode != http.StatusNotFound || !strings.Contains(body, "[./index.md](./index.md)") {
 		t.Errorf("markdown 404: %d %q", response.StatusCode, body)
 	}
-	if response, _ := fetch(http.MethodHead, "/"); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != html {
+	if response, _ := fetch(t, http.MethodHead, origin+"/", nil); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != html {
 		t.Errorf("HEAD: %d %v", response.StatusCode, response.Header)
 	}
-	if response, _ := fetch(http.MethodPost, "/"); response.StatusCode != http.StatusNotFound {
+	if response, _ := fetch(t, http.MethodPost, origin+"/", nil); response.StatusCode != http.StatusNotFound {
 		t.Errorf("POST: %d", response.StatusCode)
 	}
 }

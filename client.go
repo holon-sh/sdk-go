@@ -14,6 +14,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const protocolVersion = "2026-07-28"
+
+// Environment proxy settings would send a peer's cluster-local address elsewhere.
 var direct = func() *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
@@ -25,12 +28,12 @@ var ErrNotBound = errors.New("not bound")
 type ConnectOption func(*connecting)
 
 type connecting struct {
-	wraps  []func(http.RoundTripper) http.RoundTripper
+	http   http.RoundTripper
 	elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 }
 
 func WithTransport(wrap func(http.RoundTripper) http.RoundTripper) ConnectOption {
-	return func(c *connecting) { c.wraps = append(c.wraps, wrap) }
+	return func(c *connecting) { c.http = wrap(c.http) }
 }
 
 func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) ConnectOption {
@@ -38,21 +41,17 @@ func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 }
 
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
-	var options connecting
-	for _, opt := range opts {
-		opt(&options)
-	}
 	variable := protocol.DependencyEnvName(name)
 	endpoint := os.Getenv(variable)
 	if endpoint == "" {
 		return nil, fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, variable)
 	}
 	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
-	var transport http.RoundTripper = peerTransport{token: token}
-	for _, wrap := range options.wraps {
-		transport = wrap(transport)
+	options := connecting{http: peerTransport{token: token}}
+	for _, opt := range opts {
+		opt(&options)
 	}
-	httpClient := &http.Client{Transport: transport, CheckRedirect: noRedirect}
+	httpClient := &http.Client{Transport: options.http, CheckRedirect: noRedirect}
 	caps := &mcp.ClientCapabilities{}
 	if options.elicit != nil {
 		caps.Elicitation = &mcp.ElicitationCapabilities{
@@ -81,7 +80,7 @@ func peerMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 		switch method {
 		case "server/discover":
 			if ctx.Value(connectingKey{}) != nil {
-				return &mcp.DiscoverResult{SupportedVersions: []string{"2026-07-28"}}, nil
+				return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
 			}
 		case "subscriptions/listen":
 			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
@@ -178,6 +177,9 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if t.token != "" {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
+	}
+	if r.Header.Get("Mcp-Protocol-Version") == "" {
+		r.Header.Set("Mcp-Protocol-Version", protocolVersion)
 	}
 	return direct.RoundTrip(r)
 }

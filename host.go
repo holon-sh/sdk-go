@@ -206,38 +206,44 @@ func credentialHeader(name string) bool {
 }
 
 func frontend(w http.ResponseWriter, r *http.Request, directory string) {
-	file, found := page(directory, r.URL.Path)
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		missing(w, r, "")
+		return
+	}
+	defer root.Close()
+	file, found := page(root, r.URL.Path)
 	if !found {
 		missing(w, r, directory)
 		return
 	}
 	defer file.file.Close()
-	w.Header().Set("Content-Type", fileType(file.name))
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if hypertext(file.name) {
-		twin := r.URL.Path + ".md"
+	contentType := fileType(file.name)
+	if hypertext(contentType) {
+		twin := file.name + ".md"
 		if file.index {
-			twin = strings.TrimSuffix(r.URL.Path, "/") + "/index.md"
+			twin = strings.TrimSuffix(file.name, "html") + "md"
 		}
-		if md, hasTwin := page(directory, twin); hasTwin {
+		if md, hasTwin := openRegular(root, twin); hasTwin {
 			defer md.file.Close()
-			if !md.index {
-				w.Header().Set("Vary", "Accept")
-				if prefersMarkdown(r.Header.Values("Accept")) {
-					w.Header().Set("Content-Type", markdownType)
-					http.ServeContent(w, r, md.name, md.info.ModTime(), md.file)
-					return
-				}
-				escaped := r.URL.EscapedPath()
-				last := escaped[strings.LastIndex(escaped, "/")+1:]
-				reference := last + ".md"
-				if file.index {
-					reference = strings.TrimPrefix(last+"/index.md", "/")
-				}
-				w.Header().Set("Link", "<./"+reference+`>; rel="alternate"; type="text/markdown"`)
+			w.Header().Set("Vary", "Accept")
+			if prefersMarkdown(r.Header.Values("Accept")) {
+				w.Header().Set("Content-Type", markdownType)
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				http.ServeContent(w, r, md.name, md.info.ModTime(), md.file)
+				return
 			}
+			escaped := r.URL.EscapedPath()
+			last := escaped[strings.LastIndex(escaped, "/")+1:]
+			reference := last + ".md"
+			if file.index {
+				reference = strings.TrimPrefix(last+"/index.md", "/")
+			}
+			w.Header().Set("Link", "<./"+reference+`>; rel="alternate"; type="text/markdown"`)
 		}
 	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	http.ServeContent(w, r, file.name, file.info.ModTime(), file.file)
 }
 
@@ -248,22 +254,8 @@ type pageFile struct {
 	index bool
 }
 
-func page(directory, urlPath string) (pageFile, bool) {
-	name, err := filepath.Localize(cmp.Or(strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/"), "."))
-	if err != nil || strings.Contains("/"+urlPath, "/.") {
-		return pageFile{}, false
-	}
-	root, err := os.OpenRoot(directory)
-	if err != nil {
-		return pageFile{}, false
-	}
-	defer root.Close()
+func openRegular(root *os.Root, name string) (pageFile, bool) {
 	info, err := root.Stat(name)
-	index := err == nil && info.IsDir()
-	if index {
-		name = filepath.Join(name, "index.html")
-		info, err = root.Stat(name)
-	}
 	if err != nil || !info.Mode().IsRegular() {
 		return pageFile{}, false
 	}
@@ -271,7 +263,20 @@ func page(directory, urlPath string) (pageFile, bool) {
 	if err != nil {
 		return pageFile{}, false
 	}
-	return pageFile{file, info, name, index}, true
+	return pageFile{file, info, name, false}, true
+}
+
+func page(root *os.Root, urlPath string) (pageFile, bool) {
+	name, err := filepath.Localize(cmp.Or(strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/"), "."))
+	if err != nil || strings.Contains("/"+urlPath, "/.") {
+		return pageFile{}, false
+	}
+	if info, err := root.Stat(name); err == nil && info.IsDir() {
+		file, ok := openRegular(root, filepath.Join(name, "index.html"))
+		file.index = true
+		return file, ok
+	}
+	return openRegular(root, name)
 }
 
 func fileType(name string) string {
@@ -281,9 +286,9 @@ func fileType(name string) string {
 	return cmp.Or(mime.TypeByExtension(filepath.Ext(name)), "application/octet-stream")
 }
 
-func hypertext(name string) bool {
-	mediaType, _, _ := mime.ParseMediaType(fileType(name))
-	return mediaType == "text/html"
+func hypertext(contentType string) bool {
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	return strings.TrimSpace(mediaType) == "text/html"
 }
 
 func prefersMarkdown(accept []string) bool {
@@ -322,10 +327,12 @@ func missing(w http.ResponseWriter, r *http.Request, directory string) {
 		return
 	}
 	next := ""
-	if home, found := page(directory, "/index.md"); found {
-		home.file.Close()
-		up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
-		next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
+	if root, err := os.OpenRoot(directory); err == nil {
+		defer root.Close()
+		if info, err := root.Stat("index.md"); err == nil && info.Mode().IsRegular() {
+			up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
+			next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
+		}
 	}
 	w.Header().Set("Content-Type", markdownType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
