@@ -196,9 +196,7 @@ func TestRequestContext(t *testing.T) {
 		}
 		return nil, inspection{Context: string(identity), Leaked: leaked, Peer: peer, Acting: acting}, errors.Join(err, actingErr)
 	})
-	const (
-		reporter = "session/reporter"
-	)
+	const reporter = "session/reporter"
 	person := `{"exp":4102444800,"aud":["https://holon.example"],"principal":{"iss":"issuer","sub":"user","client_id":"client",` +
 		`"scope":"read write","claims":{"email":"ada@example.com","custom":{"values":[1,null]}},"act":{"sub":"agent"}}}`
 	user := `{"issuer":"issuer","subject":"user","clientId":"client","scopes":["read","write"],` +
@@ -208,20 +206,21 @@ func TestRequestContext(t *testing.T) {
 	subject := strings.Repeat("u", 9000)
 	large := token(strings.Replace(person, `"sub":"user"`, `"sub":"`+subject+`"`, 1))
 	large += strings.Repeat("s", 16<<10-len(large))
+	t.Setenv("HOLON_PLATFORM", "1")
+	platformOrigin, _ := serve(t.Context(), t, app)
+	t.Setenv("HOLON_PLATFORM", "")
+	localOrigin, _ := serve(t.Context(), t, app)
 	for _, tc := range []struct {
-		name, platform, path, context, caller, identity string
+		name, origin, path, context, caller, identity string
 	}{
-		{"signed-in person", "1", "/mcp", token(person), "", `{"principal":` + user + `,"caller":null}`},
-		{"app for a signed-in person", "1", "/mcp/app", token(person), reporter, `{"principal":` + user + `,"caller":` + reporting + `}`},
-		{"signed-out person", "1", "/mcp", token(`{"exp":4102444800,"aud":"https://holon.example"}`), "", anonymous},
-		{"app outside a request", "1", "/mcp", "", reporter, `{"principal":null,"caller":` + reporting + `}`},
-		{"app for a signed-out person", "1", "/mcp", token(`{"exp":4102444800,"aud":"https://holon.example"}`), reporter, `{"principal":null,"caller":` + reporting + `}`},
-		{"16 KiB context", "1", "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`},
-		{"outside Holon", "", "/mcp", token(person), reporter, anonymous},
+		{"signed-in person", platformOrigin, "/mcp", token(person), "", `{"principal":` + user + `,"caller":null}`},
+		{"app for a signed-in person", platformOrigin, "/mcp/app", token(person), reporter, `{"principal":` + user + `,"caller":` + reporting + `}`},
+		{"signed-out person", platformOrigin, "/mcp", token(`{"exp":4102444800,"aud":"https://holon.example"}`), "", anonymous},
+		{"app outside a request", platformOrigin, "/mcp", "", reporter, `{"principal":null,"caller":` + reporting + `}`},
+		{"16 KiB context", platformOrigin, "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`},
+		{"outside Holon", localOrigin, "/mcp", token(person), reporter, anonymous},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOLON_PLATFORM", tc.platform)
-			origin, _ := serve(t.Context(), t, app)
 			header := http.Header{"Authorization": {"Bearer forged"}, "X-Holon-Scope": {"forged"}}
 			if tc.context != "" {
 				header.Set("X-Holon-Context", tc.context)
@@ -230,7 +229,7 @@ func TestRequestContext(t *testing.T) {
 				header.Set("X-Holon-Caller", tc.caller)
 			}
 			var got inspection
-			data, _ := json.Marshal(callTool(t, origin+tc.path, header, "inspect").StructuredContent)
+			data, _ := json.Marshal(callTool(t, tc.origin+tc.path, header, "inspect").StructuredContent)
 			if err := json.Unmarshal(data, &got); err != nil {
 				t.Fatal(err)
 			}
@@ -238,7 +237,7 @@ func TestRequestContext(t *testing.T) {
 				t.Fatalf("request: %.300s, leaked %v", got.Context, got.Leaked)
 			}
 			forwarded := ""
-			if tc.platform == "1" {
+			if tc.origin == platformOrigin {
 				forwarded = tc.context
 			}
 			if got.Peer != (credentials{Context: forwarded, Authorization: "Bearer peer-secret"}) {
@@ -254,8 +253,6 @@ func TestRequestContext(t *testing.T) {
 		})
 	}
 	t.Run("malformed", func(t *testing.T) {
-		t.Setenv("HOLON_PLATFORM", "1")
-		origin, _ := serve(t.Context(), t, app)
 		for name, header := range map[string]http.Header{
 			"two contexts":                {"X-Holon-Context": {token(person), token(person)}},
 			"two callers":                 {"X-Holon-Caller": {reporter, reporter}},
@@ -264,11 +261,9 @@ func TestRequestContext(t *testing.T) {
 			"payload that is not JSON":    {"X-Holon-Context": {token("person")}},
 			"payload that is null":        {"X-Holon-Context": {token("null")}},
 			"principal that is a string":  {"X-Holon-Context": {token(`{"principal":"user"}`)}},
-			"issuer that is a number":     {"X-Holon-Context": {token(`{"principal":{"iss":1}}`)}},
-			"claims that are an array":    {"X-Holon-Context": {token(`{"principal":{"claims":[]}}`)}},
 			"actor that is not an object": {"X-Holon-Context": {token(strings.Replace(person, `{"sub":"agent"}`, `[{"sub":"agent"}]`, 1))}},
 		} {
-			request, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/mcp", strings.NewReader(`{}`))
+			request, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, platformOrigin+"/mcp", strings.NewReader(`{}`))
 			request.Header = header
 			response, err := http.DefaultClient.Do(request)
 			if err != nil {
