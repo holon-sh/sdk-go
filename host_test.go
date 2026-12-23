@@ -134,7 +134,8 @@ func fetch(t *testing.T, method, url string, header http.Header) (*http.Response
 	if header != nil {
 		request.Header = header
 	}
-	response, err := http.DefaultClient.Do(request)
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -634,45 +635,24 @@ func TestFrontendFallback(t *testing.T) {
 		return holon.Fallback{}
 	})
 	origin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend("web", fallback))
-	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	get := func(method, path string, accept string) (*http.Response, string) {
-		t.Helper()
-		req, err := http.NewRequestWithContext(t.Context(), method, origin+path, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if accept != "" {
-			req.Header.Set("Accept", accept)
-		}
-		resp, err := noRedirect.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return resp, string(body)
-	}
 
 	const md = "text/markdown; charset=utf-8"
-	if resp, body := get(http.MethodGet, "/reports/printful/", ""); resp.StatusCode != http.StatusOK || body != "<main><h1>Printful</h1></main>" {
+	if resp, body := fetch(t, http.MethodGet, origin+"/reports/printful/", nil); resp.StatusCode != http.StatusOK || body != "<main><h1>Printful</h1></main>" {
 		t.Errorf("existing file should beat fallback: %d %q", resp.StatusCode, body)
 	}
-	if resp, body := get(http.MethodGet, "/reports/acme.com/", ""); resp.StatusCode != http.StatusOK ||
+	if resp, body := fetch(t, http.MethodGet, origin+"/reports/acme.com/", nil); resp.StatusCode != http.StatusOK ||
 		body != "<main><h1>Live</h1></main>" ||
 		resp.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
 		resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("fallback file: %d %v %q", resp.StatusCode, resp.Header, body)
 	}
-	for _, tc := range []struct{ path, accept string }{
-		{"/reports/handwritten/", "text/markdown"},
-		{"/reports/handwritten/index.md", ""},
+	for path, header := range map[string]http.Header{
+		"/reports/handwritten/":         {"Accept": {"text/markdown"}},
+		"/reports/handwritten/index.md": nil,
 	} {
-		if resp, body := get(http.MethodGet, tc.path, tc.accept); resp.StatusCode != http.StatusOK ||
+		if resp, body := fetch(t, http.MethodGet, origin+path, header); resp.StatusCode != http.StatusOK ||
 			resp.Header.Get("Content-Type") != md || body != "# Handwritten\n" {
-			t.Errorf("handwritten twin %s (%s): %d %v %q", tc.path, tc.accept, resp.StatusCode, resp.Header, body)
+			t.Errorf("handwritten twin %s (%s): %d %v %q", path, header.Get("Accept"), resp.StatusCode, resp.Header, body)
 		}
 	}
 	for _, tc := range []struct {
@@ -683,7 +663,7 @@ func TestFrontendFallback(t *testing.T) {
 		{http.MethodHead, "/reports/acme.com", "/reports/acme.com/", http.StatusMovedPermanently},
 		{http.MethodGet, "/old?domain=acme.com", "/reports/?domain=acme.com", http.StatusFound},
 	} {
-		if resp, _ := get(tc.method, tc.path, ""); resp.StatusCode != tc.status || resp.Header.Get("Location") != tc.location {
+		if resp, _ := fetch(t, tc.method, origin+tc.path, nil); resp.StatusCode != tc.status || resp.Header.Get("Location") != tc.location {
 			t.Errorf("%s %s: %d %q", tc.method, tc.path, resp.StatusCode, resp.Header.Get("Location"))
 		}
 	}
@@ -700,7 +680,7 @@ func TestFrontendFallback(t *testing.T) {
 		{http.MethodGet, "/missing-target"},
 		{http.MethodPost, "/reports/acme.com/"},
 	} {
-		if resp, _ := get(tc.method, tc.path, ""); resp.StatusCode != http.StatusNotFound {
+		if resp, _ := fetch(t, tc.method, origin+tc.path, nil); resp.StatusCode != http.StatusNotFound {
 			t.Errorf("%s %s: expected 404, got %d", tc.method, tc.path, resp.StatusCode)
 		}
 	}
