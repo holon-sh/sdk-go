@@ -136,12 +136,12 @@ func wrap0[C, Out any](f func(C) (Out, error)) func(C, holon.NoInput) (Out, erro
 
 type writing struct {
 	context.Context
-	effect.MayWrite
+	effect.Writer
 }
 
 type destroying struct {
 	writing
-	effect.MayDestroy
+	effect.Destroyer
 }
 
 func asWrite(ctx context.Context) holon.WriteContext { return writing{Context: ctx} }

@@ -17,14 +17,6 @@ type Writer interface{ declaredWrite() }
 
 type Destroyer interface{ declaredDestructive() }
 
-type MayWrite struct{}
-
-func (MayWrite) declaredWrite() {}
-
-type MayDestroy struct{}
-
-func (MayDestroy) declaredDestructive() {}
-
 type runningKey struct{}
 
 type running struct {

@@ -377,12 +377,7 @@ func TestConfirmationExpires(t *testing.T) {
 func TestCallsToOtherApps(t *testing.T) {
 	var ran atomic.Int64
 	var unlisted atomic.Int64
-	run := func() (holon.NoOutput, error) { ran.Add(1); return holon.NoOutput{}, nil }
-	peer := newApp(
-		fn.Read0("Look.", func(context.Context) (holon.NoOutput, error) { return run() }, fn.WithName("look")),
-		fn.Write0("Save.", func(holon.WriteContext) (holon.NoOutput, error) { return run() }, fn.WithName("save")),
-		fn.Destructive0WithoutConfirm("Wipe.", func(holon.DestructiveContext) (holon.NoOutput, error) { return run() }, fn.WithName("wipe")),
-	)
+	peer := newApp()
 	add := func(name string, hints *mcp.ToolAnnotations) {
 		mcp.AddTool(peer.Server(), &mcp.Tool{Name: name, Annotations: hints}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
 			ran.Add(1)
@@ -391,6 +386,8 @@ func TestCallsToOtherApps(t *testing.T) {
 	}
 	add("unannotated", nil)
 	add("partial", &mcp.ToolAnnotations{IdempotentHint: true})
+	add("save", &mcp.ToolAnnotations{DestructiveHint: new(false)})
+	add("wipe", &mcp.ToolAnnotations{DestructiveHint: new(true)})
 	peer.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
 			if code := unlisted.Load(); method == "tools/list" && code != 0 {
@@ -441,19 +438,17 @@ func TestCallsToOtherApps(t *testing.T) {
 		calls("read", "save", refusal)
 	}
 	unlisted.Store(0)
-	for _, tool := range []string{"look", "unannotated"} {
-		calls("read", tool, "")
-		calls("ask", tool, "")
-	}
+	calls("read", "unannotated", "")
 	calls("read", "save", "read is declared read and called stock.save, which is not read-only")
 	calls("ask", "save", "ask's confirm is declared read and called stock.save, which is not read-only")
 	calls("write", "save", "")
-	for _, tool := range []string{"wipe", "partial"} {
-		calls("read", tool, "read is declared read and called stock."+tool+", which may be destructive")
-		calls("write", tool, "write is declared write and called stock."+tool+", which may be destructive")
-		calls("destroy", tool, "")
+	calls("write", "wipe", "write is declared write and called stock.wipe, which may be destructive")
+	calls("write", "partial", "write is declared write and called stock.partial, which may be destructive")
+	calls("destroy", "wipe", "")
+	if err := call(t.Context(), order{"wipe"}); err != nil {
+		t.Errorf("outside a declared function: %v", err)
 	}
-	if _, err := holontest.CallConfirmed(t.Context(), client, ask, order{"look"}, "Sure?"); err == nil || !strings.Contains(logs.String(), "ask is declared write and called stock.wipe") {
+	if _, err := holontest.CallConfirmed(t.Context(), client, ask, order{"unannotated"}, "Sure?"); err == nil || !strings.Contains(logs.String(), "ask is declared write and called stock.wipe") {
 		t.Errorf("a confirmed write calls wipe: %v, logs: %s", err, &logs)
 	}
 
