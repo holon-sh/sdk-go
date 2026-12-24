@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"io"
+	"io/fs"
 	"mime"
 	"net"
 	"net/http"
@@ -14,7 +15,6 @@ import (
 	"os"
 	"os/signal"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -142,8 +142,18 @@ type options struct{ frontend frontendConfig }
 type FrontendOption func(*frontendConfig)
 
 type frontendConfig struct {
-	dir      string
+	files    fs.FS
 	fallback func(url.URL) Fallback
+}
+
+type directory string
+
+func (d directory) Open(name string) (fs.File, error) {
+	file, err := os.OpenInRoot(string(d), name)
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
 }
 
 type fallbackKind uint8
@@ -194,7 +204,7 @@ func WithFallback(resolve func(url.URL) Fallback) FrontendOption {
 // the MCP endpoint. A relative dir is resolved against the working directory.
 func WithFrontend(dir string, opts ...FrontendOption) Option {
 	return func(o *options) {
-		cfg := frontendConfig{dir: dir}
+		cfg := frontendConfig{files: directory(dir)}
 		for _, opt := range opts {
 			opt(&cfg)
 		}
@@ -217,39 +227,10 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	if err != nil {
 		return err
 	}
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
-		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true})
 	app := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			dir, file := path.Split(r.URL.Path)
-			switch {
-			case r.URL.EscapedPath() == protocol.MCPPath || strings.HasPrefix(r.URL.EscapedPath(), protocol.MCPPathPrefix) && dir == protocol.MCPPathPrefix &&
-				file != "" && file != "." && file != "..":
-				scope := &requestScope{}
-				if platform {
-					var ok bool
-					// A context the waypoint could not have sent is a malformed request (RFC 9110 §15.5.1).
-					if scope, ok = admit(r); !ok {
-						http.Error(w, "Malformed Holon context", http.StatusBadRequest)
-						return
-					}
-				}
-				defer scope.ended.Store(true)
-				r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
-				for name := range r.Header {
-					if strings.EqualFold(name, protocol.HeaderAuthorization) || strings.HasPrefix(strings.ToLower(name), "x-holon-") {
-						r.Header.Del(name)
-					}
-				}
-				handler.ServeHTTP(w, r)
-			case o.frontend.dir != "" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
-				frontend(w, r, o.frontend)
-			default:
-				missing(w, r, o.frontend.dir)
-			}
-		}),
+		Handler:           newHandler(server, platform, o.frontend),
 	}
 	defer app.Close()
 	done := make(chan error, 1)
@@ -266,13 +247,46 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	return cmp.Or(ctx.Err(), err)
 }
 
+func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Handler {
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
+		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dir, file := path.Split(r.URL.Path)
+		switch {
+		case r.URL.EscapedPath() == protocol.MCPPath || strings.HasPrefix(r.URL.EscapedPath(), protocol.MCPPathPrefix) && dir == protocol.MCPPathPrefix &&
+			file != "" && file != "." && file != "..":
+			scope := &requestScope{}
+			if platform {
+				var ok bool
+				// A context the waypoint could not have sent is a malformed request (RFC 9110 §15.5.1).
+				if scope, ok = admit(r); !ok {
+					http.Error(w, "Malformed Holon context", http.StatusBadRequest)
+					return
+				}
+			}
+			defer scope.ended.Store(true)
+			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
+			for name := range r.Header {
+				if strings.EqualFold(name, protocol.HeaderAuthorization) || strings.HasPrefix(strings.ToLower(name), "x-holon-") {
+					r.Header.Del(name)
+				}
+			}
+			handler.ServeHTTP(w, r)
+		case site.files != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+			frontend(w, r, site)
+		default:
+			missing(w, r, site.files)
+		}
+	})
+}
+
 func hiddenPath(urlPath string) bool {
 	return strings.Contains("/"+urlPath, "/.")
 }
 
-func markdownTwin(root *os.Root, file pageFile) (pageFile, bool) {
+func markdownTwin(root fs.FS, file pageFile) (pageFile, bool) {
 	twin := file.name + ".md"
-	if file.index || filepath.Base(file.name) == "index.html" {
+	if file.index || path.Base(file.name) == "index.html" {
 		twin = strings.TrimSuffix(file.name, "html") + "md"
 	}
 	return openRegular(root, twin)
@@ -284,12 +298,7 @@ func markdownTwin(root *os.Root, file pageFile) (pageFile, bool) {
 // [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
 // [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
 func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
-	root, err := os.OpenRoot(cfg.dir)
-	if err != nil {
-		missing(w, r, "")
-		return
-	}
-	defer root.Close()
+	root := cfg.files
 	escaped := r.URL.EscapedPath()
 	file, found := page(root, r.URL.Path)
 	if !found {
@@ -304,7 +313,7 @@ func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
 					return
 				}
 			}
-			missing(w, r, cfg.dir)
+			missing(w, r, root)
 			return
 		}
 		if cfg.fallback != nil && !hiddenPath(r.URL.Path) {
@@ -321,7 +330,7 @@ func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
 			}
 		}
 		if !found {
-			missing(w, r, cfg.dir)
+			missing(w, r, root)
 			return
 		}
 	}
@@ -348,33 +357,39 @@ func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
 	http.ServeContent(w, r, file.name, file.info.ModTime(), file.file)
 }
 
+type content interface {
+	fs.File
+	io.Seeker
+}
+
 type pageFile struct {
-	file  *os.File
+	file  content
 	info  os.FileInfo
 	name  string
 	index bool
 }
 
-func openRegular(root *os.Root, name string) (pageFile, bool) {
-	file, err := root.Open(name)
+func openRegular(root fs.FS, name string) (pageFile, bool) {
+	opened, err := root.Open(name)
 	if err != nil {
 		return pageFile{}, false
 	}
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		file.Close()
+	info, err := opened.Stat()
+	file, seekable := opened.(content)
+	if err != nil || !info.Mode().IsRegular() || !seekable {
+		opened.Close()
 		return pageFile{}, false
 	}
 	return pageFile{file, info, name, false}, true
 }
 
-func page(root *os.Root, urlPath string) (pageFile, bool) {
-	name, err := filepath.Localize(cmp.Or(strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/"), "."))
-	if err != nil || hiddenPath(urlPath) {
+func page(root fs.FS, urlPath string) (pageFile, bool) {
+	name := cmp.Or(strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/"), ".")
+	if !fs.ValidPath(name) || hiddenPath(urlPath) || strings.Contains(name, `\`) {
 		return pageFile{}, false
 	}
-	if info, err := root.Stat(name); err == nil && info.IsDir() {
-		file, ok := openRegular(root, filepath.Join(name, "index.html"))
+	if info, err := fs.Stat(root, name); err == nil && info.IsDir() {
+		file, ok := openRegular(root, path.Join(name, "index.html"))
 		file.index = true
 		return file, ok
 	}
@@ -385,10 +400,10 @@ func page(root *os.Root, urlPath string) (pageFile, bool) {
 //
 // [RFC 7763 §2]: https://www.rfc-editor.org/rfc/rfc7763.html#section-2
 func fileType(name string) string {
-	if filepath.Ext(name) == ".md" {
+	if path.Ext(name) == ".md" {
 		return markdownType
 	}
-	return cmp.Or(mime.TypeByExtension(filepath.Ext(name)), "application/octet-stream")
+	return cmp.Or(mime.TypeByExtension(path.Ext(name)), "application/octet-stream")
 }
 
 func hypertext(contentType string) bool {
@@ -396,7 +411,7 @@ func hypertext(contentType string) bool {
 	return strings.TrimSpace(mediaType) == "text/html"
 }
 
-func twinned(root *os.Root, reqURL *url.URL, fallback func(url.URL) Fallback) (pageFile, bool) {
+func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (pageFile, bool) {
 	if hiddenPath(reqURL.Path) {
 		return pageFile{}, false
 	}
@@ -459,16 +474,15 @@ func prefersMarkdown(accept []string) bool {
 // missing answers a 404 that explains itself to a request that prefers Markdown ([RFC 9110 §15.5.5]).
 //
 // [RFC 9110 §15.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5
-func missing(w http.ResponseWriter, r *http.Request, directory string) {
+func missing(w http.ResponseWriter, r *http.Request, root fs.FS) {
 	w.Header().Set("Vary", "Accept")
 	if !prefersMarkdown(r.Header.Values("Accept")) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	next := ""
-	if root, err := os.OpenRoot(directory); err == nil {
-		defer root.Close()
-		if info, err := root.Stat("index.md"); err == nil && info.Mode().IsRegular() {
+	if root != nil {
+		if info, err := fs.Stat(root, "index.md"); err == nil && info.Mode().IsRegular() {
 			up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
 			next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
 		}

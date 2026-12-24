@@ -50,6 +50,11 @@ func token(claims string) string {
 
 func serve(ctx context.Context, t *testing.T, server *mcp.Server, opts ...holon.Option) (string, <-chan error) {
 	t.Helper()
+	return serving(ctx, t, func(ctx context.Context) error { return holon.Serve(ctx, server, opts...) })
+}
+
+func serving(ctx context.Context, t *testing.T, run func(context.Context) error) (string, <-chan error) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +63,7 @@ func serve(ctx context.Context, t *testing.T, server *mcp.Server, opts ...holon.
 	listener.Close()
 	t.Setenv("PORT", strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
 	done := make(chan error, 1)
-	go func() { done <- holon.Serve(ctx, server, opts...) }()
+	go func() { done <- run(ctx) }()
 	for !listening(address) {
 		select {
 		case err := <-done:
@@ -593,6 +598,11 @@ func TestFrontend(t *testing.T) {
 	}
 	if response, _ := fetch(t, http.MethodPost, origin+"/", nil); response.StatusCode != http.StatusNotFound {
 		t.Errorf("POST: %d", response.StatusCode)
+	}
+
+	bare, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil))
+	if response, _ := fetch(t, http.MethodGet, bare+"/", http.Header{"Accept": {"text/markdown"}}); response.StatusCode != http.StatusNotFound {
+		t.Errorf("GET / without a frontend = %d", response.StatusCode)
 	}
 }
 
