@@ -403,7 +403,7 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question st
 		fmt.Sscanf(req.Params.RequestState, "%d.", &until)
 		asked, _ := a.confirmSeal(ctx, until, tool, question, req.Params.Arguments)
 		if until >= now.UnixMilli() && hmac.Equal([]byte(req.Params.RequestState), []byte(asked)) {
-			if answer.Action != "accept" {
+			if answer.Action != "accept" || len(answer.Content) != 0 {
 				return nil, &ToolError{Message: tool + " was not confirmed, so it did nothing."}
 			}
 			return nil, ctx.Err()
@@ -412,9 +412,13 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question st
 	return &mcp.CallToolResult{
 		InputRequests: mcp.InputRequestMap{
 			"confirm": &mcp.ElicitParams{
-				Mode:            "form",
-				Message:         question,
-				RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+				Mode:    "form",
+				Message: question,
+				RequestedSchema: map[string]any{
+					"type":                 "object",
+					"properties":           map[string]any{},
+					"additionalProperties": false,
+				},
 			},
 		},
 		RequestState: state,
