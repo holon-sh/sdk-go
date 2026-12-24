@@ -55,6 +55,7 @@ func runningIn(ctx context.Context) running {
 //   - when the caller connects or allows the other app during the call
 //   - with a context that doesn't come from the function's own, such as context.Background()
 //   - to Go code that changes something but takes a context.Context
+//   - in the same app, from a write with WithNonDestructive to one without
 //
 // A function that asks its caller first runs only as a tool call; code it shares goes in a function that takes a
 // WriteContext. A function declared in another package is offered once the program imports that package.
@@ -242,7 +243,7 @@ func declareConfirmed[In, Loaded, Out any](
 
 func offer[In, Out any](app *App, does effect, description string, named any, cfg config, run runner[In, Out]) Func[In, Out] {
 	name := cmp.Or(cfg.name, inferFuncName(named))
-	if cfg.additive {
+	if cfg.additive && does != effectRead {
 		does = effectWrite
 	}
 	fail := func(format string, args ...any) { panic(fmt.Errorf("holon: "+format, args...)) }
