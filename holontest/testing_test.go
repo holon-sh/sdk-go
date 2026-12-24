@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"testing/synctest"
@@ -28,7 +30,9 @@ func show(_ context.Context, in order) (order, error) { return in, nil }
 
 func ping(context.Context) (string, error) { return "pong", nil }
 
-func touch(context.Context) (holon.NoOutput, error) { return holon.NoOutput{}, nil }
+func save(_ holon.WriteContext, in order) (order, error) { return in, nil }
+
+func touch(holon.WriteContext) (holon.NoOutput, error) { return holon.NoOutput{}, nil }
 
 func newApp(functions ...holon.Function) *holon.App {
 	return holon.MustNewApp(holon.AppConfig{
@@ -53,13 +57,13 @@ func TestListedTools(t *testing.T) {
 	client := holontest.New(t, newApp(
 		fn.Read("Show.", show, fn.WithTitle("Show order"), fn.WithPage("app"), fn.WithMeta(map[string]any{"example.com/x": "y"})),
 		fn.Read0("Ping.", ping, fn.WithPage()),
-		fn.Write("Save.", show, fn.WithName("save"), fn.WithIdempotent()),
+		fn.Write("Save.", save, fn.WithIdempotent()),
 		fn.Write0("Touch.", touch),
-		fn.WriteConfirmed("Send.", confirmed, ask, fn.WithName("send")),
+		fn.WriteConfirmed("Send.", func(_ *holon.ConfirmedWrite[string], in order) (order, error) { return in, nil }, ask, fn.WithName("send")),
 		fn.Destructive("Remove.", confirmed, ask, fn.WithName("remove")),
 		fn.Destructive0("Wipe.", func(*holon.Confirmed[string]) (string, error) { return "", nil }, ask0, fn.WithName("wipe")),
-		fn.DestructiveWithoutConfirm("Purge.", show, fn.WithName("purge")),
-		fn.Destructive0WithoutConfirm("Clear.", touch, fn.WithName("clear")),
+		fn.DestructiveWithoutConfirm("Purge.", func(_ holon.DestructiveContext, in order) (order, error) { return in, nil }, fn.WithName("purge")),
+		fn.Destructive0WithoutConfirm("Clear.", func(holon.DestructiveContext) (holon.NoOutput, error) { return holon.NoOutput{}, nil }, fn.WithName("clear")),
 	))
 	session, err := client.RawSession(t.Context())
 	if err != nil {
@@ -367,4 +371,89 @@ func TestConfirmationExpires(t *testing.T) {
 			t.Error("ran on an expired confirmation")
 		}
 	})
+}
+
+func TestCallsToOtherApps(t *testing.T) {
+	var ran atomic.Int64
+	var unlisted atomic.Bool
+	run := func() (holon.NoOutput, error) { ran.Add(1); return holon.NoOutput{}, nil }
+	peer := newApp(
+		fn.Read0("Look.", func(context.Context) (holon.NoOutput, error) { return run() }, fn.WithName("look")),
+		fn.Write0("Save.", func(holon.WriteContext) (holon.NoOutput, error) { return run() }, fn.WithName("save")),
+		fn.Destructive0WithoutConfirm("Wipe.", func(holon.DestructiveContext) (holon.NoOutput, error) { return run() }, fn.WithName("wipe")),
+	)
+	add := func(name string, hints *mcp.ToolAnnotations) {
+		mcp.AddTool(peer.Server(), &mcp.Tool{Name: name, Annotations: hints}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+			ran.Add(1)
+			return nil, nil, nil
+		})
+	}
+	add("unannotated", nil)
+	add("partial", &mcp.ToolAnnotations{IdempotentHint: true})
+	peer.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if method == "tools/list" && unlisted.Load() {
+				return nil, errors.New("listing is down")
+			}
+			return next(ctx, method, request)
+		}
+	})
+	server := httptest.NewServer(peer.Handler(true))
+	defer server.Close()
+	t.Setenv("STOCK_MCP_URL", server.URL+"/mcp")
+	stock, err := holon.Connect(t.Context(), "stock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stock.Close()
+
+	call := func(ctx context.Context, tool order) error {
+		_, err := stock.CallTool(ctx, &mcp.CallToolParams{Name: tool.ID, Arguments: map[string]any{}})
+		return err
+	}
+	ask := fn.WriteConfirmed("Ask.",
+		func(ctx *holon.ConfirmedWrite[string], _ order) (order, error) {
+			return order{}, call(ctx, order{"wipe"})
+		},
+		func(ctx context.Context, in order) (holon.Prompt[string], error) {
+			return holon.Ask("Sure?", ""), call(ctx, in)
+		}, fn.WithName("ask"))
+	app := newApp(ask,
+		fn.Read("Read.", func(ctx context.Context, in order) (order, error) { return in, call(ctx, in) }, fn.WithName("read")),
+		fn.Write("Write.", func(ctx holon.WriteContext, in order) (order, error) { return in, call(ctx, in) }, fn.WithName("write")),
+		fn.DestructiveWithoutConfirm("Destroy.", func(ctx holon.DestructiveContext, in order) (order, error) { return in, call(ctx, in) }, fn.WithName("destroy")),
+	)
+	var logs bytes.Buffer
+	app.Stderr = &logs
+	client := holontest.New(t, app)
+	calls := func(caller, tool, refusal string) {
+		t.Helper()
+		logs.Reset()
+		before := ran.Load()
+		raw(t, client, &mcp.CallToolParams{Name: caller, Arguments: order{tool}})
+		if refused := ran.Load() == before; refused != (refusal != "") || !strings.Contains(logs.String(), refusal) {
+			t.Errorf("%s calls %s: refused %t, want %q in the logs: %s", caller, tool, refused, refusal, &logs)
+		}
+	}
+	for _, tool := range []string{"look", "unannotated"} {
+		calls("read", tool, "")
+		calls("ask", tool, "")
+	}
+	calls("read", "save", "read is declared read and called stock.save, which is not read-only")
+	calls("ask", "save", "ask's confirm is declared read and called stock.save, which is not read-only")
+	calls("write", "save", "")
+	for _, tool := range []string{"wipe", "partial"} {
+		calls("read", tool, "read is declared read and called stock."+tool+", which may be destructive")
+		calls("write", tool, "write is declared write and called stock."+tool+", which may be destructive")
+		calls("destroy", tool, "")
+	}
+	if _, err := holontest.CallConfirmed(t.Context(), client, ask, order{"look"}, "Sure?"); err == nil || !strings.Contains(logs.String(), "ask is declared write and called stock.wipe") {
+		t.Errorf("a confirmed write calls wipe: %v, logs: %s", err, &logs)
+	}
+
+	unlisted.Store(true)
+	calls("read", "save", "stock's tools")
+	unlisted.Store(false)
+	add("save", &mcp.ToolAnnotations{ReadOnlyHint: true})
+	calls("read", "save", "")
 }

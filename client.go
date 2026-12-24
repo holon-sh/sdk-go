@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
+	"github.com/holon-sh/sdk-go/internal/effect"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -65,7 +67,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		MultiRoundTrip:     &mcp.MultiRoundTripOptions{Disabled: options.elicit == nil},
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "holon-go", Version: "0.1.0"}, clientOpts)
-	client.AddSendingMiddleware(peerMiddleware)
+	client.AddSendingMiddleware((&peer{name: name}).middleware)
 	return client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
 		Endpoint:   endpoint,
 		HTTPClient: httpClient,
@@ -75,13 +77,54 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 
 type connectingKey struct{}
 
-func peerMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
+type peer struct {
+	name  string
+	hints sync.Map
+}
+
+// https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
+func (p *peer) refusal(ctx context.Context, tool string) error {
+	listed, _ := p.hints.Load(tool)
+	hints, _ := listed.(*mcp.ToolAnnotations)
+	switch {
+	case hints == nil || hints.ReadOnlyHint:
+		return nil
+	case hints.DestructiveHint != nil && !*hints.DestructiveHint:
+		return effect.Check(ctx, p.name+"."+tool+", which is not read-only", effect.Write)
+	default:
+		return effect.Check(ctx, p.name+"."+tool+", which may be destructive", effect.Destructive)
+	}
+}
+
+func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool string) error {
+	if effect.Check(ctx, tool, effect.Destructive) == nil {
+		return nil
+	}
+	if _, listed := p.hints.Load(tool); listed && p.refusal(ctx, tool) == nil {
+		return nil
+	}
+	for listed, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			return fmt.Errorf("%s's tools: %w", p.name, err)
+		}
+		if listed.Name == tool {
+			break
+		}
+	}
+	return p.refusal(ctx, tool)
+}
+
+func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
 		switch method {
 		// https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
 		case "server/discover":
 			if ctx.Value(connectingKey{}) != nil {
 				return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
+			}
+		case "tools/call":
+			if err := p.check(ctx, request.GetSession().(*mcp.ClientSession), request.GetParams().(*mcp.CallToolParams).Name); err != nil {
+				return nil, err
 			}
 		case "subscriptions/listen":
 			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
@@ -93,6 +136,9 @@ func peerMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 		switch r := result.(type) {
 		case *mcp.ListToolsResult:
 			r.TTLMs = 0
+			for _, tool := range r.Tools {
+				p.hints.Store(tool.Name, tool.Annotations)
+			}
 		case *mcp.ListPromptsResult:
 			r.TTLMs = 0
 		case *mcp.ListResourcesResult:

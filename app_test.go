@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -66,6 +67,10 @@ func TestAppConfig(t *testing.T) {
 }
 
 func TestConfirmedUnforgeable(t *testing.T) {
+	write, destroy := reflect.TypeFor[holon.WriteContext](), reflect.TypeFor[holon.DestructiveContext]()
+	if reflect.TypeFor[context.Context]().Implements(write) || write.Implements(destroy) || reflect.TypeFor[*holon.ConfirmedWrite[string]]().Implements(destroy) {
+		t.Error("a context passes for one that may do more")
+	}
 	for name, use := range map[string]func(*holon.Confirmed[string]){
 		"data":    func(c *holon.Confirmed[string]) { c.Data() },
 		"context": func(c *holon.Confirmed[string]) { holon.Context(c) },

@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/holon-sh/sdk-go/internal/effect"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -67,17 +68,43 @@ type Function interface {
 	Register(app *App) error
 }
 
-type callContext = context.Context
+// WriteContext is the context of a running write or destructive function. Go code that takes one, such as a store's
+// method, can be called from those and not from a read function or a confirmation callback.
+type WriteContext interface {
+	context.Context
+	effect.Writer
+}
 
-// Confirmed proves at compile time and runtime that a tool's confirmation callback succeeded.
-// It implements context.Context directly so it can be passed to DB, HTTP, and holon.Context calls without unwrapping.
-type Confirmed[T any] struct {
+// DestructiveContext is the context of a running destructive function. Go code that takes one can be called only from
+// those.
+type DestructiveContext interface {
+	WriteContext
+	effect.Destroyer
+}
+
+type (
+	callContext = context.Context
+	mayWrite    = effect.MayWrite
+	mayDestroy  = effect.MayDestroy
+)
+
+// ConfirmedWrite is the WriteContext of a function whose caller confirmed it. It carries what the confirmation callback
+// loaded.
+type ConfirmedWrite[T any] struct {
 	callContext
+	mayWrite
 	data T
 }
 
+// Confirmed is the DestructiveContext of a function whose caller confirmed it. It carries what the confirmation callback
+// loaded.
+type Confirmed[T any] struct {
+	mayDestroy
+	ConfirmedWrite[T]
+}
+
 // Data returns the value loaded and authorized by the confirmation callback.
-func (c *Confirmed[T]) Data() T {
+func (c *ConfirmedWrite[T]) Data() T {
 	if c.callContext == nil {
 		panic("holon: unsealed Confirmed token")
 	}
@@ -350,7 +377,7 @@ func RunConfirmed[T any](
 			if ctx.Err() != nil {
 				return ErrorResult(fmt.Sprintf("%s was cancelled.", tool), nil), nil
 			}
-			return run(&Confirmed[T]{ctx, prompt.data})
+			return run(&Confirmed[T]{ConfirmedWrite: ConfirmedWrite[T]{callContext: ctx, data: prompt.data}})
 		}
 	}
 	return &mcp.CallToolResult{
