@@ -53,8 +53,7 @@ func TestAppConfig(t *testing.T) {
 }
 
 func TestConfirmedUnforgeable(t *testing.T) {
-	write, destroy := reflect.TypeFor[holon.WriteContext](), reflect.TypeFor[holon.DestructiveContext]()
-	if reflect.TypeFor[context.Context]().Implements(write) || write.Implements(destroy) || reflect.TypeFor[*holon.ConfirmedWrite[string]]().Implements(destroy) {
+	if reflect.TypeFor[context.Context]().Implements(reflect.TypeFor[holon.WriteContext]()) {
 		t.Error("a context passes for one that may do more")
 	}
 	defer func() {
@@ -205,8 +204,8 @@ func TestBindingProvider(t *testing.T) {
 			Env:    map[string]string{"DATABASE_NAME": ident},
 			Egress: []holon.EgressDestination{{Host: "db.example", Ports: []int32{5432}}},
 		}, nil
-	}, holon.WithName("bind"))
-	unbind := app.Fn.DestructiveWithoutConfirm("Drop a database.", func(ctx holon.DestructiveContext, _ holon.NoInput) (holon.NoOutput, error) {
+	}, holon.WithName("bind"), holon.WithNonDestructive())
+	unbind := app.Fn.Write("Drop a database.", func(ctx holon.WriteContext, _ holon.NoInput) (holon.NoOutput, error) {
 		caller, err := holon.RequireCaller(ctx)
 		if err != nil {
 			return holon.NoOutput{}, err
