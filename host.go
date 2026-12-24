@@ -156,24 +156,20 @@ type directory struct {
 }
 
 func (d directory) Open(name string) (fs.File, error) {
-	if d.sub == "" {
-		file, err := os.OpenInRoot(d.root, name)
-		if err != nil {
-			return nil, err
-		}
-		return file, nil
-	}
 	root, err := os.OpenRoot(d.root)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	sub, err := root.OpenRoot(d.sub)
-	if err != nil {
-		return nil, err
+	if d.sub != "" {
+		sub, err := root.OpenRoot(d.sub)
+		if err != nil {
+			return nil, err
+		}
+		defer sub.Close()
+		root = sub
 	}
-	defer sub.Close()
-	file, err := sub.Open(name)
+	file, err := root.Open(name)
 	if err != nil {
 		return nil, err
 	}
@@ -181,12 +177,6 @@ func (d directory) Open(name string) (fs.File, error) {
 }
 
 func (d directory) Sub(name string) (fs.FS, error) {
-	if !fs.ValidPath(name) {
-		return nil, &fs.PathError{Op: "sub", Path: name, Err: fs.ErrInvalid}
-	}
-	if name == "." {
-		return d, nil
-	}
 	return directory{root: d.root, sub: path.Join(d.sub, name)}, nil
 }
 
@@ -333,7 +323,7 @@ func hiddenPath(urlPath string) bool {
 func markdownTwin(root fs.FS, file pageFile) (pageFile, bool) {
 	twin := file.name + ".md"
 	if file.index || path.Base(file.name) == "index.html" {
-		twin = strings.TrimSuffix(file.name, "html") + "md"
+		twin = strings.TrimSuffix(file.name, path.Ext(file.name)) + ".md"
 	}
 	return openRegular(root, twin)
 }
@@ -347,38 +337,29 @@ func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
 	root := webRoot(cfg.files)
 	escaped := r.URL.EscapedPath()
 	file, found := page(root, r.URL.Path)
+	switch {
+	case found:
+	case strings.HasSuffix(escaped, ".md"):
+		if source, ok := twinned(root, r.URL, cfg.fallback); ok {
+			defer source.file.Close()
+			file, found = markdownTwin(root, source)
+		}
+	case cfg.fallback != nil && !hiddenPath(r.URL.Path):
+		fb := cfg.fallback(*r.URL)
+		switch fb.kind {
+		case fallbackRedirect:
+			http.Redirect(w, r, fb.target, fb.status)
+			return
+		case fallbackFile:
+			file, found = page(root, fb.target)
+			if found && strings.HasSuffix(r.URL.Path, "/") {
+				file.index = true
+			}
+		}
+	}
 	if !found {
-		if strings.HasSuffix(escaped, ".md") {
-			if source, ok := twinned(root, r.URL, cfg.fallback); ok {
-				defer source.file.Close()
-				if own, ok := markdownTwin(root, source); ok {
-					defer own.file.Close()
-					w.Header().Set("Content-Type", markdownType)
-					w.Header().Set("X-Content-Type-Options", "nosniff")
-					http.ServeContent(w, r, own.name, own.info.ModTime(), own.file)
-					return
-				}
-			}
-			missing(w, r, root)
-			return
-		}
-		if cfg.fallback != nil && !hiddenPath(r.URL.Path) {
-			fb := cfg.fallback(*r.URL)
-			switch fb.kind {
-			case fallbackRedirect:
-				http.Redirect(w, r, fb.target, fb.status)
-				return
-			case fallbackFile:
-				file, found = page(root, fb.target)
-				if found && strings.HasSuffix(r.URL.Path, "/") {
-					file.index = true
-				}
-			}
-		}
-		if !found {
-			missing(w, r, root)
-			return
-		}
+		missing(w, r, root)
+		return
 	}
 	defer file.file.Close()
 	contentType := fileType(file.name)
@@ -403,13 +384,8 @@ func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
 	http.ServeContent(w, r, file.name, file.info.ModTime(), file.file)
 }
 
-type content interface {
-	fs.File
-	io.Seeker
-}
-
 type pageFile struct {
-	file  content
+	file  io.ReadSeekCloser
 	info  os.FileInfo
 	name  string
 	index bool
@@ -421,7 +397,7 @@ func openRegular(root fs.FS, name string) (pageFile, bool) {
 		return pageFile{}, false
 	}
 	info, err := opened.Stat()
-	file, seekable := opened.(content)
+	file, seekable := opened.(io.ReadSeekCloser)
 	if err != nil || !info.Mode().IsRegular() || !seekable {
 		opened.Close()
 		return pageFile{}, false
@@ -467,7 +443,7 @@ func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (page
 		base = strings.TrimSuffix(base, "index")
 	}
 	source, found := page(root, base)
-	if !found && fallback != nil && !hiddenPath(base) {
+	if !found && fallback != nil {
 		candidate := *reqURL
 		candidate.Path = base
 		if fb := fallback(candidate); fb.kind == fallbackFile {
