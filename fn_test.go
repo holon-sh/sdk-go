@@ -2,6 +2,7 @@ package holon_test
 
 import (
 	"context"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -84,6 +85,9 @@ func TestInvalidFunctions(t *testing.T) {
 		untyped struct {
 			X any `json:"x"`
 		}
+		ownJSON struct {
+			N *big.Int `json:"n"`
+		}
 		inSlice struct {
 			Items []*badPattern `json:"items"`
 		}
@@ -107,6 +111,7 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[aboveType](), "exceeds type maximum"},
 		{reading[minOnString](), "applies only to numbers"},
 		{reading[untyped](), "untyped interface"},
+		{reading[ownJSON](), "writes its own JSON"},
 		{reading[inSlice](), "items[].s invalid `pattern`"},
 		{reading[inMap](), "byKey[*].s unsupported `format`"},
 		{reading[embedded](), "invalid `pattern`"},

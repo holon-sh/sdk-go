@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"reflect"
@@ -386,7 +388,7 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 	var in In
 	err := validateRaw(raw)
 	if err == nil {
-		err = json.Unmarshal(raw, &in)
+		err = jsonv2.Unmarshal(raw, &in, json.DefaultOptionsV1(), jsontext.AllowDuplicateNames(false))
 	}
 	if v, ok := any(&in).(Validator); ok && err == nil {
 		err = v.Validate()

@@ -16,6 +16,7 @@ import (
 	"testing/fstest"
 	"testing/synctest"
 	"time"
+	"uuid"
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
@@ -214,6 +215,8 @@ func TestInputIsValidated(t *testing.T) {
 		Tags  []string        `json:"tags,omitempty" minItems:"1" maxItems:"2"`
 		At    *time.Time      `json:"at,omitempty"`
 		Any   json.RawMessage `json:"any,omitempty"`
+		ID    *uuid.UUID      `json:"id,omitempty" format:"uuid"`
+		Photo []byte          `json:"photo,omitempty"`
 	}
 	app := newApp()
 	app.Fn.Read("Echo.", func(_ context.Context, in item) (item, error) { return in, nil }, holon.WithName("item"))
@@ -221,7 +224,7 @@ func TestInputIsValidated(t *testing.T) {
 	app.Fn.Read("Span.", func(_ context.Context, in span) (span, error) { return in, nil }, holon.WithName("span"))
 	app.Fn.Read("Ping.", ping)
 	client := holontest.New(t, app)
-	const accepted = `{"name":"lamp","email":"ada@example.com","count":9,"tags":["a","b"],"at":"2026-12-24T15:00:00Z","any":{"x":1}}`
+	const accepted = `{"name":"lamp","email":"ada@example.com","count":9,"tags":["a","b"],"at":"2026-12-24T15:00:00Z","any":{"x":1},"id":"826d3a8c-aaaa-4709-bcc2-1eed556974a2","photo":"aGk="}`
 	result := raw(t, client, &mcp.CallToolParams{Name: "item", Arguments: json.RawMessage(accepted)})
 	var got, want any
 	sent, _ := json.Marshal(result.StructuredContent)
@@ -237,6 +240,8 @@ func TestInputIsValidated(t *testing.T) {
 		{"item", `{"count":10}`, "Input validation error"},
 		{"item", `{"count":"9"}`, "Input validation error"},
 		{"item", `{"tags":[]}`, "Input validation error"},
+		{"item", `{"tags":null}`, "Input validation error"},
+		{"item", `{"count":0,"count":1}`, "duplicate"},
 		{"item", `{"tags":["a","b","c"]}`, "Input validation error"},
 		{"item", `{"at":"2026-12-24"}`, "date-time"},
 		{"ping", `{"extra":true}`, "Input validation error"},
