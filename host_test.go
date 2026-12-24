@@ -237,7 +237,8 @@ func TestRequestContext(t *testing.T) {
 	retained := make(chan context.Context, 1)
 	var overlapBarrier chan struct{}
 	var overlapArrived atomic.Int32
-	app := mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil)
+	hosted := holon.MustNewApp(holon.AppConfig{Name: "com.example/app", Version: "1", Description: "App"})
+	app := hosted.Server()
 	mcp.AddTool(app, &mcp.Tool{Name: "inspect"}, func(ctx context.Context, r *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, inspection, error) {
 		if r.Extra.Header.Get("X-Overlap") == "1" {
 			if overlapArrived.Add(1) == 2 {
@@ -276,6 +277,11 @@ func TestRequestContext(t *testing.T) {
 	platformOrigin, _ := serve(t.Context(), t, app)
 	t.Setenv("HOLON_PLATFORM", "")
 	localOrigin, _ := serve(t.Context(), t, app)
+	wrapped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header["authorization"], r.Header["x-holon-scope"] = []string{"Bearer forged"}, []string{"forged"}
+		hosted.Handler(false).ServeHTTP(w, r)
+	}))
+	defer wrapped.Close()
 	for _, tc := range []struct {
 		name, origin, path, context, caller, identity string
 	}{
@@ -284,6 +290,7 @@ func TestRequestContext(t *testing.T) {
 		{"app outside a request", platformOrigin, "/mcp", "", reporter, `{"principal":null,"caller":` + reporting + `}`},
 		{"16 KiB context", platformOrigin, "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`},
 		{"outside Holon", localOrigin, "/mcp", token(person), reporter, anonymous},
+		{"behind middleware that sets lowercase keys", wrapped.URL, "/mcp", token(person), reporter, anonymous},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			header := http.Header{"Authorization": {"Bearer forged"}, "X-Holon-Scope": {"forged"}}

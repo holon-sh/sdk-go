@@ -304,7 +304,7 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
 			for name := range r.Header {
 				if strings.EqualFold(name, protocol.HeaderAuthorization) || strings.HasPrefix(strings.ToLower(name), "x-holon-") {
-					r.Header.Del(name)
+					delete(r.Header, name)
 				}
 			}
 			handler.ServeHTTP(w, r)
