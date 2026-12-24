@@ -807,3 +807,27 @@ func TestShutdown(t *testing.T) {
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestPeerListsNullTool(t *testing.T) {
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var call struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&call); err != nil {
+			t.Error(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","ttlMs":0,"cacheScope":"private",
+			"tools":[null,{"name":"read","inputSchema":{"type":"object"}}]}}`, call.ID)
+	}))
+	defer peer.Close()
+	t.Setenv("PEER_MCP_URL", peer.URL)
+	session, err := holon.Connect(t.Context(), "peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if listed, err := session.ListTools(t.Context(), nil); err != nil || len(listed.Tools) != 1 || listed.Tools[0].Name != "read" {
+		t.Errorf("tools beside a null entry: %+v, %v", listed, err)
+	}
+}
