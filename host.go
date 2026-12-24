@@ -249,7 +249,7 @@ func WithFrontend(dir string, opts ...FrontendOption) Option {
 }
 
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
-// the process receives SIGTERM, after which requests in flight finish.
+// the process receives SIGTERM, after which subscriptions end and other requests in flight finish.
 func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	var o options
 	for _, opt := range opts {
@@ -269,6 +269,16 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 		Handler:           newHandler(server, platform, o.frontend),
 	}
 	defer app.Close()
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "subscriptions/listen" && ctx.Value(http.ServerContextKey) == app {
+				var end context.CancelFunc
+				ctx, end = context.WithCancel(ctx)
+				defer context.AfterFunc(terminated, end)()
+			}
+			return next(ctx, method, req)
+		}
+	})
 	done := make(chan error, 1)
 	go func() { done <- app.Serve(listener) }()
 	select {
