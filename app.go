@@ -14,7 +14,10 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -75,13 +78,11 @@ type ToolError struct {
 func (e *ToolError) Error() string { return e.Message }
 func (e *ToolError) Unwrap() error { return e.Cause }
 
-// AppConfig configures a Holon application constructed by NewApp.
+// AppConfig configures a Holon application constructed by NewApp. Omitted Name, Version, Description, Title, and
+// WebsiteURL are filled from server.json.
 type AppConfig struct {
-	// Name is required, such as "com.example/orders".
-	Name string
-	// Version is required.
-	Version string
-	// Description is required, in at most 100 characters.
+	Name            string
+	Version         string
 	Description     string
 	Title           string
 	WebsiteURL      string
@@ -106,6 +107,9 @@ type App struct {
 
 // NewApp validates cfg, registers any UI page, and returns the configured App.
 func NewApp(cfg AppConfig) (*App, error) {
+	if err := applyServerDefaults(&cfg); err != nil {
+		return nil, err
+	}
 	if len(cfg.Name) > 200 || !serverNameRe.MatchString(cfg.Name) {
 		return nil, fmt.Errorf("holon: AppConfig.Name %q must match namespace/name and be at most 200 bytes", cfg.Name)
 	}
@@ -188,6 +192,88 @@ func MustNewApp(cfg AppConfig) *App {
 		panic(err)
 	}
 	return app
+}
+
+var appSourceFile = func() string {
+	_, file, _, _ := runtime.Caller(0)
+	return file
+}()
+
+func callerSourceFile() string {
+	var pcs [16]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		if frame.File != "" && frame.File != appSourceFile {
+			return frame.File
+		}
+		if !more {
+			return ""
+		}
+	}
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func hasModuleBoundary(dir string) bool {
+	for _, marker := range []string{"go.mod", ".git"} {
+		if _, err := os.Lstat(filepath.Join(dir, marker)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func findServerJSON(cwd, callerFile string) string {
+	if candidate := filepath.Join(cwd, "server.json"); isRegularFile(candidate) {
+		return candidate
+	}
+	if callerFile == "" || !filepath.IsAbs(callerFile) || !isRegularFile(callerFile) {
+		return ""
+	}
+	for dir := filepath.Dir(callerFile); ; dir = filepath.Dir(dir) {
+		if candidate := filepath.Join(dir, "server.json"); isRegularFile(candidate) {
+			return candidate
+		}
+		if hasModuleBoundary(dir) || filepath.Dir(dir) == dir {
+			return ""
+		}
+	}
+}
+
+func applyServerDefaults(cfg *AppConfig) error {
+	if cfg.Name != "" && cfg.Version != "" && cfg.Description != "" && cfg.Title != "" && cfg.WebsiteURL != "" {
+		return nil
+	}
+	path := findServerJSON(".", callerSourceFile())
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("holon: read %s: %w", path, err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("holon: %s: %w", path, err)
+	}
+	if raw == nil {
+		return fmt.Errorf("holon: %s must contain a JSON object", path)
+	}
+	field := func(key string) string {
+		s, _ := raw[key].(string)
+		return strings.TrimSpace(s)
+	}
+	cfg.Name = cmp.Or(cfg.Name, field("name"))
+	cfg.Version = cmp.Or(cfg.Version, field("version"))
+	cfg.Description = cmp.Or(cfg.Description, field("description"))
+	cfg.Title = cmp.Or(cfg.Title, field("title"))
+	cfg.WebsiteURL = cmp.Or(cfg.WebsiteURL, field("websiteUrl"))
+	return nil
 }
 
 func listenOnly(next mcp.MethodHandler) mcp.MethodHandler {

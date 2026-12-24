@@ -305,3 +305,92 @@ func TestBindingProvider(t *testing.T) {
 		}
 	}
 }
+
+func serverInfoOf(t *testing.T, app *holon.App) *mcp.Implementation {
+	t.Helper()
+	session, err := holontest.New(t, app).RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	return session.InitializeResult().ServerInfo
+}
+
+func TestServerJSONDefaults(t *testing.T) {
+	t.Run("reads server.json from working directory", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{
+			"server.json": `{"name":"com.example/orders","version":"1.2.3","description":"Customer orders","title":"Orders","websiteUrl":"https://orders.example"}`,
+		})
+		t.Chdir(dir)
+		info := serverInfoOf(t, holon.MustNewApp(holon.AppConfig{}))
+		want := mcp.Implementation{
+			Name:        "com.example/orders",
+			Version:     "1.2.3",
+			Description: "Customer orders",
+			Title:       "Orders",
+			WebsiteURL:  "https://orders.example",
+		}
+		if !reflect.DeepEqual(*info, want) {
+			t.Fatalf("serverInfo = %+v, want %+v", *info, want)
+		}
+	})
+
+	t.Run("explicit AppConfig fields override server.json", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{
+			"server.json": `{"name":"com.example/orders","version":"1.2.3","description":"Customer orders","title":"Orders","websiteUrl":"https://orders.example"}`,
+		})
+		t.Chdir(dir)
+		info := serverInfoOf(t, holon.MustNewApp(holon.AppConfig{
+			Name:  "com.example/custom",
+			Title: "Custom",
+		}))
+		want := mcp.Implementation{
+			Name:        "com.example/custom",
+			Version:     "1.2.3",
+			Description: "Customer orders",
+			Title:       "Custom",
+			WebsiteURL:  "https://orders.example",
+		}
+		if !reflect.DeepEqual(*info, want) {
+			t.Fatalf("serverInfo = %+v, want %+v", *info, want)
+		}
+	})
+
+	t.Run("ignores blank and non-string optional fields", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{
+			"server.json": `{"name":"com.example/orders","version":"1.0.0","description":"Orders","title":"   ","websiteUrl":123}`,
+		})
+		t.Chdir(dir)
+		info := serverInfoOf(t, holon.MustNewApp(holon.AppConfig{}))
+		if info.Title != "" || info.WebsiteURL != "" {
+			t.Fatalf("unexpected optional fields: %+v", info)
+		}
+	})
+
+	t.Run("missing required fields without server.json fails", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		if _, err := holon.NewApp(holon.AppConfig{}); err == nil || !strings.Contains(err.Error(), "namespace/name") {
+			t.Fatalf("NewApp without server.json = %v", err)
+		}
+	})
+
+	t.Run("invalid server.json fails", func(t *testing.T) {
+		for name, body := range map[string]string{
+			"malformed JSON": "{",
+			"array":          "[]",
+			"null":           "null",
+		} {
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeFiles(t, dir, map[string]string{"server.json": body})
+				t.Chdir(dir)
+				if _, err := holon.NewApp(holon.AppConfig{}); err == nil {
+					t.Fatalf("expected error for %s", name)
+				}
+			})
+		}
+	})
+}
