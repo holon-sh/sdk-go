@@ -151,6 +151,38 @@ func TestCallsCarryIdentity(t *testing.T) {
 	}
 }
 
+type grade byte
+
+func (g grade) MarshalText() ([]byte, error) { return []byte{byte(g)}, nil }
+
+func (g *grade) UnmarshalText(text []byte) error {
+	*g = grade(text[0])
+	return nil
+}
+
+func TestByteSlices(t *testing.T) {
+	type (
+		octet  byte
+		digest []octet
+		exam   struct {
+			Digest digest  `json:"digest"`
+			Grades []grade `json:"grades"`
+		}
+	)
+	app := newApp()
+	app.Fn.Read("Echo.", func(_ context.Context, in exam) (exam, error) { return in, nil }, holon.WithName("exam"))
+	client := holontest.New(t, app)
+	for input, want := range map[string]string{
+		`{"digest":"aGk=","grades":["A","B"]}`:    `"structuredContent":{"digest":"aGk=","grades":["A","B"]}`,
+		`{"digest":[104,105],"grades":["A","B"]}`: "Input validation error",
+	} {
+		result := raw(t, client, &mcp.CallToolParams{Name: "exam", Arguments: json.RawMessage(input)})
+		if sent, _ := json.Marshal(result); !strings.Contains(string(sent), want) {
+			t.Errorf("%s = %s, want %s", input, sent, want)
+		}
+	}
+}
+
 func TestResults(t *testing.T) {
 	app := newApp()
 	app.Fn.Read("Ping.", ping)

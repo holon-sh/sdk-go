@@ -2,6 +2,7 @@ package holon_test
 
 import (
 	"context"
+	"encoding/json"
 	"math/big"
 	"strings"
 	"testing"
@@ -84,6 +85,21 @@ func TestInvalidFunctions(t *testing.T) {
 		ownJSON struct {
 			N *big.Int `json:"n"`
 		}
+		ownNumber struct {
+			N json.Number `json:"n"`
+		}
+		ownReader struct {
+			V struct{ json.Unmarshaler } `json:"v"`
+		}
+		ownWriterV2 struct {
+			V struct{ json.Number } `json:"v"`
+		}
+		quoted struct {
+			N int64 `json:"n,string"`
+		}
+		rawLength struct {
+			V json.RawMessage `json:"v" minLength:"2"`
+		}
 		inSlice struct {
 			Items []*badPattern `json:"items"`
 		}
@@ -108,6 +124,13 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[minOnString](), "applies only to numbers"},
 		{reading[untyped](), "untyped interface"},
 		{reading[ownJSON](), "writes its own JSON"},
+		{reading[ownNumber](), "writes its own JSON"},
+		{reading[ownReader](), "reads or writes its own JSON"},
+		{func(fn holon.Fn) {
+			fn.Read("T.", func(context.Context, sample) (ownWriterV2, error) { return ownWriterV2{}, nil }, holon.WithName("f"))
+		}, "output.v: struct { json.Number } reads or writes its own JSON"},
+		{reading[quoted](), "`string` JSON option"},
+		{reading[rawLength](), "applies only to strings"},
 		{reading[inSlice](), "items[].s invalid `pattern`"},
 		{reading[inMap](), "byKey[*].s unsupported `format`"},
 		{reading[embedded](), "invalid `pattern`"},
