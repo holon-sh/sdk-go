@@ -18,6 +18,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -177,6 +178,46 @@ func TestResults(t *testing.T) {
 		if strings.Replace(string(got), `,"structuredContent":null`, "", 1) != want {
 			t.Errorf("%s = %s, want %s", tool, got, want)
 		}
+	}
+}
+
+func TestResultConformsToItsSchema(t *testing.T) {
+	type report struct {
+		Totals map[string]int            `json:"totals"`
+		ByDay  map[string]map[string]int `json:"byDay"`
+		Lines  []string                  `json:"lines"`
+		Next   *order                    `json:"next"`
+	}
+	app := newApp()
+	app.Fn.Read("Report.", func(context.Context, holon.NoInput) (report, error) {
+		return report{ByDay: map[string]map[string]int{"mon": nil}}, nil
+	}, holon.WithName("report"))
+	client := holontest.New(t, app)
+	session, err := client.RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	listed, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var advertised jsonschema.Schema
+	encoded, _ := json.Marshal(listed.Tools[0].OutputSchema)
+	if err := json.Unmarshal(encoded, &advertised); err != nil {
+		t.Fatal(err)
+	}
+	schema, err := advertised.Resolve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := raw(t, client, &mcp.CallToolParams{Name: "report"})
+	if err := schema.Validate(result.StructuredContent); err != nil {
+		t.Errorf("result violates its schema: %v", err)
+	}
+	const want = `{"byDay":{"mon":{}},"lines":null,"next":null,"totals":{}}`
+	if got, _ := json.Marshal(result.StructuredContent); string(got) != want {
+		t.Errorf("result = %s, want %s", got, want)
 	}
 }
 
