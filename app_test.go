@@ -97,7 +97,6 @@ func TestAppServe(t *testing.T) {
 			return holon.Fallback{}
 		})},
 	})
-	app.Fn.Read("Health.", health)
 	origin, _ := serving(t.Context(), t, app.Serve)
 
 	for path, want := range map[string]string{"/": "<h1>Orders</h1>", "/reports/acme/": "<h1>Reports</h1>"} {
@@ -105,8 +104,11 @@ func TestAppServe(t *testing.T) {
 			t.Errorf("GET %s = %d %q", path, response.StatusCode, body)
 		}
 	}
-	request, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/mcp",
-		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"health"}}`))
+	bare := holon.MustNewApp(holon.AppConfig{Name: "com.example/health", Version: "1", Description: "Health"})
+	bare.Fn.Read("Health.", health)
+	bareOrigin, _ := serving(t.Context(), t, bare.Serve)
+	request, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, bareOrigin+"/mcp", strings.NewReader(`[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},`+
+		`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"health"}}]`))
 	request.Header = http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}}
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
@@ -114,10 +116,39 @@ func TestAppServe(t *testing.T) {
 	}
 	defer response.Body.Close()
 	if body, _ := io.ReadAll(response.Body); !strings.Contains(string(body), `"text":"ok"`) {
-		t.Errorf("call without arguments = %s", body)
+		t.Errorf("call without arguments after initializing twice = %s", body)
 	}
 	if page, err := readPage(t, app); err != nil || page != "<h1>Orders</h1>" {
 		t.Errorf("ui://page = %q, %v", page, err)
+	}
+
+	updated := make(chan string, 1)
+	client := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "1"}, &mcp.ClientOptions{
+		ResourceUpdatedHandler: func(_ context.Context, r *mcp.ResourceUpdatedNotificationRequest) { updated <- r.Params.URI },
+	})
+	client.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, r mcp.Request) (mcp.Result, error) {
+			if method == "notifications/subscriptions/acknowledged" {
+				app.Server().ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: "ui://page"})
+			}
+			return next(ctx, method, r)
+		}
+	})
+	for version, want := range map[string]bool{"2025-11-25": false, "2026-07-28": true} {
+		session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: origin + "/mcp"}, &mcp.ClientSessionOptions{ProtocolVersion: version})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+		offered := session.InitializeResult().Capabilities.Resources.Subscribe
+		subscribe := session.Subscribe(t.Context(), &mcp.SubscribeParams{URI: "ui://page"})
+		unsubscribe := session.Unsubscribe(t.Context(), &mcp.UnsubscribeParams{URI: "ui://other"})
+		if offered != want || (subscribe == nil) != want || (unsubscribe == nil) != want {
+			t.Errorf("%s: subscriptions offered = %v, Subscribe = %v, Unsubscribe = %v", version, offered, subscribe, unsubscribe)
+		}
+	}
+	if uri := receive(t, updated); uri != "ui://page" {
+		t.Errorf("updated resource = %q", uri)
 	}
 }
 
