@@ -282,6 +282,9 @@ func TestErrors(t *testing.T) {
 			if !strings.Contains(logs.String(), secret) {
 				t.Errorf("logs = %q", logs.String())
 			}
+			if function.Name() == "panicked" && !strings.Contains(logs.String(), "testing_test.go:") {
+				t.Errorf("logs do not say where it panicked: %q", logs)
+			}
 		})
 	}
 }
