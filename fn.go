@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -130,6 +131,7 @@ func WithTitle(title string) FnOption { return fnOption{func(c *config) { c.titl
 // WithPage binds the tool to the application's ui://page MCP App view. Naming "model" or "app" limits which of them can
 // call the tool.
 func WithPage(visibility ...string) FnOption {
+	visibility = slices.Clone(visibility)
 	return fnOption{func(c *config) { c.page, c.pageVisibility = true, visibility }}
 }
 
@@ -246,7 +248,7 @@ func offer[In, Out any](app *App, does effect, description string, named any, cf
 	if cfg.additive && does != effectRead {
 		does = effectWrite
 	}
-	fail := func(format string, args ...any) { panic(fmt.Errorf("holon: "+format, args...)) }
+	fail := func(format string, args ...any) { panic(errors.New("holon: " + fmt.Sprintf(format, args...))) }
 	switch {
 	case name == "":
 		fail("anonymous function requires holon.WithName(...)")
@@ -286,6 +288,8 @@ func offer[In, Out any](app *App, does effect, description string, named any, cf
 			if v != "model" && v != "app" {
 				fail("%s invalid page visibility %q (expected \"model\" or \"app\")", name, v)
 			}
+		}
+		if len(cfg.pageVisibility) > 0 {
 			ui["visibility"] = cfg.pageVisibility
 		}
 		meta["ui"] = ui
