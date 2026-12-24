@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -151,6 +152,44 @@ func TestAppServe(t *testing.T) {
 	}
 	if uri := receive(t, updated); uri != "ui://page" {
 		t.Errorf("updated resource = %q", uri)
+	}
+}
+
+func TestToolErrorUnmarshalableData(t *testing.T) {
+	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/errors", Version: "0.1.0", Description: "Errors"})
+	app.Fn.Read("NaN data.", func(context.Context, holon.NoInput) (holon.NoOutput, error) {
+		return holon.NoOutput{}, &holon.ToolError{Message: "bad score", Data: map[string]any{"score": math.NaN()}}
+	}, holon.WithName("nanData"))
+	app.Fn.Read("Func data.", func(context.Context, holon.NoInput) (holon.NoOutput, error) {
+		return holon.NoOutput{}, &holon.ToolError{Message: "bad func", Data: func() {}}
+	}, holon.WithName("funcData"))
+	app.Fn.Read("Valid data.", func(context.Context, holon.NoInput) (holon.NoOutput, error) {
+		return holon.NoOutput{}, &holon.ToolError{Message: "bad input", Data: map[string]any{"code": "bad"}}
+	}, holon.WithName("validData"))
+
+	session, err := holontest.New(t, app).RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	for _, name := range []string{"nanData", "funcData"} {
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name})
+		if err != nil {
+			t.Fatalf("%s returned transport error instead of redacted result: %v", name, err)
+		}
+		text := res.Content[0].(*mcp.TextContent).Text
+		if !res.IsError || res.StructuredContent != nil || !strings.Contains(text, "failed. The app's logs have the cause, under ") || strings.Contains(text, "0x") || strings.Contains(text, "HandlerFunc") {
+			t.Errorf("%s = isError:%v structured:%v text:%q", name, res.IsError, res.StructuredContent, text)
+		}
+	}
+
+	validRes, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "validData"})
+	if err != nil {
+		t.Fatalf("validData transport error: %v", err)
+	}
+	if !validRes.IsError || validRes.Content[0].(*mcp.TextContent).Text != "bad input" || !reflect.DeepEqual(validRes.StructuredContent, map[string]any{"code": "bad"}) {
+		t.Errorf("validData = isError:%v content:%v structured:%#v", validRes.IsError, validRes.Content, validRes.StructuredContent)
 	}
 }
 

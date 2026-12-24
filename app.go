@@ -348,22 +348,35 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 }
 
 func failure(ctx context.Context, tool string, err error) *mcp.CallToolResult {
+	var (
+		data       any
+		marshalErr error
+	)
 	shown, ok := errors.AsType[*ToolError](err)
+	if ok && shown.Data != nil {
+		if raw, err := json.Marshal(shown.Data); err != nil {
+			marshalErr = err
+		} else {
+			data = json.RawMessage(raw)
+		}
+	}
 	switch {
-	case ok && shown.Cause != nil:
-		slog.WarnContext(ctx, tool+" refused", "message", shown.Message, "cause", fmt.Sprintf("%.4096v", shown.Cause))
-	case ok:
-	case ctx.Err() != nil:
-		shown = &ToolError{Message: tool + " was cancelled."}
-	default:
+	case marshalErr != nil:
+		err = errors.Join(fmt.Errorf("tool error data: %w", marshalErr), shown.Cause)
+		fallthrough
+	case !ok && ctx.Err() == nil:
 		ref := uuid.New()
 		slog.ErrorContext(ctx, tool+" failed", "reference", ref, "cause", fmt.Sprintf("%.4096v", err))
 		shown = &ToolError{Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref)}
+	case !ok:
+		shown = &ToolError{Message: tool + " was cancelled."}
+	case shown.Cause != nil:
+		slog.WarnContext(ctx, tool+" refused", "message", shown.Message, "cause", fmt.Sprintf("%.4096v", shown.Cause))
 	}
 	return &mcp.CallToolResult{
 		IsError:           true,
 		Content:           []mcp.Content{&mcp.TextContent{Text: shown.Message}},
-		StructuredContent: shown.Data,
+		StructuredContent: data,
 	}
 }
 
