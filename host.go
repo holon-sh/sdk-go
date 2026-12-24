@@ -51,6 +51,14 @@ type Caller struct {
 	Session string `json:"session"`
 }
 
+func (c Caller) Identifier() (string, error) {
+	return protocol.BindingIdentifier(c.App, c.Session)
+}
+
+type Binding = protocol.Binding
+
+type EgressDestination = protocol.EgressDestination
+
 // RequestContext says who made a request. Principal is nil for one that is not signed in, and Caller for one that no app
 // made.
 type RequestContext struct {
@@ -75,9 +83,16 @@ func Context(ctx context.Context) RequestContext {
 	return RequestContext{}
 }
 
+func RequireCaller(ctx context.Context) (Caller, error) {
+	caller := Context(ctx).Caller
+	if caller == nil {
+		return Caller{}, &ToolError{Message: "Binding tools require a Holon caller context."}
+	}
+	return *caller, nil
+}
+
 var (
 	contextForm = regexp.MustCompile(`^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$`)
-	callerForm  = regexp.MustCompile(`^([^/]+)/([^/]+)$`)
 	// qvalue is at most three decimals between 0 and 1 ([RFC 9110 §12.4.2]).
 	//
 	// [RFC 9110 §12.4.2]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2
@@ -116,11 +131,11 @@ func admit(r *http.Request) (*requestScope, bool) {
 		}
 	}
 	if len(callers) == 1 {
-		caller := callerForm.FindStringSubmatch(callers[0])
-		if caller == nil {
+		session, app, ok := runtimecontract.ParseCallerHeader(callers[0])
+		if !ok {
 			return nil, false
 		}
-		scope.identity.Caller = &Caller{App: caller[2], Session: caller[1]}
+		scope.identity.Caller = &Caller{App: app, Session: session}
 	}
 	if claims != nil && claims.Principal != nil {
 		p := claims.Principal

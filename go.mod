@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/google/jsonschema-go v0.4.3
-	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261124200438-ac8b08144fd0
+	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261223200439-428a717dc579
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 )

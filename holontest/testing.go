@@ -84,8 +84,8 @@ func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		body := base64.RawURLEncoding.EncodeToString(payload)
 		r.Header.Set(runtimecontract.ContextHeader, unsignedJWTHeader+"."+body+".test")
 	}
-	if c.callerSession != "" && c.callerApp != "" {
-		r.Header.Set(runtimecontract.CallerHeader, c.callerSession+"/"+c.callerApp)
+	if c.callerSession != "" || c.callerApp != "" {
+		r.Header.Set(runtimecontract.CallerHeader, runtimecontract.FormatCallerHeader(c.callerSession, c.callerApp))
 	}
 	return c.app.RoundTrip(r)
 }
