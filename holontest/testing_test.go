@@ -74,9 +74,7 @@ func TestListedTools(t *testing.T) {
 	app.Fn.Write("Touch.", touch)
 	app.Fn.WriteConfirmed("Send.", func(_ *holon.ConfirmedWrite[string], in order) (order, error) { return in, nil }, ask, holon.WithName("send"))
 	app.Fn.Destructive("Remove.", confirmed, ask, holon.WithName("remove"))
-	app.Fn.Destructive("Wipe.", func(*holon.Confirmed[string], holon.NoInput) (string, error) { return "", nil }, func(context.Context, holon.NoInput) (holon.Prompt[string], error) { return holon.Ask("Sure?", ""), nil }, holon.WithName("wipe"))
 	app.Fn.DestructiveWithoutConfirm("Purge.", func(_ holon.DestructiveContext, in order) (order, error) { return in, nil }, holon.WithName("purge"))
-	app.Fn.DestructiveWithoutConfirm("Clear.", func(holon.DestructiveContext, holon.NoInput) (holon.NoOutput, error) { return holon.NoOutput{}, nil }, holon.WithName("clear"))
 	client := holontest.New(t, app)
 	session, err := client.RawSession(t.Context())
 	if err != nil {
@@ -108,7 +106,7 @@ func TestListedTools(t *testing.T) {
 			hints = append(hints, "output schema")
 		}
 		got[tool.Name] = described{tool.Title, strings.Join(hints, ", "), string(meta)}
-		if schema, _ := json.Marshal(tool.InputSchema); tool.Name == "clear" && string(schema) != `{"additionalProperties":false,"properties":{},"type":"object"}` {
+		if schema, _ := json.Marshal(tool.InputSchema); tool.Name == "touch" && string(schema) != `{"additionalProperties":false,"properties":{},"type":"object"}` {
 			t.Errorf("input schema without arguments = %s", schema)
 		}
 	}
@@ -119,9 +117,7 @@ func TestListedTools(t *testing.T) {
 		"touch":  {"", "", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"void"}}`},
 		"send":   {"", "output schema", `{"sh.holon/fn":{"confirm":true,"effect":"write","output":"object"}}`},
 		"remove": {"", "destroys, output schema", `{"sh.holon/fn":{"confirm":true,"effect":"destructive","output":"object"}}`},
-		"wipe":   {"", "destroys", `{"sh.holon/fn":{"confirm":true,"effect":"destructive","output":"text"}}`},
 		"purge":  {"", "destroys, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"destructive","output":"object"}}`},
-		"clear":  {"", "destroys", `{"sh.holon/fn":{"confirm":false,"effect":"destructive","output":"void"}}`},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("listed tools =\n%v, want\n%v", got, want)

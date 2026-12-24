@@ -22,16 +22,12 @@ type store[T any] struct{}
 
 func (*store[T]) DeleteItem(context.Context, holon.NoInput) (sample, error) { return sample{}, nil }
 
-func orders() *holon.App {
-	return holon.MustNewApp(holon.AppConfig{Name: "com.example/orders", Version: "0.1.0", Description: "Orders"})
-}
-
-func withPage() *holon.App {
-	return holon.MustNewApp(holon.AppConfig{Name: "com.example/orders", Version: "0.1.0", Description: "Orders", PageDir: "web"})
+func orders(pageDir string) *holon.App {
+	return holon.MustNewApp(holon.AppConfig{Name: "com.example/orders", Version: "0.1.0", Description: "Orders", PageDir: pageDir})
 }
 
 func TestInferredNames(t *testing.T) {
-	app := orders()
+	app := orders("")
 	for want, function := range map[string]func(context.Context, holon.NoInput) (sample, error){
 		"httpStatus":   HTTPStatus,
 		"id":           ID,
@@ -132,13 +128,9 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[sample](holon.WithName("get sample")), "invalid function name"},
 		{reading[sample](holon.WithContent(func(string) string { return "" })), "WithContent expects"},
 		{reading[sample](holon.WithMeta(map[string]any{"sh.holon/fn": "forged"})), `reserved key "sh.holon/fn"`},
-		{reading[sample](holon.WithPage()), "AppConfig.Page and PageDir are unset"},
-		{func(holon.Fn) {
-			reading[sample](holon.WithPage("user"))(withPage().Fn)
-		}, "invalid page visibility"},
-		{func(holon.Fn) {
-			reading[sample](holon.WithPage(), holon.WithMeta(map[string]any{"ui": ""}))(withPage().Fn)
-		}, `reserved key "ui"`},
+		{func(holon.Fn) { reading[sample](holon.WithPage())(orders("").Fn) }, "AppConfig.Page and PageDir are unset"},
+		{reading[sample](holon.WithPage("user")), "invalid page visibility"},
+		{reading[sample](holon.WithPage(), holon.WithMeta(map[string]any{"ui": ""})), `reserved key "ui"`},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			defer func() {
@@ -146,7 +138,7 @@ func TestInvalidFunctions(t *testing.T) {
 					t.Errorf("error = %v, want %q", err, tc.want)
 				}
 			}()
-			tc.declare(orders().Fn)
+			tc.declare(orders("web").Fn)
 		})
 	}
 }
