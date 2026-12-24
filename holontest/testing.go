@@ -160,19 +160,15 @@ func callInternal[In, Out any](ctx context.Context, c *Client, name string, in I
 }
 
 func decodeOutput[Out any](res *mcp.CallToolResult) (Out, error) {
-	var zero Out
-	switch reflect.TypeFor[Out]() {
-	case reflect.TypeFor[holon.NoOutput]():
-		return zero, nil
-	case reflect.TypeFor[string]():
+	var out Out
+	if reflect.TypeFor[Out]() == reflect.TypeFor[string]() {
 		return any(extractText(res)).(Out), nil
 	}
 	raw, err := json.Marshal(res.StructuredContent)
-	if err != nil {
-		return zero, err
+	if err == nil {
+		err = json.Unmarshal(raw, &out)
 	}
-	var out Out
-	return out, json.Unmarshal(raw, &out)
+	return out, err
 }
 
 func extractText(res *mcp.CallToolResult) string {
