@@ -95,6 +95,7 @@ func effectOf(hints *mcp.ToolAnnotations) effect {
 }
 
 func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool string) error {
+	checkContextEffect(ctx)
 	caller := runningIn(ctx)
 	if does, listed := p.effects.Load(tool); caller.effect == effectDestructive || listed && does.(effect) <= caller.effect {
 		return nil
@@ -181,6 +182,7 @@ type ActAsOption func(*acting)
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
 func ActAs(ctx context.Context, subject string, opts ...ActAsOption) context.Context {
+	checkContextEffect(ctx)
 	a := &acting{subject: strings.TrimSpace(subject)}
 	for _, opt := range opts {
 		opt(a)
@@ -198,6 +200,7 @@ func WithActor(app string) ActAsOption {
 
 // AsApp returns a context in which calls to other apps are made as this app alone, carrying no person.
 func AsApp(ctx context.Context) context.Context {
+	checkContextEffect(ctx)
 	return context.WithValue(ctx, actingKey{}, &acting{asApp: true})
 }
 

@@ -77,6 +77,7 @@ type requestScope struct {
 
 // Context returns who made the request a function is running for.
 func Context(ctx context.Context) RequestContext {
+	checkContextEffect(ctx)
 	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
 		return scope.identity
 	}

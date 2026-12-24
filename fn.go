@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -77,7 +78,11 @@ func (f Fn) Read[In, Out any](description string, function func(context.Context,
 // Write declares a function that changes something.
 func (f Fn) Write[In, Out any](description string, function func(WriteContext, In) (Out, error), opts ...MutatingOption) Func[In, Out] {
 	return declare(f.app, effectDestructive, description, function, func(ctx context.Context, in In) (Out, error) {
-		return function(writing{ctx}, in)
+		s := new(seal)
+		defer s.ended.Store(true)
+		w := &writing{ctx, s}
+		w.declaredWrite()
+		return function(w, in)
 	}, configured(opts))
 }
 
@@ -172,11 +177,37 @@ type WriteContext interface {
 	declaredWrite()
 }
 
+type seal struct {
+	ended atomic.Bool
+}
+
+func checkContextEffect(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if w, ok := ctx.(WriteContext); ok {
+		w.declaredWrite()
+		if r := runningIn(ctx); r.effect < effectWrite {
+			panic(fmt.Sprintf("holon: WriteContext used inside a %s function", r.effect))
+		}
+	}
+}
+
 type callContext = context.Context
 
-type writing struct{ callContext }
+type writing struct {
+	callContext
+	seal *seal
+}
 
-func (writing) declaredWrite() {}
+func (w *writing) declaredWrite() {
+	if w == nil || w.callContext == nil || w.seal == nil || w.seal.ended.Load() {
+		panic("holon: unsealed WriteContext")
+	}
+	if r := runningIn(w.callContext); r.effect < effectWrite {
+		panic(fmt.Sprintf("holon: WriteContext used inside a %s function", r.effect))
+	}
+}
 
 // Confirmed is the WriteContext of a function whose caller confirmed it. It carries what the confirmation callback
 // loaded.
@@ -187,8 +218,11 @@ type Confirmed[T any] struct {
 
 // Data returns the value loaded and authorized by the confirmation callback.
 func (c *Confirmed[T]) Data() T {
-	if c.callContext == nil {
+	if c == nil || c.callContext == nil || c.seal == nil || c.seal.ended.Load() {
 		panic("holon: unsealed Confirmed token")
+	}
+	if r := runningIn(c.callContext); r.effect < effectWrite {
+		panic(fmt.Sprintf("holon: WriteContext used inside a %s function", r.effect))
 	}
 	return c.data
 }
@@ -234,7 +268,11 @@ func declareConfirmed[In, Loaded, Out any](
 			if asked, err = app.confirm(ctx, req, prompt.question); asked != nil || err != nil {
 				return out, asked, err
 			}
-			out, err = function(&Confirmed[Loaded]{writing{ctx}, prompt.data}, in)
+			s := new(seal)
+			defer s.ended.Store(true)
+			c := &Confirmed[Loaded]{writing{ctx, s}, prompt.data}
+			c.declaredWrite()
+			out, err = function(c, in)
 			return out, nil, err
 		}
 	}
