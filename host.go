@@ -289,6 +289,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 			if method == "subscriptions/listen" && ctx.Value(http.ServerContextKey) == app {
 				var end context.CancelFunc
 				ctx, end = context.WithCancel(ctx)
+				defer end()
 				defer context.AfterFunc(terminated, end)()
 			}
 			return next(ctx, method, req)
