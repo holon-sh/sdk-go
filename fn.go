@@ -353,7 +353,8 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 	var in In
 	err := validateRaw(raw)
 	if err == nil {
-		err = jsonv2.Unmarshal(raw, &in, json.DefaultOptionsV1(), jsontext.AllowDuplicateNames(false))
+		err = jsonv2.Unmarshal(raw, &in,
+			json.DefaultOptionsV1(), jsontext.AllowDuplicateNames(false), jsontext.AllowInvalidUTF8(false))
 	}
 	if v, ok := any(&in).(Validator); ok && err == nil {
 		err = v.Validate()
