@@ -79,6 +79,9 @@ func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		payload, err := json.Marshal(map[string]any{"principal": principal})
 		if err != nil {
+			if r.Body != nil {
+				r.Body.Close()
+			}
 			return nil, err
 		}
 		body := base64.RawURLEncoding.EncodeToString(payload)

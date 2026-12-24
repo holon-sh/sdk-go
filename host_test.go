@@ -562,6 +562,25 @@ func TestPeerCalls(t *testing.T) {
 	}
 }
 
+func TestRefusedCallClosesBody(t *testing.T) {
+	startPeer(t)
+	var refusing http.RoundTripper
+	session, err := holon.Connect(t.Context(), "peer", holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
+		refusing = next
+		return next
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	var closed bool
+	body := &closing{ReadCloser: io.NopCloser(strings.NewReader("{}")), close: func() { closed = true }}
+	request, _ := http.NewRequestWithContext(holon.ActAs(t.Context(), " "), http.MethodPost, os.Getenv("PEER_MCP_URL"), body)
+	if _, err := refusing.RoundTrip(request); err == nil || !closed {
+		t.Errorf("refused call: %v, body closed: %t", err, closed)
+	}
+}
+
 func TestFrontend(t *testing.T) {
 	t.Chdir(t.TempDir())
 	origin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend("web"))
