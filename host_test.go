@@ -606,6 +606,45 @@ func TestFrontend(t *testing.T) {
 	}
 }
 
+func TestFrontendWebSubdir(t *testing.T) {
+	t.Chdir(t.TempDir())
+	origin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend("dist"))
+	if resp, _ := fetch(t, http.MethodGet, origin+"/", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("before build = %d", resp.StatusCode)
+	}
+	writeFiles(t, ".", map[string]string{
+		"dist/web/index.html": "<h1>Web</h1>",
+		"dist/web/index.md":   "# Web\n",
+		"dist/web/app.js":     "boot();",
+		"dist/mcp/index.html": "<h1>MCP</h1>",
+		"dist/sibling.txt":    "outside web",
+		"outside/index.html":  "<h1>Outside</h1>",
+	})
+	if err := os.Symlink("../mcp/index.html", "dist/web/escape"); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"/": "<h1>Web</h1>", "/app.js": "boot();"} {
+		if resp, body := fetch(t, http.MethodGet, origin+path, nil); resp.StatusCode != http.StatusOK || body != want {
+			t.Errorf("GET %s = %d %q", path, resp.StatusCode, body)
+		}
+	}
+	for _, path := range []string{"/sibling.txt", "/escape"} {
+		if resp, _ := fetch(t, http.MethodGet, origin+path, nil); resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, resp.StatusCode)
+		}
+	}
+	if resp, body := fetch(t, http.MethodPost, origin+"/missing", http.Header{"Accept": {"text/markdown"}}); resp.StatusCode != http.StatusNotFound || !strings.Contains(body, "[./index.md](./index.md)") {
+		t.Errorf("POST markdown 404 = %d %q", resp.StatusCode, body)
+	}
+	if err := errors.Join(os.MkdirAll("linked", 0o755), os.Symlink("../outside", "linked/web")); err != nil {
+		t.Fatal(err)
+	}
+	linkedOrigin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend("linked"))
+	if resp, _ := fetch(t, http.MethodGet, linkedOrigin+"/", nil); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("symlinked web dir escaped root: %d", resp.StatusCode)
+	}
+}
+
 func TestFrontendFallback(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFiles(t, ".", map[string]string{

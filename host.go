@@ -146,14 +146,56 @@ type frontendConfig struct {
 	fallback func(url.URL) Fallback
 }
 
-type directory string
+type directory struct {
+	root string
+	sub  string
+}
 
 func (d directory) Open(name string) (fs.File, error) {
-	file, err := os.OpenInRoot(string(d), name)
+	if d.sub == "" {
+		file, err := os.OpenInRoot(d.root, name)
+		if err != nil {
+			return nil, err
+		}
+		return file, nil
+	}
+	root, err := os.OpenRoot(d.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	sub, err := root.OpenRoot(d.sub)
+	if err != nil {
+		return nil, err
+	}
+	defer sub.Close()
+	file, err := sub.Open(name)
 	if err != nil {
 		return nil, err
 	}
 	return file, nil
+}
+
+func (d directory) Sub(name string) (fs.FS, error) {
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "sub", Path: name, Err: fs.ErrInvalid}
+	}
+	if name == "." {
+		return d, nil
+	}
+	return directory{root: d.root, sub: path.Join(d.sub, name)}, nil
+}
+
+func webRoot(root fs.FS) fs.FS {
+	if root == nil {
+		return nil
+	}
+	if info, err := fs.Stat(root, "web"); err == nil && info.IsDir() {
+		if sub, err := fs.Sub(root, "web"); err == nil {
+			return sub
+		}
+	}
+	return root
 }
 
 type fallbackKind uint8
@@ -204,7 +246,7 @@ func WithFallback(resolve func(url.URL) Fallback) FrontendOption {
 // the MCP endpoint. A relative dir is resolved against the working directory.
 func WithFrontend(dir string, opts ...FrontendOption) Option {
 	return func(o *options) {
-		cfg := frontendConfig{files: directory(dir)}
+		cfg := frontendConfig{files: directory{root: dir}}
 		for _, opt := range opts {
 			opt(&cfg)
 		}
@@ -275,7 +317,7 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 		case site.files != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 			frontend(w, r, site)
 		default:
-			missing(w, r, site.files)
+			missing(w, r, webRoot(site.files))
 		}
 	})
 }
@@ -298,7 +340,7 @@ func markdownTwin(root fs.FS, file pageFile) (pageFile, bool) {
 // [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
 // [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
 func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
-	root := cfg.files
+	root := webRoot(cfg.files)
 	escaped := r.URL.EscapedPath()
 	file, found := page(root, r.URL.Path)
 	if !found {
