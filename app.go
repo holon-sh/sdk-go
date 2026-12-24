@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -135,7 +136,11 @@ func NewApp(cfg AppConfig) (*App, error) {
 		opt(&site)
 	}
 
-	serverOpts := &mcp.ServerOptions{Instructions: cfg.Instructions}
+	serverOpts := &mcp.ServerOptions{
+		Instructions:       cfg.Instructions,
+		SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
+		UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
+	}
 	if site.files != nil {
 		caps := &mcp.ServerCapabilities{}
 		caps.AddExtension(uiExtension, nil)
@@ -149,6 +154,7 @@ func NewApp(cfg AppConfig) (*App, error) {
 		Title:       cfg.Title,
 		WebsiteURL:  cfg.WebsiteURL,
 	}, serverOpts)
+	srv.AddReceivingMiddleware(listenOnly)
 
 	app := &App{
 		server:        srv,
@@ -182,6 +188,19 @@ func MustNewApp(cfg AppConfig) *App {
 		panic(err)
 	}
 	return app
+}
+
+func listenOnly(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		if method == "resources/subscribe" || method == "resources/unsubscribe" {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound}
+		}
+		result, err := next(ctx, method, req)
+		if r, _ := result.(*mcp.InitializeResult); r != nil && r.Capabilities.Resources != nil {
+			r.Capabilities.Resources.Subscribe = false
+		}
+		return result, err
+	}
 }
 
 // Server returns the underlying *mcp.Server for direct mcp.AddTool, AddResource, and AddPrompt interop. Callers see the
