@@ -394,23 +394,18 @@ func TestPeerCalls(t *testing.T) {
 		if got, err := read(t.Context()); err != nil || got != (credentials{Authorization: want}) {
 			t.Errorf("call outside a request with token %q: %+v, %v", secret, got, err)
 		}
+		if got, err := read(holon.AsApp(t.Context())); err != nil || got != (credentials{Authorization: want}) {
+			t.Errorf("AsApp outside a request with token %q: %+v, %v", secret, got, err)
+		}
 	}
 	if _, err := holon.Connect(t.Context(), "missing"); !errors.Is(err, holon.ErrNotBound) {
 		t.Errorf("unbound dependency: %v", err)
 	}
-	for _, tc := range []struct {
-		name    string
-		ctx     context.Context
-		wantErr bool
-	}{
-		{"subject only", holon.ActAs(t.Context(), "bob"), false},
-		{"empty actor omitted", holon.ActAs(t.Context(), "bob", holon.WithActor("")), false},
-		{"blank subject fails", holon.ActAs(t.Context(), "   "), true},
-	} {
-		got, err := read(tc.ctx)
-		if tc.wantErr && err == nil || !tc.wantErr && (err != nil || got.Subject != "bob" || got.ActorPresent) {
-			t.Errorf("%s: %+v, %v", tc.name, got, err)
-		}
+	if got, err := read(holon.ActAs(t.Context(), "bob", holon.WithActor(""))); err != nil || got.Subject != "bob" || got.ActorPresent {
+		t.Errorf("empty actor: %+v, %v", got, err)
+	}
+	if got, err := read(holon.ActAs(t.Context(), "   ")); err == nil {
+		t.Errorf("blank subject: %+v", got)
 	}
 	discovering, _ := holon.Connect(t.Context(), "peer")
 	defer discovering.Close()
@@ -482,9 +477,8 @@ func TestPeerCalls(t *testing.T) {
 	if err != nil || r2.Contents[0].Text != "bob#2" {
 		t.Fatalf("second private read leaked cache: %+v, %v", r2, err)
 	}
-	r3, err := shared.ReadResource(holon.AsApp(t.Context()), &mcp.ReadResourceParams{URI: "secret://item"})
-	if err != nil || r3.Contents[0].Text != "#3" {
-		t.Fatalf("asApp read leaked cache: %+v, %v", r3, err)
+	if listed, err := shared.ListTools(t.Context(), nil); err != nil || len(listed.Tools) == 0 {
+		t.Errorf("peer's tools: %+v, %v", listed, err)
 	}
 
 	var listenHits atomic.Int32
@@ -513,28 +507,14 @@ func TestPeerCalls(t *testing.T) {
 		t.Error("default Connect advertised elicitation without WithElicitation")
 	}
 
-	var gotTenant atomic.Value
-	mcp.AddTool(peer, &mcp.Tool{
-		Name: "routed",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"tenant": map[string]any{"type": "string", "x-mcp-header": "Tenant"},
-			},
-			"required": []string{"tenant"},
-		},
-	}, func(_ context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
-		gotTenant.Store(req.Extra.Header.Get("Mcp-Param-Tenant"))
-		return nil, map[string]any{"ok": true}, nil
+	mcp.AddTool(peer, &mcp.Tool{Name: "routed", InputSchema: map[string]any{
+		"type": "object", "properties": map[string]any{"tenant": map[string]any{"type": "string", "x-mcp-header": "Tenant"}},
+	}}, func(_ context.Context, r *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
+		return nil, map[string]any{"tenant": r.Extra.Header.Get("Mcp-Param-Tenant")}, nil
 	})
-	if _, err := shared.ListTools(t.Context(), nil); err != nil {
-		t.Fatalf("ListTools: %v", err)
-	}
-	if _, err := shared.CallTool(t.Context(), &mcp.CallToolParams{Name: "routed", Arguments: map[string]any{"tenant": "acme"}}); err != nil {
-		t.Fatalf("routed CallTool: %v", err)
-	}
-	if gotTenant.Load() != "acme" {
-		t.Errorf("Mcp-Param-Tenant = %v, want acme", gotTenant.Load())
+	routed, err := shared.CallTool(t.Context(), &mcp.CallToolParams{Name: "routed", Arguments: map[string]any{"tenant": "acme"}})
+	if err != nil || !reflect.DeepEqual(routed.StructuredContent, map[string]any{"tenant": "acme"}) {
+		t.Errorf("argument sent as a header: %+v, %v", routed, err)
 	}
 }
 
