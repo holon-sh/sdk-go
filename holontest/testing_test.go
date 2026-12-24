@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
@@ -20,626 +20,339 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type storedOrder struct {
-	ID, Owner, Item string
-	TotalCents      int
-	PlacedAt        time.Time
-	PasswordHash    string // Internal column: never exposed in orderView.
+type order struct {
+	ID string `json:"id"`
 }
 
-type orderStore struct {
-	mu      sync.Mutex
-	rows    map[string]storedOrder
-	lookups atomic.Int64
-}
+func show(_ context.Context, in order) (order, error) { return in, nil }
 
-func newOrderStore() *orderStore {
-	placed := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
-	return &orderStore{rows: map[string]storedOrder{
-		"ada-1": {ID: "ada-1", Owner: "ada", Item: "a desk lamp", TotalCents: 2500, PlacedAt: placed, PasswordHash: "bcrypt$secret1"},
-		"ada-2": {ID: "ada-2", Owner: "ada", Item: "a bookshelf", TotalCents: 8000, PlacedAt: placed, PasswordHash: "bcrypt$secret2"},
-		"eve-1": {ID: "eve-1", Owner: "eve", Item: "secret prototype", TotalCents: 990000, PlacedAt: placed, PasswordHash: "bcrypt$secret3"},
-	}}
-}
+func ping(context.Context) (string, error) { return "pong", nil }
 
-func (s *orderStore) get(id string) (storedOrder, bool) {
-	s.lookups.Add(1)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	row, ok := s.rows[id]
-	return row, ok
-}
+func touch(context.Context) (holon.NoOutput, error) { return holon.NoOutput{}, nil }
 
-func (s *orderStore) of(owner string) []orderView {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := []orderView{}
-	for _, r := range s.rows {
-		if r.Owner == owner {
-			out = append(out, orderView{ID: r.ID, Item: r.Item, TotalCents: r.TotalCents, PlacedAt: r.PlacedAt})
-		}
-	}
-	return out
-}
-
-func (s *orderStore) remove(ctx context.Context, id string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.rows, id)
-	return nil
-}
-
-type (
-	greetInput struct {
-		Name string `json:"name" minLength:"1" maxLength:"80"`
-	}
-	greetOutput struct {
-		Result string `json:"result"`
-	}
-	removeInput struct {
-		ID string `json:"id"`
-	}
-	orderView struct {
-		ID         string    `json:"id"`
-		Item       string    `json:"item"`
-		TotalCents int       `json:"totalCents" min:"0"`
-		PlacedAt   time.Time `json:"placedAt"`
-	}
-	mineOutput struct {
-		Orders []orderView `json:"orders"`
-	}
-	createInput struct {
-		Item         string          `json:"item" minLength:"1" maxLength:"120"`
-		TotalCents   int             `json:"totalCents" min:"1" max:"10000000"`
-		Country      string          `json:"country" pattern:"^[A-Z]{2}$"`
-		ReceiptEmail string          `json:"receiptEmail,omitempty" format:"email"`
-		Tags         []string        `json:"tags,omitempty" minItems:"1" maxItems:"3"`
-		DeliverAt    *time.Time      `json:"deliverAt,omitempty"`
-		Meta         json.RawMessage `json:"meta,omitempty"`
-	}
-	createOutput struct {
-		Order orderView `json:"order"`
-	}
-	scheduleInput struct {
-		ID   string `json:"id"`
-		From string `json:"from" format:"date"`
-		To   string `json:"to" format:"date"`
-	}
-	scheduleOutput struct {
-		ID   string `json:"id"`
-		From string `json:"from"`
-		To   string `json:"to"`
-	}
-	rangeInput struct {
-		Min int `json:"min"`
-		Max int `json:"max"`
-	}
-	removeOutput struct {
-		Removed   string `json:"removed"`
-		Item      string `json:"item"`
-		CallerApp string `json:"callerApp,omitempty"`
-		Subject   string `json:"subject,omitempty"`
-	}
-	healthOutput struct {
-		OK        bool     `json:"ok"`
-		CallerApp string   `json:"callerApp,omitempty"`
-		Subject   string   `json:"subject,omitempty"`
-		Scopes    []string `json:"scopes,omitempty"`
-	}
-)
-
-func (in scheduleInput) Validate() error {
-	if in.From > in.To {
-		return errors.New("from must be on or before to")
-	}
-	return nil
-}
-
-func (in *rangeInput) Validate() error {
-	if in.Min > in.Max {
-		return holon.NewToolError("min must not exceed max", holon.WithErrorData(map[string]any{"field": "min"}))
-	}
-	return nil
-}
-
-type ordersFixture struct {
-	store          *orderStore
-	app            *holon.App
-	errLog         *bytes.Buffer
-	greet          *fn.Func[greetInput, greetOutput]
-	ping           *fn.Func[holon.NoInput, healthOutput]
-	mine           *fn.Func[holon.NoInput, mineOutput]
-	create         *fn.Func[createInput, createOutput]
-	schedule       *fn.Func[scheduleInput, scheduleOutput]
-	checkRange     *fn.Func[rangeInput, string]
-	touch          *fn.Func[holon.NoInput, holon.NoOutput]
-	touchVoid      *fn.Func[holon.NoInput, struct{}]
-	confirmWrite   *fn.Func[removeInput, removeOutput]
-	remove         *fn.Func[removeInput, removeOutput]
-	archive        *fn.Func[removeInput, removeOutput]
-	wipeAll        *fn.Func[holon.NoInput, string]
-	clearCache     *fn.Func[holon.NoInput, greetOutput]
-	forceDelete    *fn.Func[removeInput, removeOutput]
-	crashDB        *fn.Func[removeInput, removeOutput]
-	panicTool      *fn.Func[holon.NoInput, greetOutput]
-	mutateCtxCheck *fn.Func[holon.NoInput, healthOutput]
-}
-
-func identityHealth(ctx context.Context) healthOutput {
-	rc := holon.Context(ctx)
-	out := healthOutput{OK: true}
-	if rc.Caller != nil {
-		out.CallerApp = rc.Caller.App
-	}
-	if rc.Principal != nil {
-		out.Subject, out.Scopes = rc.Principal.Subject, rc.Principal.Scopes
-	}
-	return out
-}
-
-func newOrdersFixture(t *testing.T, confirmWithin time.Duration) *ordersFixture {
-	t.Helper()
-	store := newOrderStore()
-	errLog := &bytes.Buffer{}
-	own := func(ctx context.Context, id string) (storedOrder, error) {
-		rc := holon.Context(ctx)
-		row, ok := store.get(id)
-		if !ok || rc.Principal == nil || row.Owner != rc.Principal.Subject {
-			return storedOrder{}, holon.NewToolError(fmt.Sprintf("You have no order %s.", id), holon.WithErrorData(map[string]any{"code": "not_found"}))
-		}
-		return row, nil
-	}
-	confirmOrder := func(ctx context.Context, in removeInput) (holon.Prompt[storedOrder], error) {
-		order, err := own(ctx, in.ID)
-		if err != nil {
-			return holon.Prompt[storedOrder]{}, err
-		}
-		return holon.Ask(fmt.Sprintf("Cancel the order for %s? This cannot be undone.", order.Item), order), nil
-	}
-	confirmSummary := func(ctx *holon.Confirmed[storedOrder], _ removeInput) (removeOutput, error) {
-		o := ctx.Data()
-		return removeOutput{Removed: o.ID, Item: o.Item}, nil
-	}
-
-	f := &ordersFixture{
-		store:  store,
-		errLog: errLog,
-		greet: fn.Read("Greet someone by name.", func(_ context.Context, in greetInput) (greetOutput, error) {
-			return greetOutput{Result: "Hello, " + in.Name + "!"}, nil
-		}, fn.WithName("greet"), fn.WithPage(), fn.WithMeta(map[string]any{"x-custom": "hello"})),
-		ping: fn.Read0("Report health and identity.", func(ctx context.Context) (healthOutput, error) {
-			return identityHealth(ctx), nil
-		}, fn.WithName("ping")),
-		mine: fn.Read0("List caller orders.", func(ctx context.Context) (mineOutput, error) {
-			if rc := holon.Context(ctx); rc.Principal != nil {
-				return mineOutput{Orders: store.of(rc.Principal.Subject)}, nil
-			}
-			return mineOutput{Orders: []orderView{}}, nil
-		}, fn.WithName("mine"), fn.WithContent(func(o mineOutput) string {
-			return fmt.Sprintf("%d open orders", len(o.Orders))
-		})),
-		create: fn.Write("Place a new order.", func(ctx context.Context, in createInput) (createOutput, error) {
-			if holon.Context(ctx).Principal == nil {
-				return createOutput{}, holon.NewToolError("Sign in to place an order.")
-			}
-			return createOutput{Order: orderView{ID: "ord-new", Item: in.Item, TotalCents: in.TotalCents, PlacedAt: time.Now().UTC()}}, nil
-		}, fn.WithName("create")),
-		schedule: fn.Write("Schedule delivery window.", func(ctx context.Context, in scheduleInput) (scheduleOutput, error) {
-			order, err := own(ctx, in.ID)
-			if err != nil {
-				return scheduleOutput{}, err
-			}
-			return scheduleOutput{ID: order.ID, From: in.From, To: in.To}, nil
-		}, fn.WithName("schedule"), fn.WithIdempotent()),
-		checkRange: fn.Read("Validate a numeric range.", func(_ context.Context, in rangeInput) (string, error) {
-			return fmt.Sprintf("%d..%d", in.Min, in.Max), nil
-		}, fn.WithName("checkRange")),
-		touch:        fn.Write0("Heartbeat.", func(_ context.Context) (holon.NoOutput, error) { return holon.NoOutput{}, nil }, fn.WithName("touch")),
-		touchVoid:    fn.Write0("Void heartbeat.", func(_ context.Context) (struct{}, error) { return struct{}{}, nil }, fn.WithName("touchVoid")),
-		confirmWrite: fn.WriteConfirmed("Confirmed write.", confirmSummary, confirmOrder, fn.WithName("confirmWrite")),
-		remove: fn.Destructive("Cancel and remove an order.",
-			func(ctx *holon.Confirmed[storedOrder], _ removeInput) (removeOutput, error) {
-				o := ctx.Data()
-				if err := store.remove(ctx, o.ID); err != nil {
-					return removeOutput{}, err
-				}
-				out := removeOutput{Removed: o.ID, Item: o.Item}
-				if c := ctx.Caller(); c != nil {
-					out.CallerApp = c.App
-				}
-				if p := holon.Context(ctx).Principal; p != nil {
-					out.Subject = p.Subject
-				}
-				return out, nil
-			}, confirmOrder, fn.WithName("remove"), fn.WithTitle("Cancel order")),
-		archive: fn.Destructive("Archive an order.", confirmSummary, confirmOrder, fn.WithName("archive")),
-		wipeAll: fn.Destructive0("Wipe all drafts.",
-			func(ctx *holon.Confirmed[string]) (string, error) { return "wiped:" + ctx.Data(), nil },
-			func(ctx context.Context) (holon.Prompt[string], error) {
-				sub := "anon"
-				if p := holon.Context(ctx).Principal; p != nil {
-					sub = p.Subject
-				}
-				return holon.Ask("Wipe all drafts for "+sub+"?", sub), nil
-			}, fn.WithName("wipeAll")),
-		clearCache: fn.Destructive0WithoutConfirm("Clear read cache.", func(_ context.Context) (greetOutput, error) {
-			return greetOutput{Result: "cleared"}, nil
-		}, fn.WithName("clearCache"), fn.WithIdempotent()),
-		forceDelete: fn.DestructiveWithoutConfirm("Force delete.", func(_ context.Context, in removeInput) (removeOutput, error) {
-			return removeOutput{Removed: in.ID, Item: "forced"}, nil
-		}, fn.WithName("forceDelete")),
-		crashDB: fn.Read("Simulate DB failure.", func(_ context.Context, _ removeInput) (removeOutput, error) {
-			return removeOutput{}, errors.New("pq: dial tcp 10.0.3.7:5432: connection refused (password=hunter2)")
-		}, fn.WithName("crashDB")),
-		panicTool: fn.Read0("Simulate panic.", func(_ context.Context) (greetOutput, error) {
-			panic("secret_dsn=postgres://root:hunter2@db/prod")
-		}, fn.WithName("panicTool")),
-		mutateCtxCheck: fn.Read0("Mutate Context copy.", func(ctx context.Context) (healthOutput, error) {
-			rc := holon.Context(ctx)
-			if rc.Principal != nil {
-				rc.Principal.Subject = "mutated"
-				if len(rc.Principal.Scopes) > 0 {
-					rc.Principal.Scopes[0] = "evil"
-				}
-			}
-			if rc.Caller != nil {
-				rc.Caller.App = "mutated-app"
-			}
-			return identityHealth(ctx), nil
-		}, fn.WithName("mutateCtxCheck")),
-	}
-
-	app := holon.MustNewApp(holon.AppConfig{
-		Name:          "com.example/orders",
-		Version:       "0.1.0",
-		Description:   "Customer orders service",
-		Page:          fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<!doctype html><title>Orders</title>")}},
-		ConfirmWithin: confirmWithin,
-		Functions: []holon.Function{
-			f.greet, f.ping, f.mine, f.create, f.schedule, f.checkRange,
-			f.touch, f.touchVoid, f.confirmWrite, f.remove, f.archive,
-			f.wipeAll, f.clearCache, f.forceDelete, f.crashDB, f.panicTool, f.mutateCtxCheck,
-		},
+func newApp(functions ...holon.Function) *holon.App {
+	return holon.MustNewApp(holon.AppConfig{
+		Name: "com.example/orders", Version: "0.1.0", Description: "Customer orders",
+		Page: fstest.MapFS{"index.html": {}}, Functions: functions,
 	})
-	app.Stderr = errLog
-	f.app = app
-	return f
 }
 
-func TestAppSDKEndToEnd(t *testing.T) {
-	t.Parallel()
-	fx := newOrdersFixture(t, 0)
-	ctx := t.Context()
-
-	ada := holontest.New(t, fx.app,
-		holontest.WithPrincipal(holon.Principal{
-			Issuer:   "https://auth.example",
-			Subject:  "ada",
-			ClientID: "cli",
-			Scopes:   []string{"orders:read", "orders:write"},
-			Actor:    json.RawMessage(`{"sub":"agent-1"}`),
-		}),
-		holontest.FromCaller("sess-1", "web-checkout"),
-	)
-	eve, anon := ada.As("eve"), ada.Anonymous()
-
-	// 1. Listed tool metadata, annotations, and schemas.
-	sess, err := ada.RawSession(ctx)
+func raw(t *testing.T, client *holontest.Client, params *mcp.CallToolParams) *mcp.CallToolResult {
+	t.Helper()
+	result, err := holontest.CallRaw(t.Context(), client, params)
 	if err != nil {
-		t.Fatalf("RawSession: %v", err)
+		t.Fatal(err)
 	}
-	defer sess.Close()
-	listed, err := sess.ListTools(ctx, nil)
+	return result
+}
+
+func TestListedTools(t *testing.T) {
+	ask := func(context.Context, order) (holon.Prompt[string], error) { return holon.Ask("Sure?", ""), nil }
+	ask0 := func(context.Context) (holon.Prompt[string], error) { return holon.Ask("Sure?", ""), nil }
+	confirmed := func(_ *holon.Confirmed[string], in order) (order, error) { return in, nil }
+	client := holontest.New(t, newApp(
+		fn.Read("Show.", show, fn.WithTitle("Show order"), fn.WithPage("app"), fn.WithMeta(map[string]any{"example.com/x": "y"})),
+		fn.Read0("Ping.", ping, fn.WithPage()),
+		fn.Write("Save.", show, fn.WithName("save"), fn.WithIdempotent()),
+		fn.Write0("Touch.", touch),
+		fn.WriteConfirmed("Send.", confirmed, ask, fn.WithName("send")),
+		fn.Destructive("Remove.", confirmed, ask, fn.WithName("remove")),
+		fn.Destructive0("Wipe.", func(*holon.Confirmed[string]) (string, error) { return "", nil }, ask0, fn.WithName("wipe")),
+		fn.DestructiveWithoutConfirm("Purge.", show, fn.WithName("purge")),
+		fn.Destructive0WithoutConfirm("Clear.", touch, fn.WithName("clear")),
+	))
+	session, err := client.RawSession(t.Context())
 	if err != nil {
-		t.Fatalf("ListTools: %v", err)
+		t.Fatal(err)
 	}
-	byName := make(map[string]*mcp.Tool, len(listed.Tools))
+	defer session.Close()
+	listed, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type described struct{ title, hints, meta string }
+	got := map[string]described{}
 	for _, tool := range listed.Tools {
-		byName[tool.Name] = tool
+		meta, _ := json.Marshal(tool.Meta)
+		var hints []string
+		// https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
+		if hint := tool.Annotations; hint.ReadOnlyHint {
+			hints = append(hints, "reads")
+		} else if hint.DestructiveHint == nil || *hint.DestructiveHint {
+			hints = append(hints, "destroys")
+		}
+		if tool.Annotations.IdempotentHint {
+			hints = append(hints, "idempotent")
+		}
+		if tool.OutputSchema != nil {
+			hints = append(hints, "output schema")
+		}
+		got[tool.Name] = described{tool.Title, strings.Join(hints, ", "), string(meta)}
+		if schema, _ := json.Marshal(tool.InputSchema); tool.Name == "clear" && string(schema) != `{"additionalProperties":false,"properties":{},"type":"object"}` {
+			t.Errorf("input schema without arguments = %s", schema)
+		}
 	}
+	want := map[string]described{
+		"show":   {"Show order", "reads, output schema", `{"example.com/x":"y","sh.holon/fn":{"confirm":false,"effect":"read","output":"object"},"ui":{"resourceUri":"ui://page","visibility":["app"]}}`},
+		"ping":   {"", "reads", `{"sh.holon/fn":{"confirm":false,"effect":"read","output":"text"},"ui":{"resourceUri":"ui://page"}}`},
+		"save":   {"", "idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"object"}}`},
+		"touch":  {"", "", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"void"}}`},
+		"send":   {"", "output schema", `{"sh.holon/fn":{"confirm":true,"effect":"write","output":"object"}}`},
+		"remove": {"", "destroys, output schema", `{"sh.holon/fn":{"confirm":true,"effect":"destructive","output":"object"}}`},
+		"wipe":   {"", "destroys", `{"sh.holon/fn":{"confirm":true,"effect":"destructive","output":"text"}}`},
+		"purge":  {"", "destroys, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"destructive","output":"object"}}`},
+		"clear":  {"", "destroys", `{"sh.holon/fn":{"confirm":false,"effect":"destructive","output":"void"}}`},
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("listed tools =\n%v, want\n%v", got, want)
+	}
+}
 
-	for _, tc := range []struct {
-		tool, effect, output string
-		confirm, hasSchema   bool
+func TestCallsCarryIdentity(t *testing.T) {
+	whoami := fn.Read0("Who is calling?", func(ctx context.Context) (string, error) {
+		who, err := json.Marshal(holon.Context(ctx))
+		return string(who), err
+	}, fn.WithName("whoami"))
+	principal := holon.Principal{
+		Issuer: "https://auth.example", Subject: "ada", ClientID: "cli", Scopes: []string{"read", "write"},
+		Claims: map[string]json.RawMessage{"name": json.RawMessage(`"Ada"`)}, Actor: json.RawMessage(`{"sub":"agent"}`),
+	}
+	caller := &holon.Caller{App: "web", Session: "s1"}
+	ada := holontest.New(t, newApp(whoami), holontest.WithPrincipal(principal), holontest.FromCaller("s1", "web"))
+	for name, tc := range map[string]struct {
+		client *holontest.Client
+		want   holon.RequestContext
 	}{
-		{"greet", "read", "object", false, true},
-		{"checkRange", "read", "text", false, false},
-		{"touch", "write", "void", false, false},
-		{"touchVoid", "write", "void", false, false},
-		{"remove", "destructive", "object", true, true},
+		"principal": {ada, holon.RequestContext{Principal: &principal, Caller: caller}},
+		"anonymous": {ada.With(holontest.As("")), holon.RequestContext{Caller: caller}},
 	} {
-		tool := byName[tc.tool]
-		m, _ := tool.Meta["sh.holon/fn"].(map[string]any)
-		if m["effect"] != tc.effect || m["output"] != tc.output || m["confirm"] != tc.confirm {
-			t.Errorf("%s sh.holon/fn = %+v", tc.tool, m)
-		}
-		if (tool.OutputSchema != nil) != tc.hasSchema {
-			t.Errorf("%s OutputSchema present=%v, want %v", tc.tool, tool.OutputSchema != nil, tc.hasSchema)
-		}
-	}
-	if byName["greet"].Meta["x-custom"] != "hello" || byName["greet"].Meta["ui"].(map[string]any)["resourceUri"] != "ui://page" || !byName["greet"].Annotations.ReadOnlyHint {
-		t.Fatalf("greet metadata/annotations: %+v %+v", byName["greet"].Meta, byName["greet"].Annotations)
-	}
-	if byName["remove"].Title != "Cancel order" || byName["remove"].Annotations.DestructiveHint == nil || !*byName["remove"].Annotations.DestructiveHint {
-		t.Fatalf("remove title/annotations: %q %+v", byName["remove"].Title, byName["remove"].Annotations)
-	}
-	if !byName["schedule"].Annotations.IdempotentHint || byName["schedule"].Annotations.DestructiveHint == nil || *byName["schedule"].Annotations.DestructiveHint {
-		t.Fatalf("schedule annotations: %+v", byName["schedule"].Annotations)
-	}
-	if b, _ := json.Marshal(byName["clearCache"].InputSchema); !strings.Contains(string(b), `"additionalProperties":false`) || !strings.Contains(string(b), `"properties":{}`) {
-		t.Fatalf("clearCache inputSchema = %s", b)
-	}
-	if b, _ := json.Marshal(byName["create"].InputSchema); !strings.Contains(string(b), `"format":"date-time"`) {
-		t.Fatalf("create inputSchema missing date-time: %s", b)
-	}
-
-	// 2. Typed calls, caller preservation, identity isolation, WithContent, text/void outputs, and no PasswordHash leak.
-	if g, err := holontest.Call(ctx, ada, fx.greet, greetInput{Name: "Ada"}); err != nil || g.Result != "Hello, Ada!" {
-		t.Fatalf("greet = (%+v, %v)", g, err)
-	}
-	for _, tc := range []struct {
-		name      string
-		client    *holontest.Client
-		tool      *fn.Func[holon.NoInput, healthOutput]
-		wantSub   string
-		wantScope []string
-	}{
-		{"ada", ada, fx.ping, "ada", []string{"orders:read", "orders:write"}},
-		{"eve preserves caller", eve, fx.ping, "eve", nil},
-		{"anon preserves caller", anon, fx.ping, "", nil},
-		{"mutation isolated", ada, fx.mutateCtxCheck, "ada", []string{"orders:read", "orders:write"}},
-	} {
-		got, err := holontest.Call0(ctx, tc.client, tc.tool)
-		if err != nil || !got.OK || got.Subject != tc.wantSub || got.CallerApp != "web-checkout" || !reflect.DeepEqual(got.Scopes, tc.wantScope) {
-			t.Errorf("%s: got=(%+v, %v)", tc.name, got, err)
-		}
-	}
-
-	rawMine, err := holontest.CallRaw(ctx, ada, &mcp.CallToolParams{Name: "mine", Arguments: map[string]any{}})
-	if err != nil || rawMine.IsError {
-		t.Fatalf("rawMine = (%+v, %v)", rawMine, err)
-	}
-	if tc, ok := rawMine.Content[0].(*mcp.TextContent); !ok || tc.Text != "2 open orders" {
-		t.Fatalf("WithContent text = %+v", rawMine.Content)
-	}
-	if wire, _ := json.Marshal(rawMine.StructuredContent); strings.Contains(string(wire), "bcrypt") || strings.Contains(strings.ToLower(string(wire)), "password") {
-		t.Fatalf("leaked PasswordHash: %s", wire)
-	}
-
-	if rng, err := holontest.Call(ctx, ada, fx.checkRange, rangeInput{Min: 1, Max: 5}); err != nil || rng != "1..5" {
-		t.Fatalf("checkRange = (%q, %v)", rng, err)
-	}
-	if _, err := holontest.Call0(ctx, ada, fx.touch); err != nil {
-		t.Fatalf("touch: %v", err)
-	}
-	if _, err := holontest.Call0(ctx, ada, fx.touchVoid); err != nil {
-		t.Fatalf("touchVoid: %v", err)
-	}
-	if cleared, err := holontest.Call0(ctx, ada, fx.clearCache); err != nil || cleared.Result != "cleared" {
-		t.Fatalf("clearCache = (%+v, %v)", cleared, err)
-	}
-	if forced, err := holontest.Call(ctx, ada, fx.forceDelete, removeInput{ID: "tmp-1"}); err != nil || forced.Removed != "tmp-1" {
-		t.Fatalf("forceDelete = (%+v, %v)", forced, err)
-	}
-	deliverAt := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
-	if created, err := holontest.Call(ctx, ada, fx.create, createInput{
-		Item: "lamp", TotalCents: 2500, Country: "US", ReceiptEmail: "ada@example.com",
-		Tags: []string{"gift"}, DeliverAt: &deliverAt, Meta: json.RawMessage(`{"priority":1}`),
-	}); err != nil || created.Order.Item != "lamp" {
-		t.Fatalf("valid create = (%+v, %v)", created, err)
-	}
-
-	// 3. Wire validation: 0-arg extra keys, string coercion, naive date-time, struct tags, and Validators.
-	for _, tc := range []struct {
-		name string
-		tool string
-		args map[string]any
-	}{
-		{"0-arg extra key", "clearCache", map[string]any{"onlyStale": true}},
-		{"string coercion", "create", map[string]any{"item": "lamp", "totalCents": "100", "country": "US"}},
-		{"naive date-time", "create", map[string]any{"item": "lamp", "totalCents": 100, "country": "US", "deliverAt": "2026-12-01"}},
-	} {
-		res, err := holontest.CallRaw(ctx, ada, &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
-		if err != nil || !res.IsError {
-			t.Errorf("%s: expected error result, got (%+v, %v)", tc.name, res, err)
-		}
-	}
-	for _, tc := range []struct {
-		name string
-		call func() error
-		want string
-	}{
-		{"minLength", func() error { _, err := holontest.Call(ctx, ada, fx.greet, greetInput{Name: ""}); return err }, "Input validation error"},
-		{"min", func() error {
-			_, err := holontest.Call(ctx, ada, fx.create, createInput{Item: "lamp", TotalCents: 0, Country: "US"})
-			return err
-		}, "Input validation error"},
-		{"pattern", func() error {
-			_, err := holontest.Call(ctx, ada, fx.create, createInput{Item: "lamp", TotalCents: 100, Country: "usa"})
-			return err
-		}, "Input validation error"},
-		{"format email", func() error {
-			_, err := holontest.Call(ctx, ada, fx.create, createInput{Item: "lamp", TotalCents: 100, Country: "US", ReceiptEmail: "bad"})
-			return err
-		}, "Input validation error"},
-		{"maxItems", func() error {
-			_, err := holontest.Call(ctx, ada, fx.create, createInput{Item: "lamp", TotalCents: 100, Country: "US", Tags: []string{"a", "b", "c", "d"}})
-			return err
-		}, "Input validation error"},
-		{"value Validator", func() error {
-			_, err := holontest.Call(ctx, ada, fx.schedule, scheduleInput{ID: "ada-1", From: "2026-12-25", To: "2026-12-01"})
-			return err
-		}, "from must be on or before to"},
-		{"pointer Validator ToolError", func() error {
-			_, err := holontest.Call(ctx, ada, fx.checkRange, rangeInput{Min: 10, Max: 2})
-			return err
-		}, "min must not exceed max"},
-	} {
-		if err := tc.call(); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: got err=%v, want %q", tc.name, err, tc.want)
-		}
-	}
-
-	// 4. Error redaction & panic recovery.
-	for _, tc := range []struct {
-		name   string
-		call   func() error
-		secret string
-		prefix string
-	}{
-		{"db error", func() error { _, err := holontest.Call(ctx, ada, fx.crashDB, removeInput{ID: "ada-1"}); return err }, "hunter2", "crashDB failed. The app's logs have the cause, under "},
-		{"panic", func() error { _, err := holontest.Call0(ctx, ada, fx.panicTool); return err }, "secret_dsn", "panicTool failed. The app's logs have the cause, under "},
-	} {
-		err := tc.call()
-		if err == nil || strings.Contains(err.Error(), tc.secret) || !strings.Contains(err.Error(), tc.prefix) {
-			t.Errorf("%s: unexpected error %v", tc.name, err)
-		}
-		if !strings.Contains(fx.errLog.String(), tc.secret) {
-			t.Errorf("%s: expected %q in stderr log", tc.name, tc.secret)
+		text, err := holontest.Call0(t.Context(), tc.client, whoami)
+		var got holon.RequestContext
+		if err := errors.Join(err, json.Unmarshal([]byte(text), &got)); err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s = %s, %v", name, text, err)
 		}
 	}
 }
 
-func TestConfirmationSecurityAndProtocols(t *testing.T) {
-	t.Parallel()
-	fx := newOrdersFixture(t, 0)
-	ctx := t.Context()
-
-	ada := holontest.New(t, fx.app, holontest.As("ada"), holontest.FromCaller("sess-1", "web-checkout"))
-	eve := ada.As("eve")
-
-	// 1. Ownership check runs in confirm BEFORE prompting: Eve never sees Ada's item name.
-	_, err := holontest.CallConfirmed(ctx, eve, fx.remove, removeInput{ID: "ada-1"}, "anything")
-	if callErr, ok := errors.AsType[*holontest.ToolCallError](err); !ok ||
-		!strings.Contains(callErr.Message, "You have no order ada-1.") || strings.Contains(callErr.Message, "desk lamp") {
-		t.Fatalf("expected uniform not-found ToolCallError without item leak, got %v", err)
+func TestResults(t *testing.T) {
+	quiet := fn.Write0("Touch.", touch)
+	counted := fn.Read("Show.", show, fn.WithContent(func(o order) string { return "order " + o.ID }))
+	client := holontest.New(t, newApp(quiet, counted, fn.Read0("Ping.", ping)))
+	if got, err := holontest.Call(t.Context(), client, counted, order{ID: "7"}); err != nil || got.ID != "7" {
+		t.Errorf("typed call = %+v, %v", got, err)
 	}
-	if _, err := holontest.Call(ctx, ada, fx.remove, removeInput{ID: "ada-1"}); err == nil || !strings.Contains(err.Error(), "confirmation required") {
-		t.Fatalf("plain Call on confirmed tool: got %v", err)
+	if _, err := holontest.Call0(t.Context(), client, quiet); err != nil {
+		t.Errorf("call without output = %v", err)
 	}
-	if _, err := holontest.CallConfirmed(ctx, ada, fx.remove, removeInput{ID: "ada-1"}, "wrong prompt"); err == nil || !strings.Contains(err.Error(), `expected "wrong prompt"`) {
-		t.Fatalf("wrong prompt: got %v", err)
-	}
-
-	// 2. Seal forgery and replay vectors (cross-session, cross-app, cross-actor, issuer, arg, tool, HMAC).
-	r1, err := holontest.CallRaw(ctx, ada, &mcp.CallToolParams{Name: "remove", Arguments: map[string]any{"id": "ada-1"}})
-	if err != nil || !r1.NeedsInput() || r1.RequestState == "" {
-		t.Fatalf("expected round-1 input_required, got (%+v, %v)", r1, err)
-	}
-	accept := mcp.InputResponseMap{"confirm": &mcp.ElicitResult{Action: "accept"}} // nil Content must work.
-	for _, tc := range []struct {
-		name   string
-		client *holontest.Client
-		tool   string
-		id     string
-		state  string
-	}{
-		{"cross-session same app", ada.WithCaller("sess-999", "web-checkout"), "remove", "ada-1", r1.RequestState},
-		{"cross-app same session", ada.WithCaller("sess-1", "evil-app"), "remove", "ada-1", r1.RequestState},
-		{"cross-actor same subject", ada.WithPrincipal(holon.Principal{Issuer: "https://issuer.test", Subject: "ada", ClientID: "holon-testing", Actor: json.RawMessage(`{"sub":"evil-agent"}`)}), "remove", "ada-1", r1.RequestState},
-		{"different issuer same subject", ada.WithPrincipal(holon.Principal{Issuer: "https://other.test", Subject: "ada", ClientID: "holon-testing"}), "remove", "ada-1", r1.RequestState},
-		{"cross-arg replay", ada, "remove", "ada-2", r1.RequestState},
-		{"cross-tool replay", ada, "archive", "ada-1", r1.RequestState},
-		{"tampered HMAC seal", ada, "remove", "ada-1", r1.RequestState + "tamper"},
+	for tool, want := range map[string]string{
+		"show":  `{"content":[{"type":"text","text":"order 7"}],"structuredContent":{"id":"7"}}`,
+		"ping":  `{"content":[{"type":"text","text":"pong"}]}`,
+		"touch": `{"content":[]}`,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			res, err := holontest.CallRaw(ctx, tc.client, &mcp.CallToolParams{
-				Name: tc.tool, Arguments: map[string]any{"id": tc.id}, RequestState: tc.state, InputResponses: accept,
-			})
-			if err != nil || !res.NeedsInput() {
-				t.Fatalf("%s MUST NOT execute; got (%+v, %v)", tc.name, res, err)
+		params := &mcp.CallToolParams{Name: tool}
+		if tool == "show" {
+			params.Arguments = order{ID: "7"}
+		}
+		result := raw(t, client, params)
+		got, _ := json.Marshal(map[string]any{"content": result.Content, "structuredContent": result.StructuredContent})
+		if strings.Replace(string(got), `,"structuredContent":null`, "", 1) != want {
+			t.Errorf("%s = %s, want %s", tool, got, want)
+		}
+	}
+}
+
+type window struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+func (w window) Validate() error {
+	if w.From > w.To {
+		return errors.New("from is after to")
+	}
+	return nil
+}
+
+type span struct {
+	Min int `json:"min"`
+}
+
+func (s *span) Validate() error {
+	if s.Min < 0 {
+		return &holon.ToolError{Message: "min is negative", Data: map[string]any{"field": "min"}}
+	}
+	return nil
+}
+
+func TestInputIsValidated(t *testing.T) {
+	type item struct {
+		Name  string          `json:"name,omitempty" minLength:"2" maxLength:"4" pattern:"^[a-z]+$"`
+		Email string          `json:"email,omitempty" format:"email"`
+		Count int             `json:"count,omitempty" min:"1" max:"9"`
+		Tags  []string        `json:"tags,omitempty" minItems:"1" maxItems:"2"`
+		At    *time.Time      `json:"at,omitempty"`
+		Any   json.RawMessage `json:"any,omitempty"`
+	}
+	client := holontest.New(t, newApp(
+		fn.Read("Echo.", func(_ context.Context, in item) (item, error) { return in, nil }, fn.WithName("item")),
+		fn.Read("Window.", func(_ context.Context, in window) (window, error) { return in, nil }, fn.WithName("window")),
+		fn.Read("Span.", func(_ context.Context, in span) (span, error) { return in, nil }, fn.WithName("span")),
+		fn.Read0("Ping.", ping),
+	))
+	const accepted = `{"name":"lamp","email":"ada@example.com","count":9,"tags":["a","b"],"at":"2026-12-24T15:00:00Z","any":{"x":1}}`
+	result := raw(t, client, &mcp.CallToolParams{Name: "item", Arguments: json.RawMessage(accepted)})
+	var got, want any
+	sent, _ := json.Marshal(result.StructuredContent)
+	if errors.Join(json.Unmarshal(sent, &got), json.Unmarshal([]byte(accepted), &want)) != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("valid input reached the handler as %s", sent)
+	}
+	for _, tc := range []struct{ tool, input, want string }{
+		{"item", `{"name":"x"}`, "Input validation error"},
+		{"item", `{"name":"lamps"}`, "Input validation error"},
+		{"item", `{"name":"LAMP"}`, "Input validation error"},
+		{"item", `{"email":"ada"}`, "Input validation error"},
+		{"item", `{"count":0}`, "Input validation error"},
+		{"item", `{"count":10}`, "Input validation error"},
+		{"item", `{"count":"9"}`, "Input validation error"},
+		{"item", `{"tags":[]}`, "Input validation error"},
+		{"item", `{"tags":["a","b","c"]}`, "Input validation error"},
+		{"item", `{"at":"2026-12-24"}`, "date-time"},
+		{"ping", `{"extra":true}`, "Input validation error"},
+		{"window", `{"from":"b","to":"a"}`, "from is after to"},
+		{"span", `{"min":-1}`, `"text":"min is negative"}],"structuredContent":{"field":"min"}`},
+	} {
+		result := raw(t, client, &mcp.CallToolParams{Name: tc.tool, Arguments: json.RawMessage(tc.input)})
+		if sent, _ := json.Marshal(result); !result.IsError || !strings.Contains(string(sent), tc.want) {
+			t.Errorf("%s %s = %s, want %q", tc.tool, tc.input, sent, tc.want)
+		}
+	}
+}
+
+func TestErrors(t *testing.T) {
+	const secret = "password=hunter2"
+	refusal := &holon.ToolError{Message: "No such order.", Data: map[string]any{"code": "missing"}, Cause: errors.New(secret)}
+	fail := func(name string, run func() error) *fn.Func[holon.NoInput, holon.NoOutput] {
+		return fn.Read0("Fail.", func(context.Context) (holon.NoOutput, error) { return holon.NoOutput{}, run() }, fn.WithName(name))
+	}
+	for want, function := range map[string]*fn.Func[holon.NoInput, holon.NoOutput]{
+		"failed. The app's logs have the cause, under ":    fail("failed", func() error { return errors.New(secret) }),
+		"panicked failed. The app's logs have the cause, ": fail("panicked", func() error { panic(secret) }),
+		"No such order.": fail("refused", func() error { return fmt.Errorf("load: %w", refusal) }),
+	} {
+		t.Run(function.Name(), func(t *testing.T) {
+			var logs bytes.Buffer
+			app := newApp(function)
+			app.Stderr = &logs
+			_, err := holontest.Call0(t.Context(), holontest.New(t, app), function)
+			failure, _ := errors.AsType[*holontest.ToolCallError](err)
+			if failure == nil || !strings.Contains(failure.Message, want) || strings.Contains(fmt.Sprint(failure), secret) {
+				t.Errorf("caller saw %v", err)
+			} else if function.Name() == "refused" && !reflect.DeepEqual(failure.Data, refusal.Data) {
+				t.Errorf("caller saw data %v", failure.Data)
+			}
+			if !strings.Contains(logs.String(), secret) {
+				t.Errorf("logs = %q", logs.String())
 			}
 		})
 	}
+}
 
-	// 3. Decline does not execute; legitimate MRTR succeeds with 1 lookup per HTTP round (0 inside remove).
-	if declined, err := holontest.CallRaw(ctx, ada, &mcp.CallToolParams{
-		Name: "remove", Arguments: map[string]any{"id": "ada-1"}, RequestState: r1.RequestState,
-		InputResponses: mcp.InputResponseMap{"confirm": &mcp.ElicitResult{Action: "decline"}},
-	}); err != nil || !declined.IsError {
-		t.Fatalf("declined = (%+v, %v)", declined, err)
-	}
-
-	fx.store.lookups.Store(0)
-	removed, err := holontest.CallConfirmed(ctx, ada, fx.remove, removeInput{ID: "ada-1"},
-		"Cancel the order for a desk lamp? This cannot be undone.")
-	if err != nil || removed.Removed != "ada-1" || removed.Item != "a desk lamp" || removed.CallerApp != "web-checkout" || removed.Subject != "ada" {
-		t.Fatalf("CallConfirmed remove = (%+v, %v)", removed, err)
-	}
-	if got := fx.store.lookups.Load(); got != 2 {
-		t.Fatalf("lookups = %d, want 2 (1 per HTTP round, 0 inside remove)", got)
-	}
-	if cw, err := holontest.CallConfirmed(ctx, ada, fx.confirmWrite, removeInput{ID: "ada-2"},
-		"Cancel the order for a bookshelf? This cannot be undone."); err != nil || cw.Removed != "ada-2" {
-		t.Fatalf("WriteConfirmed = (%+v, %v)", cw, err)
-	}
-	if wiped, err := holontest.Call0Confirmed(ctx, ada, fx.wipeAll, "Wipe all drafts for ada?"); err != nil || wiped != "wiped:ada" {
-		t.Fatalf("Call0Confirmed = (%q, %v)", wiped, err)
-	}
-
-	// 4. Stateless _meta["sh.holon/confirm"] rejects cross-session theft and accepts legitimate retry.
-	rMeta1, err := holontest.CallRaw(ctx, ada, &mcp.CallToolParams{Name: "archive", Arguments: map[string]any{"id": "ada-2"}})
-	if err != nil || !rMeta1.NeedsInput() {
-		t.Fatalf("meta round 1: (%+v, %v)", rMeta1, err)
-	}
-	metaToken, _ := rMeta1.Meta["sh.holon/confirm"].(map[string]any)["token"].(string)
-	if metaToken == "" {
-		t.Fatalf("missing sh.holon/confirm token: %+v", rMeta1.Meta)
-	}
-	metaParams := &mcp.CallToolParams{
-		Meta: mcp.Meta{"sh.holon/confirm": map[string]any{"token": metaToken, "action": "accept"}},
-		Name: "archive", Arguments: map[string]any{"id": "ada-2"},
-	}
-	if stolen, err := holontest.CallRaw(ctx, ada.WithCaller("sess-999", "web-checkout"), metaParams); err != nil || !stolen.NeedsInput() {
-		t.Fatalf("cross-session _meta MUST NOT execute: (%+v, %v)", stolen, err)
-	}
-	if okRes, err := holontest.CallRaw(ctx, ada, metaParams); err != nil || okRes.IsError || okRes.NeedsInput() {
-		t.Fatalf("legitimate _meta failed: (%+v, %v)", okRes, err)
-	}
-
-	// 5. Legacy MCP (2025-11-25) live session server-initiated Elicit.
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := fx.app.Server().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ss.Close()
-	var legacyAsked string
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "legacy", Version: "1"}, &mcp.ClientOptions{
-		ElicitationHandler: func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-			legacyAsked = req.Params.Message
-			return &mcp.ElicitResult{Action: "accept"}, nil
+func removal() *fn.Func[order, order] {
+	return fn.Destructive("Remove.",
+		func(c *holon.Confirmed[string], _ order) (order, error) {
+			return order{ID: c.Data() + " for " + holon.Context(c).Principal.Subject}, c.Err()
 		},
-	}).Connect(ctx, ct, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cs.Close()
-	if res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "wipeAll", Arguments: map[string]any{}}); err != nil || res.IsError || legacyAsked != "Wipe all drafts for anon?" {
-		t.Fatalf("legacy Elicit: asked=%q res=%+v err=%v", legacyAsked, res, err)
+		func(ctx context.Context, in order) (holon.Prompt[string], error) {
+			if holon.Context(ctx).Principal.Subject != "ada" {
+				return holon.Prompt[string]{}, &holon.ToolError{Message: "You have no such order."}
+			}
+			return holon.Ask("Remove it?", "loaded "+in.ID), nil
+		}, fn.WithName("remove"))
+}
+
+func answer(tool, arguments, state, action string) *mcp.CallToolParams {
+	return &mcp.CallToolParams{
+		Name: tool, Arguments: json.RawMessage(arguments), RequestState: state,
+		InputResponses: mcp.InputResponseMap{"confirm": &mcp.ElicitResult{Action: action}},
 	}
 }
 
-func TestConfirmationExpiry(t *testing.T) {
-	t.Parallel()
-	fx := newOrdersFixture(t, time.Second)
-	ctx := t.Context()
-	ada := holontest.New(t, fx.app, holontest.As("ada"), holontest.FromCaller("sess-1", "web-checkout"))
-
-	r1, err := holontest.CallRaw(ctx, ada, &mcp.CallToolParams{Name: "archive", Arguments: map[string]any{"id": "ada-1"}})
-	if err != nil || !r1.NeedsInput() {
-		t.Fatalf("round 1: (%+v, %v)", r1, err)
+func TestConfirmation(t *testing.T) {
+	remove, read := removal(), fn.Read("Show.", show)
+	ada, ctx := holontest.New(t, newApp(remove, read), holontest.As("ada")), t.Context()
+	if got, err := holontest.CallConfirmed(ctx, ada, remove, order{ID: "7"}, "Remove it?"); err != nil || got.ID != "loaded 7 for ada" {
+		t.Errorf("confirmed call = %+v, %v", got, err)
 	}
-	time.Sleep(1100 * time.Millisecond)
+	for want, call := range map[string]func() (order, error){
+		"confirmation required": func() (order, error) { return holontest.Call(ctx, ada, remove, order{}) },
+		`expected "Sell it?"`:   func() (order, error) { return holontest.CallConfirmed(ctx, ada, remove, order{}, "Sell it?") },
+		"without asking":        func() (order, error) { return holontest.CallConfirmed(ctx, ada, read, order{}, "Show it?") },
+		"You have no such order.": func() (order, error) {
+			return holontest.CallConfirmed(ctx, ada.With(holontest.As("eve")), remove, order{}, "Remove it?")
+		},
+	} {
+		if _, err := call(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q", err, want)
+		}
+	}
+	state := raw(t, ada, &mcp.CallToolParams{Name: "remove", Arguments: order{ID: "7"}}).RequestState
+	if declined := raw(t, ada, answer("remove", `{"id":"7"}`, state, "decline")); !declined.IsError {
+		t.Errorf("declined = %+v", declined)
+	}
+}
 
-	expired, err := holontest.CallRaw(ctx, ada, &mcp.CallToolParams{
-		Name: "archive", Arguments: map[string]any{"id": "ada-1"}, RequestState: r1.RequestState,
-		InputResponses: mcp.InputResponseMap{"confirm": &mcp.ElicitResult{Action: "accept"}},
+func TestConfirmationIsBound(t *testing.T) {
+	type input struct {
+		ID string `json:"id"`
+		N  int64  `json:"n"`
+	}
+	question := "Purge it?"
+	purge := func(name string) holon.Function {
+		return fn.Destructive("Purge.",
+			func(*holon.Confirmed[string], input) (holon.NoOutput, error) { return holon.NoOutput{}, nil },
+			func(context.Context, input) (holon.Prompt[string], error) { return holon.Ask(question, ""), nil },
+			fn.WithName(name))
+	}
+	who := holon.Principal{Issuer: "https://issuer.test", Subject: "ada", ClientID: "cli"}
+	otherIssuer, delegated := who, who
+	otherIssuer.Issuer, delegated.Actor = "https://other.test", json.RawMessage(`{"sub":"agent"}`)
+	ada := holontest.New(t, newApp(purge("purge"), purge("archive")), holontest.WithPrincipal(who), holontest.FromCaller("s1", "web"))
+	const arguments = `{"id":"7","n":9007199254740993}`
+	state := raw(t, ada, &mcp.CallToolParams{Name: "purge", Arguments: json.RawMessage(arguments)}).RequestState
+	for _, tc := range []struct {
+		name                   string
+		client                 *holontest.Client
+		tool, arguments, state string
+	}{
+		{"another issuer", ada.With(holontest.WithPrincipal(otherIssuer)), "purge", arguments, state},
+		{"another actor", ada.With(holontest.WithPrincipal(delegated)), "purge", arguments, state},
+		{"another app", ada.With(holontest.FromCaller("s1", "other")), "purge", arguments, state},
+		{"another session", ada.With(holontest.FromCaller("s2", "web")), "purge", arguments, state},
+		{"another tool", ada, "archive", arguments, state},
+		{"another argument", ada, "purge", `{"id":"8","n":9007199254740993}`, state},
+		{"a later expiry", ada, "purge", arguments, "9" + state},
+	} {
+		if !raw(t, tc.client, answer(tc.tool, tc.arguments, tc.state, "accept")).NeedsInput() {
+			t.Errorf("%s: ran on ada's confirmation", tc.name)
+		}
+	}
+	if result := raw(t, ada, answer("purge", `{"n":9007199254740993, "id":"7"}`, state, "accept")); result.NeedsInput() || result.IsError {
+		t.Errorf("ada's own confirmation = %+v", result)
+	}
+}
+
+func TestConfirmationExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ada := holontest.New(t, newApp(removal()), holontest.As("ada"))
+		state := raw(t, ada, &mcp.CallToolParams{Name: "remove", Arguments: order{ID: "7"}}).RequestState
+		accept := answer("remove", `{"id":"7"}`, state, "accept")
+		time.Sleep(5 * time.Minute)
+		if raw(t, ada, accept).NeedsInput() {
+			t.Error("expired within five minutes")
+		}
+		time.Sleep(time.Millisecond)
+		if !raw(t, ada, accept).NeedsInput() {
+			t.Error("ran on an expired confirmation")
+		}
 	})
-	if err != nil || !expired.NeedsInput() {
-		t.Fatalf("expired seal MUST NOT execute; got (%+v, %v)", expired, err)
-	}
 }

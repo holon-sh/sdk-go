@@ -1,17 +1,14 @@
 package fn
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 	"unicode"
 
@@ -86,32 +83,23 @@ func WithName(name string) Option { return universalOpt(func(c *config) { c.name
 // WithTitle sets the human-readable tool title.
 func WithTitle(title string) Option { return universalOpt(func(c *config) { c.title = title }) }
 
-// WithPage binds the tool to the application's ui://page MCP App view.
-func WithPage() Option { return universalOpt(func(c *config) { c.page = true }) }
-
-// WithPageVisibility binds the tool to ui://page and sets MCP App UI visibility (such as "model" or "app").
-func WithPageVisibility(vis ...string) Option {
-	return universalOpt(func(c *config) {
-		c.page = true
-		c.pageVisibility = slices.Clone(vis)
-	})
+// WithPage binds the tool to the application's ui://page MCP App view. Naming "model" or "app" limits which of them can
+// call the tool.
+func WithPage(visibility ...string) Option {
+	return universalOpt(func(c *config) { c.page, c.pageVisibility = true, visibility })
 }
 
 // WithContent formats the text content returned alongside a tool's structured result.
 func WithContent[Out any](format func(Out) string) Option {
 	return universalOpt(func(c *config) {
 		c.contentType = reflect.TypeFor[Out]()
-		if format == nil {
-			c.contentFn = nil
-			return
-		}
 		c.contentFn = func(v any) string { return format(v.(Out)) }
 	})
 }
 
 // WithMeta attaches custom key-value pairs to mcp.Tool.Meta alongside Holon metadata.
 func WithMeta(meta map[string]any) Option {
-	return universalOpt(func(c *config) { c.meta = maps.Clone(meta) })
+	return universalOpt(func(c *config) { c.meta = meta })
 }
 
 // WithIdempotent marks a Write or Destructive function as idempotent. It cannot be passed to Read or Read0.
@@ -122,9 +110,7 @@ func WithIdempotent() MutatingOption {
 func applyOpts[O option](opts []O) config {
 	var cfg config
 	for _, o := range opts {
-		if any(o) != nil {
-			o.apply(&cfg)
-		}
+		o.apply(&cfg)
 	}
 	return cfg
 }
@@ -207,51 +193,16 @@ func Destructive0WithoutConfirm[Out any](
 	return buildPlain("destructive", desc, f, wrap0(f), applyOpts(opts))
 }
 
-func inferFuncName(fnVal any) string {
-	rv := reflect.ValueOf(fnVal)
-	if !rv.IsValid() || rv.Kind() != reflect.Func || rv.IsNil() {
+func inferFuncName(f any) string {
+	value := reflect.ValueOf(f)
+	if value.IsNil() {
 		return ""
 	}
-	rf := runtime.FuncForPC(rv.Pointer())
-	if rf == nil {
+	name := strings.ReplaceAll(strings.TrimSuffix(runtime.FuncForPC(value.Pointer()).Name(), "-fm"), "[...]", "")
+	if anonFuncRe.MatchString(name) {
 		return ""
 	}
-	full := stripGenericBrackets(strings.TrimSuffix(rf.Name(), "-fm"))
-	if anonFuncRe.MatchString(full) {
-		return ""
-	}
-	if idx := strings.LastIndexByte(full, '/'); idx >= 0 {
-		full = full[idx+1:]
-	}
-	if idx := strings.LastIndexByte(full, '.'); idx >= 0 {
-		full = full[idx+1:]
-	}
-	if full == "" {
-		return ""
-	}
-	return toLowerCamel(full)
-}
-
-func stripGenericBrackets(s string) string {
-	if !strings.ContainsRune(s, '[') {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	depth := 0
-	for _, r := range s {
-		switch r {
-		case '[':
-			depth++
-		case ']':
-			depth = max(0, depth-1)
-		default:
-			if depth == 0 {
-				b.WriteRune(r)
-			}
-		}
-	}
-	return b.String()
+	return toLowerCamel(name[strings.LastIndexByte(name, '.')+1:])
 }
 
 func toLowerCamel(s string) string {
@@ -277,30 +228,22 @@ func buildTool[Out any](app *holon.App, name, desc, effect, outputKind string, h
 	if trimmedDesc == "" {
 		return nil, fmt.Errorf("holon: %s requires a non-empty description", name)
 	}
-	if cfg.page && !app.HasPage() {
-		return nil, fmt.Errorf("holon: %s enables WithPage(), but AppConfig.Page and PageDir are unset", name)
-	}
 	for _, v := range cfg.pageVisibility {
 		if v != "model" && v != "app" {
 			return nil, fmt.Errorf("holon: %s invalid page visibility %q (expected \"model\" or \"app\")", name, v)
 		}
 	}
-	if cfg.contentType != nil {
-		if cfg.contentFn == nil {
-			return nil, fmt.Errorf("holon: %s WithContent requires a non-nil formatter", name)
-		}
-		if cfg.contentType != reflect.TypeFor[Out]() {
-			return nil, fmt.Errorf("holon: %s WithContent expects %v, got %v", name, reflect.TypeFor[Out](), cfg.contentType)
-		}
+	if cfg.page && !app.HasPage() {
+		return nil, fmt.Errorf("holon: %s enables WithPage(), but AppConfig.Page and PageDir are unset", name)
+	}
+	if cfg.contentType != nil && cfg.contentType != reflect.TypeFor[Out]() {
+		return nil, fmt.Errorf("holon: %s WithContent expects %v, got %v", name, reflect.TypeFor[Out](), cfg.contentType)
 	}
 
 	meta := mcp.Meta{}
 	for k, v := range cfg.meta {
-		if k == fnMetaKey {
-			return nil, fmt.Errorf("holon: %s WithMeta cannot override reserved key %q", name, fnMetaKey)
-		}
-		if k == "ui" && cfg.page {
-			return nil, fmt.Errorf("holon: %s cannot combine WithPage() with WithMeta[\"ui\"]", name)
+		if k == fnMetaKey || k == "ui" && cfg.page {
+			return nil, fmt.Errorf("holon: %s WithMeta cannot set reserved key %q", name, k)
 		}
 		meta[k] = v
 	}
@@ -308,7 +251,7 @@ func buildTool[Out any](app *holon.App, name, desc, effect, outputKind string, h
 	if cfg.page {
 		ui := map[string]any{"resourceUri": app.PageURI()}
 		if len(cfg.pageVisibility) > 0 {
-			ui["visibility"] = slices.Clone(cfg.pageVisibility)
+			ui["visibility"] = cfg.pageVisibility
 		}
 		meta["ui"] = ui
 	}
@@ -332,14 +275,8 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 	if err := validateRaw(raw); err != nil {
 		return in, holon.ErrorResult("Input validation error: "+err.Error(), nil)
 	}
-	if reflect.TypeFor[In]() != reflect.TypeFor[holon.NoInput]() {
-		data := bytes.TrimSpace(raw)
-		if len(data) == 0 {
-			data = []byte("{}")
-		}
-		if err := json.Unmarshal(data, &in); err != nil {
-			return in, holon.ErrorResult("Input validation error: "+err.Error(), nil)
-		}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return in, holon.ErrorResult("Input validation error: "+err.Error(), nil)
 	}
 	if v, ok := any(&in).(holon.Validator); ok {
 		if err := v.Validate(); err != nil {
@@ -353,25 +290,22 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 }
 
 func packSuccess[Out any](out Out, outputKind string, contentFn func(any) string) (*mcp.CallToolResult, error) {
-	if outputKind == "void" {
-		content := []mcp.Content{}
-		if contentFn != nil {
-			content = []mcp.Content{&mcp.TextContent{Text: contentFn(out)}}
-		}
-		return &mcp.CallToolResult{Content: content}, nil
+	if outputKind == "void" && contentFn == nil {
+		return &mcp.CallToolResult{Content: []mcp.Content{}}, nil
 	}
 	var (
 		text       string
 		structured any
 	)
-	if outputKind == "text" {
+	switch outputKind {
+	case "text":
 		text = any(out).(string)
-	} else {
-		b, err := json.Marshal(out)
+	case "object":
+		encoded, err := json.Marshal(out)
 		if err != nil {
 			return nil, err
 		}
-		text, structured = string(b), json.RawMessage(b)
+		text, structured = string(encoded), json.RawMessage(encoded)
 	}
 	if contentFn != nil {
 		text = contentFn(out)
@@ -399,11 +333,11 @@ func registerFunc[In, Out any](
 			if errMsg != "" {
 				return fmt.Errorf("holon: %s %s", name, errMsg)
 			}
-			inSchema, validateRaw, err := holon.BuildInputSchema[In](name)
+			inSchema, validateRaw, err := inputSchema[In](name)
 			if err != nil {
 				return err
 			}
-			outputKind, outSchema, err := holon.BuildOutputSchema[Out](name)
+			outputKind, outSchema, err := outputSchema[Out](name)
 			if err != nil {
 				return err
 			}
@@ -429,6 +363,9 @@ func registerFunc[In, Out any](
 						res, err = app.HandleError(ctx, name, fmt.Errorf("panic: %v", r)), nil
 					}
 				}()
+				if len(req.Params.Arguments) == 0 {
+					req.Params.Arguments = json.RawMessage("{}")
+				}
 				in, bad := decodeAndValidate[In](validateRaw, req.Params.Arguments)
 				if bad != nil {
 					return bad, nil
@@ -447,9 +384,6 @@ func buildPlain[In, Out any](effect, desc string, nameSrc any, handler func(cont
 	}
 	return registerFunc[In, Out](effect, desc, nameSrc, false, cfg, errMsg,
 		func(_ *holon.App, name string, ctx context.Context, _ *mcp.CallToolRequest, in In, finish finishFn[Out]) (*mcp.CallToolResult, error) {
-			if ctx.Err() != nil {
-				return holon.ErrorResult(name+" was cancelled.", nil), nil
-			}
 			out, err := handler(ctx, in)
 			return finish(ctx, out, err)
 		})

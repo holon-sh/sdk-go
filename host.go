@@ -1,7 +1,6 @@
 package holon
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -17,7 +16,6 @@ import (
 	"os/signal"
 	"path"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -67,28 +65,10 @@ type requestScope struct {
 }
 
 func Context(ctx context.Context) RequestContext {
-	scope, ok := ctx.Value(scopeKey{}).(*requestScope)
-	if !ok {
-		return RequestContext{}
+	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
+		return scope.identity
 	}
-	var out RequestContext
-	if p := scope.identity.Principal; p != nil {
-		cp := *p
-		cp.Scopes = slices.Clone(p.Scopes)
-		if p.Claims != nil {
-			cp.Claims = make(map[string]json.RawMessage, len(p.Claims))
-			for k, v := range p.Claims {
-				cp.Claims[k] = slices.Clone(v)
-			}
-		}
-		cp.Actor = slices.Clone(p.Actor)
-		out.Principal = &cp
-	}
-	if c := scope.identity.Caller; c != nil {
-		cp := *c
-		out.Caller = &cp
-	}
-	return out
+	return RequestContext{}
 }
 
 var (
@@ -162,32 +142,18 @@ type options struct{ frontend frontendConfig }
 type FrontendOption func(*frontendConfig)
 
 type frontendConfig struct {
-	dir      string
-	fsys     fs.FS
+	files    fs.FS
 	fallback func(url.URL) Fallback
 }
 
-func (c frontendConfig) enabled() bool {
-	return c.dir != "" || c.fsys != nil
-}
+type directory string
 
-func (c frontendConfig) withFS(visit func(fs.FS)) {
-	if c.fsys != nil {
-		visit(c.fsys)
-		return
+func (d directory) Open(name string) (fs.File, error) {
+	file, err := os.OpenInRoot(string(d), name)
+	if err != nil {
+		return nil, err
 	}
-	if c.dir != "" {
-		if root, err := os.OpenRoot(c.dir); err == nil {
-			defer root.Close()
-			visit(root.FS())
-			return
-		}
-	}
-	visit(nil)
-}
-
-func withFrontendConfig(cfg frontendConfig) Option {
-	return func(o *options) { o.frontend = cfg }
+	return file, nil
 }
 
 type fallbackKind uint8
@@ -238,7 +204,7 @@ func WithFallback(resolve func(url.URL) Fallback) FrontendOption {
 // the MCP endpoint. A relative dir is resolved against the working directory.
 func WithFrontend(dir string, opts ...FrontendOption) Option {
 	return func(o *options) {
-		cfg := frontendConfig{dir: dir}
+		cfg := frontendConfig{files: directory(dir)}
 		for _, opt := range opts {
 			opt(&cfg)
 		}
@@ -281,7 +247,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	return cmp.Or(ctx.Err(), err)
 }
 
-func newHandler(server *mcp.Server, platform bool, fe frontendConfig) http.Handler {
+func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Handler {
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -306,10 +272,10 @@ func newHandler(server *mcp.Server, platform bool, fe frontendConfig) http.Handl
 				}
 			}
 			handler.ServeHTTP(w, r)
-		case fe.enabled() && (r.Method == http.MethodGet || r.Method == http.MethodHead):
-			frontend(w, r, fe)
+		case site.files != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+			frontend(w, r, site)
 		default:
-			fe.withFS(func(fsys fs.FS) { missing(w, r, fsys) })
+			missing(w, r, site.files)
 		}
 	})
 }
@@ -318,12 +284,12 @@ func hiddenPath(urlPath string) bool {
 	return strings.Contains("/"+urlPath, "/.")
 }
 
-func markdownTwin(fsys fs.FS, file pageFile) (pageFile, bool) {
+func markdownTwin(root fs.FS, file pageFile) (pageFile, bool) {
 	twin := file.name + ".md"
 	if file.index || path.Base(file.name) == "index.html" {
 		twin = strings.TrimSuffix(file.name, "html") + "md"
 	}
-	return openRegular(fsys, twin)
+	return openRegular(root, twin)
 }
 
 // An HTML page names its Markdown twin ([RFC 8288 §3]), and which of the two a request gets depends on its Accept
@@ -332,55 +298,46 @@ func markdownTwin(fsys fs.FS, file pageFile) (pageFile, bool) {
 // [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
 // [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
 func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
-	cfg.withFS(func(fsys fs.FS) {
-		if fsys == nil {
-			missing(w, r, nil)
-			return
-		}
-		serveFrontend(w, r, fsys, cfg.fallback)
-	})
-}
-
-func serveFrontend(w http.ResponseWriter, r *http.Request, fsys fs.FS, fallback func(url.URL) Fallback) {
+	root := cfg.files
 	escaped := r.URL.EscapedPath()
-	file, found := page(fsys, r.URL.Path)
+	file, found := page(root, r.URL.Path)
 	if !found {
 		if strings.HasSuffix(escaped, ".md") {
-			if source, ok := twinned(fsys, r.URL, fallback); ok {
+			if source, ok := twinned(root, r.URL, cfg.fallback); ok {
 				defer source.file.Close()
-				if own, ok := markdownTwin(fsys, source); ok {
+				if own, ok := markdownTwin(root, source); ok {
 					defer own.file.Close()
 					w.Header().Set("Content-Type", markdownType)
 					w.Header().Set("X-Content-Type-Options", "nosniff")
-					http.ServeContent(w, r, own.name, own.info.ModTime(), own.content)
+					http.ServeContent(w, r, own.name, own.info.ModTime(), own.file)
 					return
 				}
 			}
-			missing(w, r, fsys)
+			missing(w, r, root)
 			return
 		}
-		if fallback != nil && !hiddenPath(r.URL.Path) {
-			fb := fallback(*r.URL)
+		if cfg.fallback != nil && !hiddenPath(r.URL.Path) {
+			fb := cfg.fallback(*r.URL)
 			switch fb.kind {
 			case fallbackRedirect:
 				http.Redirect(w, r, fb.target, fb.status)
 				return
 			case fallbackFile:
-				file, found = page(fsys, fb.target)
+				file, found = page(root, fb.target)
 				if found && strings.HasSuffix(r.URL.Path, "/") {
 					file.index = true
 				}
 			}
 		}
 		if !found {
-			missing(w, r, fsys)
+			missing(w, r, root)
 			return
 		}
 	}
 	defer file.file.Close()
 	contentType := fileType(file.name)
 	if hypertext(contentType) {
-		if md, hasTwin := markdownTwin(fsys, file); hasTwin {
+		if md, hasTwin := markdownTwin(root, file); hasTwin {
 			defer md.file.Close()
 			w.Header().Set("Vary", "Accept")
 			if prefersMarkdown(r.Header.Values("Accept")) {
@@ -397,56 +354,46 @@ func serveFrontend(w http.ResponseWriter, r *http.Request, fsys fs.FS, fallback 
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, file.name, file.info.ModTime(), file.content)
+	http.ServeContent(w, r, file.name, file.info.ModTime(), file.file)
+}
+
+type content interface {
+	fs.File
+	io.Seeker
 }
 
 type pageFile struct {
-	file    fs.File
-	content io.ReadSeeker
-	info    fs.FileInfo
-	name    string
-	index   bool
+	file  content
+	info  os.FileInfo
+	name  string
+	index bool
 }
 
-func openRegular(fsys fs.FS, name string) (pageFile, bool) {
-	if !fs.ValidPath(name) {
-		return pageFile{}, false
-	}
-	file, err := fsys.Open(name)
+func openRegular(root fs.FS, name string) (pageFile, bool) {
+	opened, err := root.Open(name)
 	if err != nil {
 		return pageFile{}, false
 	}
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		file.Close()
+	info, err := opened.Stat()
+	file, seekable := opened.(content)
+	if err != nil || !info.Mode().IsRegular() || !seekable {
+		opened.Close()
 		return pageFile{}, false
 	}
-	content, ok := file.(io.ReadSeeker)
-	if !ok {
-		data, err := io.ReadAll(file)
-		if err != nil {
-			file.Close()
-			return pageFile{}, false
-		}
-		content = bytes.NewReader(data)
-	}
-	return pageFile{file: file, content: content, info: info, name: name}, true
+	return pageFile{file, info, name, false}, true
 }
 
-func page(fsys fs.FS, urlPath string) (pageFile, bool) {
-	if hiddenPath(urlPath) || strings.ContainsRune(urlPath, '\\') {
-		return pageFile{}, false
-	}
+func page(root fs.FS, urlPath string) (pageFile, bool) {
 	name := cmp.Or(strings.TrimSuffix(strings.TrimPrefix(urlPath, "/"), "/"), ".")
-	if !fs.ValidPath(name) {
+	if !fs.ValidPath(name) || hiddenPath(urlPath) || strings.Contains(name, `\`) {
 		return pageFile{}, false
 	}
-	if info, err := fs.Stat(fsys, name); err == nil && info.IsDir() {
-		file, ok := openRegular(fsys, path.Join(name, "index.html"))
+	if info, err := fs.Stat(root, name); err == nil && info.IsDir() {
+		file, ok := openRegular(root, path.Join(name, "index.html"))
 		file.index = true
 		return file, ok
 	}
-	return openRegular(fsys, name)
+	return openRegular(root, name)
 }
 
 // fileType is a file's media type by its extension, with .md registered as Markdown's by [RFC 7763 §2].
@@ -464,7 +411,7 @@ func hypertext(contentType string) bool {
 	return strings.TrimSpace(mediaType) == "text/html"
 }
 
-func twinned(fsys fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (pageFile, bool) {
+func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (pageFile, bool) {
 	if hiddenPath(reqURL.Path) {
 		return pageFile{}, false
 	}
@@ -473,12 +420,12 @@ func twinned(fsys fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (page
 	if index {
 		base = strings.TrimSuffix(base, "index")
 	}
-	source, found := page(fsys, base)
+	source, found := page(root, base)
 	if !found && fallback != nil && !hiddenPath(base) {
 		candidate := *reqURL
 		candidate.Path = base
 		if fb := fallback(candidate); fb.kind == fallbackFile {
-			source, found = page(fsys, fb.target)
+			source, found = page(root, fb.target)
 			if found && strings.HasSuffix(base, "/") {
 				source.index = true
 			}
@@ -527,15 +474,15 @@ func prefersMarkdown(accept []string) bool {
 // missing answers a 404 that explains itself to a request that prefers Markdown ([RFC 9110 §15.5.5]).
 //
 // [RFC 9110 §15.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5
-func missing(w http.ResponseWriter, r *http.Request, fsys fs.FS) {
+func missing(w http.ResponseWriter, r *http.Request, root fs.FS) {
 	w.Header().Set("Vary", "Accept")
 	if !prefersMarkdown(r.Header.Values("Accept")) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	next := ""
-	if fsys != nil {
-		if info, err := fs.Stat(fsys, "index.md"); err == nil && info.Mode().IsRegular() {
+	if root != nil {
+		if info, err := fs.Stat(root, "index.md"); err == nil && info.Mode().IsRegular() {
 			up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
 			next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
 		}

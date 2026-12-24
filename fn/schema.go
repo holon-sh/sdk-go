@@ -1,7 +1,8 @@
-package holon
+package fn
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -13,13 +14,13 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	holon "github.com/holon-sh/sdk-go"
 	strictschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 var (
-	knownConstraintTags = []string{"min", "max", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems"}
-	misspelledTags      = []string{"minimum", "maximum", "minlength", "maxlength", "regex", "regexp", "minitems", "maxitems"}
-	validFormats        = []string{
+	misspelledTags = []string{"minimum", "maximum", "minlength", "maxlength", "regex", "regexp", "minitems", "maxitems"}
+	validFormats   = []string{
 		"date-time", "date", "time", "duration", "email",
 		"hostname", "ipv4", "ipv6", "uri", "uri-reference", "uuid",
 	}
@@ -32,25 +33,19 @@ var (
 	}
 )
 
-// BuildInputSchema derives a strict JSON Schema 2020-12 for In and returns the schema alongside
-// a compiled wire validator with format assertion enabled.
-func BuildInputSchema[In any](toolName string) (any, func(json.RawMessage) error, error) {
+func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, error) {
 	where := toolName + " input"
-	var (
-		schema any = noInputSchemaJSON
-		raw    []byte
-	)
-	if reflect.TypeFor[In]() == reflect.TypeFor[NoInput]() {
-		raw = noInputSchemaJSON
-	} else {
-		s, err := buildStructSchema[In](where)
+	var schema any = noInputSchemaJSON
+	if reflect.TypeFor[In]() != reflect.TypeFor[holon.NoInput]() {
+		derived, err := buildStructSchema[In](where)
 		if err != nil {
 			return nil, nil, err
 		}
-		if raw, err = json.Marshal(s); err != nil {
-			return nil, nil, fmt.Errorf("holon: %s marshal schema: %w", where, err)
-		}
-		schema = s
+		schema = derived
+	}
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		return nil, nil, fmt.Errorf("holon: %s marshal schema: %w", where, err)
 	}
 	validate, err := compileStrictValidator(raw, "holon://"+toolName+"/in.json")
 	if err != nil {
@@ -59,29 +54,21 @@ func BuildInputSchema[In any](toolName string) (any, func(json.RawMessage) error
 	return schema, validate, nil
 }
 
-// BuildOutputSchema determines the output kind ("object", "text", or "void") and optional JSON Schema for Out.
-func BuildOutputSchema[Out any](toolName string) (kind string, schema any, err error) {
+func outputSchema[Out any](toolName string) (kind string, schema any, err error) {
 	switch reflect.TypeFor[Out]() {
-	case reflect.TypeFor[NoOutput](), reflect.TypeFor[struct{}]():
+	case reflect.TypeFor[holon.NoOutput]():
 		return "void", nil, nil
 	case reflect.TypeFor[string]():
 		return "text", nil, nil
-	default:
-		s, err := buildStructSchema[Out](toolName + " output")
-		if err != nil {
-			return "", nil, err
-		}
-		return "object", s, nil
 	}
+	derived, err := buildStructSchema[Out](toolName + " output")
+	return "object", derived, err
 }
 
 func buildStructSchema[T any](where string) (*jsonschema.Schema, error) {
 	rt := reflect.TypeFor[T]()
-	if rt == nil || rt.Kind() != reflect.Struct {
+	if rt.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
-	}
-	if rt == reflect.TypeFor[time.Time]() {
-		return nil, fmt.Errorf("holon: %s must be an object struct, not time.Time", where)
 	}
 	schema, err := jsonschema.For[T](defaultForOptions)
 	if err != nil {
@@ -107,43 +94,21 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 	case reflect.Interface:
 		return fmt.Errorf("holon: %s uses untyped interface %v; name a concrete type or json.RawMessage", where, rt)
 	case reflect.Map:
-		var sub *jsonschema.Schema
-		if schema != nil {
-			sub = schema.AdditionalProperties
-		}
-		return enrichType(rt.Elem(), sub, where+"[*]")
+		return enrichType(rt.Elem(), schema.AdditionalProperties, where+"[*]")
 	case reflect.Slice, reflect.Array:
-		var sub *jsonschema.Schema
-		if schema != nil {
-			sub = schema.Items
-		}
-		return enrichType(rt.Elem(), sub, where+"[]")
+		return enrichType(rt.Elem(), schema.Items, where+"[]")
 	case reflect.Struct:
-		if schema == nil {
-			return nil
-		}
 		for _, sf := range reflect.VisibleFields(rt) {
-			if sf.Anonymous || !sf.IsExported() {
+			name, _, _ := strings.Cut(sf.Tag.Get("json"), ",")
+			name = cmp.Or(name, sf.Name)
+			prop := schema.Properties[name]
+			if prop == nil || !sf.IsExported() {
 				continue
 			}
-			jsonName := sf.Name
-			if tag := sf.Tag.Get("json"); tag != "" {
-				if tag == "-" {
-					continue
-				}
-				if name, _, _ := strings.Cut(tag, ","); name != "" {
-					jsonName = name
-				}
-			}
-			prop := schema.Properties[jsonName]
-			if prop == nil {
-				continue
-			}
-			fieldWhere := where + "." + jsonName
-			if err := applyFieldTags(sf, prop, fieldWhere); err != nil {
+			if err := applyFieldTags(sf, prop, where+"."+name); err != nil {
 				return err
 			}
-			if err := enrichType(sf.Type, prop, fieldWhere); err != nil {
+			if err := enrichType(sf.Type, prop, where+"."+name); err != nil {
 				return err
 			}
 		}
@@ -154,7 +119,7 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where string) error {
 	for _, bad := range misspelledTags {
 		if _, ok := sf.Tag.Lookup(bad); ok {
-			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: %s)", where, bad, strings.Join(knownConstraintTags, ", "))
+			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: min, max, minLength, maxLength, pattern, format, minItems, maxItems)", where, bad)
 		}
 	}
 	ft := sf.Type
@@ -270,11 +235,7 @@ func compileStrictValidator(schemaJSON []byte, uri string) (func(json.RawMessage
 		return nil, err
 	}
 	return func(raw json.RawMessage) error {
-		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) == 0 {
-			trimmed = []byte("{}")
-		}
-		val, err := strictschema.UnmarshalJSON(bytes.NewReader(trimmed))
+		val, err := strictschema.UnmarshalJSON(bytes.NewReader(raw))
 		if err != nil {
 			return err
 		}
