@@ -114,11 +114,14 @@ func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool strin
 	if !listed || does.(effect) <= caller.effect {
 		return nil
 	}
-	reason := "may be destructive"
+	declared, reason := "read", "may be destructive"
+	if caller.effect == effectWrite {
+		declared = "non-destructive"
+	}
 	if does == effectWrite {
 		reason = "is not read-only"
 	}
-	return fmt.Errorf("%s is declared %s and called %s.%s, which %s", caller.name, caller.effect, p.name, tool, reason)
+	return fmt.Errorf("%s is declared %s and called %s.%s, which %s", caller.name, declared, p.name, tool, reason)
 }
 
 func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {

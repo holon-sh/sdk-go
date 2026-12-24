@@ -70,11 +70,11 @@ func TestListedTools(t *testing.T) {
 	app := newApp()
 	app.Fn.Read("Show.", show, holon.WithTitle("Show order"), holon.WithPage("app"), holon.WithMeta(map[string]any{"example.com/x": "y"}))
 	app.Fn.Read("Ping.", ping, holon.WithPage())
-	app.Fn.Write("Save.", save, holon.WithIdempotent())
-	app.Fn.Write("Touch.", touch)
-	app.Fn.WriteConfirmed("Send.", func(_ *holon.ConfirmedWrite[string], in order) (order, error) { return in, nil }, ask, holon.WithName("send"))
-	app.Fn.Destructive("Remove.", confirmed, ask, holon.WithName("remove"))
-	app.Fn.DestructiveWithoutConfirm("Purge.", func(_ holon.DestructiveContext, in order) (order, error) { return in, nil }, holon.WithName("purge"))
+	app.Fn.Write("Save.", save, holon.WithIdempotent(), holon.WithNonDestructive())
+	app.Fn.Write("Touch.", touch, holon.WithNonDestructive())
+	app.Fn.WriteConfirmed("Send.", confirmed, ask, holon.WithName("send"), holon.WithNonDestructive())
+	app.Fn.WriteConfirmed("Remove.", confirmed, ask, holon.WithName("remove"))
+	app.Fn.Write("Purge.", func(_ holon.WriteContext, in order) (order, error) { return in, nil }, holon.WithName("purge"))
 	client := holontest.New(t, app)
 	session, err := client.RawSession(t.Context())
 	if err != nil {
@@ -287,7 +287,7 @@ func TestErrors(t *testing.T) {
 }
 
 func removal(app *holon.App) holon.Func[order, order] {
-	return app.Fn.Destructive("Remove.",
+	return app.Fn.WriteConfirmed("Remove.",
 		func(c *holon.Confirmed[string], _ order) (order, error) {
 			return order{ID: c.Data() + " for " + holon.Context(c).Principal.Subject}, c.Err()
 		},
@@ -338,7 +338,7 @@ func TestConfirmationIsBound(t *testing.T) {
 	}
 	question := "Purge it?"
 	purge := func(app *holon.App, name string) {
-		app.Fn.Destructive("Purge.",
+		app.Fn.WriteConfirmed("Purge.",
 			func(*holon.Confirmed[string], input) (holon.NoOutput, error) { return holon.NoOutput{}, nil },
 			func(context.Context, input) (holon.Prompt[string], error) { return holon.Ask(question, ""), nil },
 			holon.WithName(name))
@@ -441,15 +441,15 @@ func TestCallsToOtherApps(t *testing.T) {
 	}
 	app := newApp()
 	ask := app.Fn.WriteConfirmed("Ask.",
-		func(ctx *holon.ConfirmedWrite[string], _ order) (order, error) {
+		func(ctx *holon.Confirmed[string], _ order) (order, error) {
 			return order{}, call(ctx, order{"wipe"})
 		},
 		func(ctx context.Context, in order) (holon.Prompt[string], error) {
 			return holon.Ask("Sure?", ""), call(ctx, in)
-		}, holon.WithName("ask"))
+		}, holon.WithName("ask"), holon.WithNonDestructive())
 	app.Fn.Read("Read.", func(ctx context.Context, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("read"))
-	app.Fn.Write("Write.", func(ctx holon.WriteContext, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("write"))
-	app.Fn.DestructiveWithoutConfirm("Destroy.", func(ctx holon.DestructiveContext, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("destroy"))
+	app.Fn.Write("Write.", func(ctx holon.WriteContext, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("write"), holon.WithNonDestructive())
+	app.Fn.Write("Destroy.", func(ctx holon.WriteContext, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("destroy"))
 	client := holontest.New(t, app)
 	logs := capture(t)
 	calls := func(caller, tool, refusal string) {
@@ -470,13 +470,13 @@ func TestCallsToOtherApps(t *testing.T) {
 	calls("read", "save", "read is declared read and called stock.save, which is not read-only")
 	calls("ask", "save", "ask's confirm is declared read and called stock.save, which is not read-only")
 	calls("write", "save", "")
-	calls("write", "wipe", "write is declared write and called stock.wipe, which may be destructive")
-	calls("write", "partial", "write is declared write and called stock.partial, which may be destructive")
+	calls("write", "wipe", "write is declared non-destructive and called stock.wipe, which may be destructive")
+	calls("write", "partial", "write is declared non-destructive and called stock.partial, which may be destructive")
 	calls("destroy", "wipe", "")
 	if err := call(t.Context(), order{"wipe"}); err != nil {
 		t.Errorf("outside a declared function: %v", err)
 	}
-	if _, err := holontest.CallConfirmed(t.Context(), client, ask, order{"unannotated"}, "Sure?"); err == nil || !strings.Contains(logs.String(), "ask is declared write and called stock.wipe") {
+	if _, err := holontest.CallConfirmed(t.Context(), client, ask, order{"unannotated"}, "Sure?"); err == nil || !strings.Contains(logs.String(), "ask is declared non-destructive and called stock.wipe") {
 		t.Errorf("a confirmed write calls wipe: %v, logs: %s", err, logs)
 	}
 
