@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -114,6 +115,10 @@ func TestAppConfigValidation(t *testing.T) {
 }
 
 func TestConfirmedUnforgeable(t *testing.T) {
+	write, destroy := reflect.TypeFor[holon.WriteContext](), reflect.TypeFor[holon.DestructiveContext]()
+	if reflect.TypeFor[context.Context]().Implements(write) || write.Implements(destroy) || reflect.TypeFor[*holon.ConfirmedWrite[string]]().Implements(destroy) {
+		t.Error("a context passes for one that may do more")
+	}
 	var zero holon.Confirmed[string]
 	for _, tc := range []struct {
 		name string

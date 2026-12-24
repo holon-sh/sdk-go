@@ -1,3 +1,13 @@
+// Package fn declares an app's functions: Read one that changes nothing, Write one that changes something, and
+// Destructive one that can destroy something. Callers see which as MCP's readOnlyHint and destructiveHint.
+//
+// A function can't call one that does more than it declares, and a confirmation callback can call only what a Read
+// function can. In the same app such a call doesn't compile, because Write functions take a [holon.WriteContext] and
+// Destructive ones a [holon.DestructiveContext]. A call to another app's tool returns an error. These calls are not
+// refused:
+//   - to a tool without MCP annotations
+//   - with a context that doesn't come from the function's own, such as context.Background()
+//   - to Go code that changes something but takes a context.Context
 package fn
 
 import (
@@ -16,6 +26,7 @@ import (
 	"unicode"
 
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/holon-sh/sdk-go/internal/effect"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -149,28 +160,28 @@ func (f *Func[In, Out]) Name() string { return f.name }
 func (f *Func[In, Out]) Register(app *holon.App) error { return f.register(app) }
 
 func Read[In, Out any](desc string, f func(context.Context, In) (Out, error), opts ...ReadOption) *Func[In, Out] {
-	return buildPlain("read", desc, f, f, applyOpts(opts))
+	return buildPlain(effect.Read, desc, f, asRead, f, applyOpts(opts))
 }
 
 func Read0[Out any](desc string, f func(context.Context) (Out, error), opts ...ReadOption) *Func[holon.NoInput, Out] {
-	return buildPlain("read", desc, f, wrap0(f), applyOpts(opts))
+	return buildPlain(effect.Read, desc, f, asRead, wrap0(f), applyOpts(opts))
 }
 
-func Write[In, Out any](desc string, f func(context.Context, In) (Out, error), opts ...WriteOption) *Func[In, Out] {
-	return buildPlain("write", desc, f, f, applyOpts(opts))
+func Write[In, Out any](desc string, f func(holon.WriteContext, In) (Out, error), opts ...WriteOption) *Func[In, Out] {
+	return buildPlain(effect.Write, desc, f, asWrite, f, applyOpts(opts))
 }
 
-func Write0[Out any](desc string, f func(context.Context) (Out, error), opts ...WriteOption) *Func[holon.NoInput, Out] {
-	return buildPlain("write", desc, f, wrap0(f), applyOpts(opts))
+func Write0[Out any](desc string, f func(holon.WriteContext) (Out, error), opts ...WriteOption) *Func[holon.NoInput, Out] {
+	return buildPlain(effect.Write, desc, f, asWrite, wrap0(f), applyOpts(opts))
 }
 
 func WriteConfirmed[In, Loaded, Out any](
 	desc string,
-	f func(*holon.Confirmed[Loaded], In) (Out, error),
+	f func(*holon.ConfirmedWrite[Loaded], In) (Out, error),
 	confirm func(context.Context, In) (holon.Prompt[Loaded], error),
 	opts ...WriteOption,
 ) *Func[In, Out] {
-	return buildConfirmed("write", desc, f, f, confirm, applyOpts(opts))
+	return buildConfirmed(effect.Write, desc, f, asConfirmedWrite, f, confirm, applyOpts(opts))
 }
 
 func Destructive[In, Loaded, Out any](
@@ -179,7 +190,7 @@ func Destructive[In, Loaded, Out any](
 	confirm func(context.Context, In) (holon.Prompt[Loaded], error),
 	opts ...DestructiveOption,
 ) *Func[In, Out] {
-	return buildConfirmed("destructive", desc, f, f, confirm, applyOpts(opts))
+	return buildConfirmed(effect.Destructive, desc, f, asConfirmed, f, confirm, applyOpts(opts))
 }
 
 func Destructive0[Loaded, Out any](
@@ -188,23 +199,23 @@ func Destructive0[Loaded, Out any](
 	confirm func(context.Context) (holon.Prompt[Loaded], error),
 	opts ...DestructiveOption,
 ) *Func[holon.NoInput, Out] {
-	return buildConfirmed("destructive", desc, f, wrap0(f), wrap0(confirm), applyOpts(opts))
+	return buildConfirmed(effect.Destructive, desc, f, asConfirmed, wrap0(f), wrap0(confirm), applyOpts(opts))
 }
 
 func DestructiveWithoutConfirm[In, Out any](
 	desc string,
-	f func(context.Context, In) (Out, error),
+	f func(holon.DestructiveContext, In) (Out, error),
 	opts ...DestructiveOption,
 ) *Func[In, Out] {
-	return buildPlain("destructive", desc, f, f, applyOpts(opts))
+	return buildPlain(effect.Destructive, desc, f, asDestructive, f, applyOpts(opts))
 }
 
 func Destructive0WithoutConfirm[Out any](
 	desc string,
-	f func(context.Context) (Out, error),
+	f func(holon.DestructiveContext) (Out, error),
 	opts ...DestructiveOption,
 ) *Func[holon.NoInput, Out] {
-	return buildPlain("destructive", desc, f, wrap0(f), applyOpts(opts))
+	return buildPlain(effect.Destructive, desc, f, asDestructive, wrap0(f), applyOpts(opts))
 }
 
 func inferFuncName(fnVal any) string {
@@ -272,7 +283,31 @@ func toLowerCamel(s string) string {
 	return string(runes)
 }
 
-func buildTool[Out any](app *holon.App, name, desc, effect, outputKind string, hasConfirm bool, cfg config) (*mcp.Tool, error) {
+type writing struct {
+	context.Context
+	effect.MayWrite
+}
+
+type destroying struct {
+	writing
+	effect.MayDestroy
+}
+
+func asRead(ctx context.Context) context.Context { return ctx }
+
+func asWrite(ctx context.Context) holon.WriteContext { return writing{Context: ctx} }
+
+func asDestructive(ctx context.Context) holon.DestructiveContext {
+	return destroying{writing: writing{Context: ctx}}
+}
+
+func asConfirmedWrite[T any](confirmed *holon.Confirmed[T]) *holon.ConfirmedWrite[T] {
+	return &confirmed.ConfirmedWrite
+}
+
+func asConfirmed[T any](confirmed *holon.Confirmed[T]) *holon.Confirmed[T] { return confirmed }
+
+func buildTool[Out any](app *holon.App, name, desc string, does effect.Effect, outputKind string, hasConfirm bool, cfg config) (*mcp.Tool, error) {
 	trimmedDesc := strings.TrimSpace(desc)
 	if trimmedDesc == "" {
 		return nil, fmt.Errorf("holon: %s requires a non-empty description", name)
@@ -304,7 +339,7 @@ func buildTool[Out any](app *holon.App, name, desc, effect, outputKind string, h
 		}
 		meta[k] = v
 	}
-	meta[fnMetaKey] = map[string]any{"effect": effect, "output": outputKind, "confirm": hasConfirm}
+	meta[fnMetaKey] = map[string]any{"effect": does.String(), "output": outputKind, "confirm": hasConfirm}
 	if cfg.page {
 		ui := map[string]any{"resourceUri": app.PageURI()}
 		if len(cfg.pageVisibility) > 0 {
@@ -313,9 +348,9 @@ func buildTool[Out any](app *holon.App, name, desc, effect, outputKind string, h
 		meta["ui"] = ui
 	}
 
-	ann := &mcp.ToolAnnotations{ReadOnlyHint: effect == "read", IdempotentHint: cfg.idempotent}
-	if effect != "read" {
-		d := effect == "destructive"
+	ann := &mcp.ToolAnnotations{ReadOnlyHint: does == effect.Read, IdempotentHint: cfg.idempotent}
+	if does != effect.Read {
+		d := does == effect.Destructive
 		ann.DestructiveHint = &d
 	}
 	return &mcp.Tool{
@@ -385,7 +420,8 @@ func packSuccess[Out any](out Out, outputKind string, contentFn func(any) string
 type finishFn[Out any] func(context.Context, Out, error) (*mcp.CallToolResult, error)
 
 func registerFunc[In, Out any](
-	effect, desc string,
+	does effect.Effect,
+	desc string,
 	nameSrc any,
 	hasConfirm bool,
 	cfg config,
@@ -407,7 +443,7 @@ func registerFunc[In, Out any](
 			if err != nil {
 				return err
 			}
-			tool, err := buildTool[Out](app, name, desc, effect, outputKind, hasConfirm, cfg)
+			tool, err := buildTool[Out](app, name, desc, does, outputKind, hasConfirm, cfg)
 			if err != nil {
 				return err
 			}
@@ -440,25 +476,34 @@ func registerFunc[In, Out any](
 	}
 }
 
-func buildPlain[In, Out any](effect, desc string, nameSrc any, handler func(context.Context, In) (Out, error), cfg config) *Func[In, Out] {
+func buildPlain[C context.Context, In, Out any](
+	does effect.Effect,
+	desc string,
+	nameSrc any,
+	as func(context.Context) C,
+	handler func(C, In) (Out, error),
+	cfg config,
+) *Func[In, Out] {
 	errMsg := ""
 	if handler == nil {
 		errMsg = "requires a non-nil handler"
 	}
-	return registerFunc[In, Out](effect, desc, nameSrc, false, cfg, errMsg,
+	return registerFunc[In, Out](does, desc, nameSrc, false, cfg, errMsg,
 		func(_ *holon.App, name string, ctx context.Context, _ *mcp.CallToolRequest, in In, finish finishFn[Out]) (*mcp.CallToolResult, error) {
 			if ctx.Err() != nil {
 				return holon.ErrorResult(name+" was cancelled.", nil), nil
 			}
-			out, err := handler(ctx, in)
+			out, err := handler(as(effect.Run(ctx, name, does)), in)
 			return finish(ctx, out, err)
 		})
 }
 
-func buildConfirmed[In, Loaded, Out any](
-	effect, desc string,
+func buildConfirmed[C, In, Loaded, Out any](
+	does effect.Effect,
+	desc string,
 	nameSrc any,
-	handler func(*holon.Confirmed[Loaded], In) (Out, error),
+	as func(*holon.Confirmed[Loaded]) C,
+	handler func(C, In) (Out, error),
 	confirm func(context.Context, In) (holon.Prompt[Loaded], error),
 	cfg config,
 ) *Func[In, Out] {
@@ -466,14 +511,14 @@ func buildConfirmed[In, Loaded, Out any](
 	if handler == nil || confirm == nil {
 		errMsg = "requires non-nil handler and confirm callback"
 	}
-	return registerFunc[In, Out](effect, desc, nameSrc, true, cfg, errMsg,
+	return registerFunc[In, Out](does, desc, nameSrc, true, cfg, errMsg,
 		func(app *holon.App, name string, ctx context.Context, req *mcp.CallToolRequest, in In, finish finishFn[Out]) (*mcp.CallToolResult, error) {
-			prompt, err := confirm(ctx, in)
+			prompt, err := confirm(effect.Run(ctx, name+"'s confirm", effect.Read), in)
 			if err != nil {
 				return app.HandleError(ctx, name, err), nil
 			}
-			return holon.RunConfirmed(app, ctx, name, req, prompt, func(confirmed *holon.Confirmed[Loaded]) (*mcp.CallToolResult, error) {
-				out, err := handler(confirmed, in)
+			return holon.RunConfirmed(app, effect.Run(ctx, name, does), name, req, prompt, func(confirmed *holon.Confirmed[Loaded]) (*mcp.CallToolResult, error) {
+				out, err := handler(as(confirmed), in)
 				return finish(ctx, out, err)
 			})
 		})

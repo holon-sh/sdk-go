@@ -26,7 +26,7 @@ func fetchGeneric[T any](_ context.Context, _ sampleIn) (T, error) { var z T; re
 
 type genericRepo[T any] struct{}
 
-func (*genericRepo[T]) DeleteItem(_ context.Context, _ sampleIn) (sampleOut, error) {
+func (*genericRepo[T]) DeleteItem(_ holon.WriteContext, _ sampleIn) (sampleOut, error) {
 	return sampleOut{}, nil
 }
 

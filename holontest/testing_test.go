@@ -221,13 +221,13 @@ func newOrdersFixture(t *testing.T, confirmWithin time.Duration) *ordersFixture 
 		}, fn.WithName("mine"), fn.WithContent(func(o mineOutput) string {
 			return fmt.Sprintf("%d open orders", len(o.Orders))
 		})),
-		create: fn.Write("Place a new order.", func(ctx context.Context, in createInput) (createOutput, error) {
+		create: fn.Write("Place a new order.", func(ctx holon.WriteContext, in createInput) (createOutput, error) {
 			if holon.Context(ctx).Principal == nil {
 				return createOutput{}, holon.NewToolError("Sign in to place an order.")
 			}
 			return createOutput{Order: orderView{ID: "ord-new", Item: in.Item, TotalCents: in.TotalCents, PlacedAt: time.Now().UTC()}}, nil
 		}, fn.WithName("create")),
-		schedule: fn.Write("Schedule delivery window.", func(ctx context.Context, in scheduleInput) (scheduleOutput, error) {
+		schedule: fn.Write("Schedule delivery window.", func(ctx holon.WriteContext, in scheduleInput) (scheduleOutput, error) {
 			order, err := own(ctx, in.ID)
 			if err != nil {
 				return scheduleOutput{}, err
@@ -237,9 +237,12 @@ func newOrdersFixture(t *testing.T, confirmWithin time.Duration) *ordersFixture 
 		checkRange: fn.Read("Validate a numeric range.", func(_ context.Context, in rangeInput) (string, error) {
 			return fmt.Sprintf("%d..%d", in.Min, in.Max), nil
 		}, fn.WithName("checkRange")),
-		touch:        fn.Write0("Heartbeat.", func(_ context.Context) (holon.NoOutput, error) { return holon.NoOutput{}, nil }, fn.WithName("touch")),
-		touchVoid:    fn.Write0("Void heartbeat.", func(_ context.Context) (struct{}, error) { return struct{}{}, nil }, fn.WithName("touchVoid")),
-		confirmWrite: fn.WriteConfirmed("Confirmed write.", confirmSummary, confirmOrder, fn.WithName("confirmWrite")),
+		touch:     fn.Write0("Heartbeat.", func(_ holon.WriteContext) (holon.NoOutput, error) { return holon.NoOutput{}, nil }, fn.WithName("touch")),
+		touchVoid: fn.Write0("Void heartbeat.", func(_ holon.WriteContext) (struct{}, error) { return struct{}{}, nil }, fn.WithName("touchVoid")),
+		confirmWrite: fn.WriteConfirmed("Confirmed write.",
+			func(ctx *holon.ConfirmedWrite[storedOrder], _ removeInput) (removeOutput, error) {
+				return removeOutput{Removed: ctx.Data().ID, Item: ctx.Data().Item}, nil
+			}, confirmOrder, fn.WithName("confirmWrite")),
 		remove: fn.Destructive("Cancel and remove an order.",
 			func(ctx *holon.Confirmed[storedOrder], _ removeInput) (removeOutput, error) {
 				o := ctx.Data()
@@ -265,10 +268,10 @@ func newOrdersFixture(t *testing.T, confirmWithin time.Duration) *ordersFixture 
 				}
 				return holon.Ask("Wipe all drafts for "+sub+"?", sub), nil
 			}, fn.WithName("wipeAll")),
-		clearCache: fn.Destructive0WithoutConfirm("Clear read cache.", func(_ context.Context) (greetOutput, error) {
+		clearCache: fn.Destructive0WithoutConfirm("Clear read cache.", func(_ holon.DestructiveContext) (greetOutput, error) {
 			return greetOutput{Result: "cleared"}, nil
 		}, fn.WithName("clearCache"), fn.WithIdempotent()),
-		forceDelete: fn.DestructiveWithoutConfirm("Force delete.", func(_ context.Context, in removeInput) (removeOutput, error) {
+		forceDelete: fn.DestructiveWithoutConfirm("Force delete.", func(_ holon.DestructiveContext, in removeInput) (removeOutput, error) {
 			return removeOutput{Removed: in.ID, Item: "forced"}, nil
 		}, fn.WithName("forceDelete")),
 		crashDB: fn.Read("Simulate DB failure.", func(_ context.Context, _ removeInput) (removeOutput, error) {
@@ -642,4 +645,97 @@ func TestConfirmationExpiry(t *testing.T) {
 	if err != nil || !expired.NeedsInput() {
 		t.Fatalf("expired seal MUST NOT execute; got (%+v, %v)", expired, err)
 	}
+}
+
+func TestCallsToOtherApps(t *testing.T) {
+	var ran atomic.Int64
+	var unlisted atomic.Bool
+	run := func() (holon.NoOutput, error) { ran.Add(1); return holon.NoOutput{}, nil }
+	peer := holon.MustNewApp(holon.AppConfig{Name: "test/stock", Version: "1", Description: "Stock.", Functions: []holon.Function{
+		fn.Read0("Look.", func(context.Context) (holon.NoOutput, error) { return run() }, fn.WithName("look")),
+		fn.Write0("Save.", func(holon.WriteContext) (holon.NoOutput, error) { return run() }, fn.WithName("save")),
+		fn.Destructive0WithoutConfirm("Wipe.", func(holon.DestructiveContext) (holon.NoOutput, error) { return run() }, fn.WithName("wipe")),
+	}})
+	add := func(name string, hints *mcp.ToolAnnotations) {
+		mcp.AddTool(peer.Server(), &mcp.Tool{Name: name, Annotations: hints}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+			ran.Add(1)
+			return nil, nil, nil
+		})
+	}
+	add("unannotated", nil)
+	add("partial", &mcp.ToolAnnotations{IdempotentHint: true})
+	peer.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if method == "tools/list" && unlisted.Load() {
+				return nil, errors.New("listing is down")
+			}
+			return next(ctx, method, request)
+		}
+	})
+	t.Setenv("STOCK_MCP_URL", holontest.New(t, peer).Endpoint())
+	stock, err := holon.Connect(t.Context(), "stock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stock.Close()
+
+	type input struct {
+		Tool string `json:"tool"`
+	}
+	call := func(ctx context.Context, in input) error {
+		_, err := stock.CallTool(ctx, &mcp.CallToolParams{Name: in.Tool, Arguments: map[string]any{}})
+		return err
+	}
+	var log bytes.Buffer
+	ask := fn.WriteConfirmed("Ask.",
+		func(ctx *holon.ConfirmedWrite[string], _ input) (holon.NoOutput, error) {
+			return holon.NoOutput{}, call(ctx, input{"wipe"})
+		},
+		func(ctx context.Context, in input) (holon.Prompt[string], error) {
+			return holon.Ask("Sure?", ""), call(ctx, in)
+		}, fn.WithName("ask"))
+	app := holon.MustNewApp(holon.AppConfig{Name: "test/shop", Version: "1", Description: "Shop.", Functions: []holon.Function{
+		fn.Read("Read.", func(ctx context.Context, in input) (holon.NoOutput, error) { return holon.NoOutput{}, call(ctx, in) }, fn.WithName("read")),
+		fn.Write("Write.", func(ctx holon.WriteContext, in input) (holon.NoOutput, error) { return holon.NoOutput{}, call(ctx, in) }, fn.WithName("write")),
+		fn.DestructiveWithoutConfirm("Destroy.", func(ctx holon.DestructiveContext, in input) (holon.NoOutput, error) {
+			return holon.NoOutput{}, call(ctx, in)
+		}, fn.WithName("destroy")),
+		ask,
+	}})
+	app.Stderr = &log
+	client := holontest.New(t, app)
+	calls := func(caller, tool, refusal string) {
+		t.Helper()
+		log.Reset()
+		before := ran.Load()
+		if _, err := holontest.CallRaw(t.Context(), client, &mcp.CallToolParams{Name: caller, Arguments: input{tool}}); err != nil {
+			t.Fatal(err)
+		}
+		if refused := ran.Load() == before; refused != (refusal != "") || !strings.Contains(log.String(), refusal) {
+			t.Errorf("%s calls %s: refused %t, want %q in the log: %s", caller, tool, refused, refusal, &log)
+		}
+	}
+	for _, tool := range []string{"look", "unannotated"} {
+		calls("read", tool, "")
+		calls("ask", tool, "")
+	}
+	calls("read", "save", "read is declared read and called stock.save, which is not read-only")
+	calls("ask", "save", "ask's confirm is declared read and called stock.save, which is not read-only")
+	calls("write", "save", "")
+	for _, tool := range []string{"wipe", "partial"} {
+		calls("read", tool, "read is declared read and called stock."+tool+", which may be destructive")
+		calls("write", tool, "write is declared write and called stock."+tool+", which may be destructive")
+		calls("destroy", tool, "")
+	}
+
+	log.Reset()
+	if _, err := holontest.CallConfirmed(t.Context(), client, ask, input{"look"}, "Sure?"); err == nil || !strings.Contains(log.String(), "ask is declared write and called stock.wipe") {
+		t.Errorf("a confirmed write calls wipe: %v, log: %s", err, &log)
+	}
+
+	unlisted.Store(true)
+	calls("read", "save", "stock's tools")
+	unlisted.Store(false)
+	add("save", &mcp.ToolAnnotations{ReadOnlyHint: true})
+	calls("read", "save", "")
 }

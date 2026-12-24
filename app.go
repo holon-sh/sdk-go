@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/holon-sh/sdk-go/internal/effect"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -70,35 +71,62 @@ type Function interface {
 	Register(app *App) error
 }
 
-// Confirmed proves at compile time and runtime that a tool's confirmation callback succeeded.
-// It implements context.Context directly so it can be passed to DB, HTTP, and holon.Context calls without unwrapping.
-type Confirmed[T any] struct {
+// WriteContext is the context of a running write or destructive function. Go code that takes one, such as a store's
+// method, can be called from those and not from a read function or a confirmation callback.
+type WriteContext interface {
+	context.Context
+	effect.Writer
+}
+
+// DestructiveContext is the context of a running destructive function. Go code that takes one can be called only from
+// those.
+type DestructiveContext interface {
+	WriteContext
+	effect.Destroyer
+}
+
+type (
+	mayWrite   = effect.MayWrite
+	mayDestroy = effect.MayDestroy
+)
+
+// ConfirmedWrite is the WriteContext of a function whose caller confirmed it. It carries what the confirmation callback
+// loaded.
+type ConfirmedWrite[T any] struct {
+	mayWrite
 	ctx    context.Context
 	sealed bool
 	data   T
 }
 
-var _ context.Context = (*Confirmed[struct{}])(nil)
+// Confirmed is the DestructiveContext of a function whose caller confirmed it. It carries what the confirmation callback
+// loaded.
+type Confirmed[T any] struct {
+	ConfirmedWrite[T]
+	mayDestroy
+}
 
-func (c *Confirmed[T]) mustValid() {
+var _ DestructiveContext = (*Confirmed[struct{}])(nil)
+
+func (c *ConfirmedWrite[T]) mustValid() {
 	if c == nil || !c.sealed || c.ctx == nil {
 		panic("holon: unsealed Confirmed token")
 	}
 }
 
-func (c *Confirmed[T]) Deadline() (time.Time, bool) { c.mustValid(); return c.ctx.Deadline() }
-func (c *Confirmed[T]) Done() <-chan struct{}       { c.mustValid(); return c.ctx.Done() }
-func (c *Confirmed[T]) Err() error                  { c.mustValid(); return c.ctx.Err() }
-func (c *Confirmed[T]) Value(key any) any           { c.mustValid(); return c.ctx.Value(key) }
+func (c *ConfirmedWrite[T]) Deadline() (time.Time, bool) { c.mustValid(); return c.ctx.Deadline() }
+func (c *ConfirmedWrite[T]) Done() <-chan struct{}       { c.mustValid(); return c.ctx.Done() }
+func (c *ConfirmedWrite[T]) Err() error                  { c.mustValid(); return c.ctx.Err() }
+func (c *ConfirmedWrite[T]) Value(key any) any           { c.mustValid(); return c.ctx.Value(key) }
 
 // Data returns the value loaded and authorized by the confirmation callback.
-func (c *Confirmed[T]) Data() T { c.mustValid(); return c.data }
+func (c *ConfirmedWrite[T]) Data() T { c.mustValid(); return c.data }
 
 // Principal returns a defensive copy of the authenticated principal for the confirmed call.
-func (c *Confirmed[T]) Principal() *Principal { c.mustValid(); return Context(c.ctx).Principal }
+func (c *ConfirmedWrite[T]) Principal() *Principal { c.mustValid(); return Context(c.ctx).Principal }
 
 // Caller returns a defensive copy of the calling app and session for the confirmed call.
-func (c *Confirmed[T]) Caller() *Caller { c.mustValid(); return Context(c.ctx).Caller }
+func (c *ConfirmedWrite[T]) Caller() *Caller { c.mustValid(); return Context(c.ctx).Caller }
 
 // Prompt pairs a confirmation question with the value loaded during confirmation.
 type Prompt[T any] struct {
@@ -499,7 +527,7 @@ func RunConfirmed[T any](
 			if ctx.Err() != nil {
 				return ErrorResult(fmt.Sprintf("%s was cancelled.", tool), nil), nil
 			}
-			return run(&Confirmed[T]{ctx: ctx, sealed: true, data: prompt.Data()})
+			return run(&Confirmed[T]{ConfirmedWrite: ConfirmedWrite[T]{ctx: ctx, sealed: true, data: prompt.Data()}})
 		}
 	}
 
