@@ -13,6 +13,7 @@ import (
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/holon-sh/sdk-go/internal/effect"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -78,32 +79,31 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 type connectingKey struct{}
 
 type peer struct {
-	name  string
-	hints sync.Map
+	name    string
+	effects sync.Map
 }
 
 // https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
-func (p *peer) refusal(ctx context.Context, tool string) error {
-	listed, _ := p.hints.Load(tool)
-	hints, _ := listed.(*mcp.ToolAnnotations)
+func effectOf(hints *mcp.ToolAnnotations) effect.Effect {
 	switch {
 	case hints == nil || hints.ReadOnlyHint:
-		return nil
+		return effect.Read
 	case hints.DestructiveHint != nil && !*hints.DestructiveHint:
-		return effect.Check(ctx, p.name+"."+tool+", which is not read-only", effect.Write)
+		return effect.Write
 	default:
-		return effect.Check(ctx, p.name+"."+tool+", which may be destructive", effect.Destructive)
+		return effect.Destructive
 	}
 }
 
 func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool string) error {
-	if effect.Check(ctx, tool, effect.Destructive) == nil {
-		return nil
-	}
-	if _, listed := p.hints.Load(tool); listed && p.refusal(ctx, tool) == nil {
+	caller, may := effect.Running(ctx)
+	if does, listed := p.effects.Load(tool); may == effect.Destructive || listed && does.(effect.Effect) <= may {
 		return nil
 	}
 	for listed, err := range session.Tools(ctx, nil) {
+		if failed, ok := errors.AsType[*jsonrpc.Error](err); ok && (failed.Code == 1001 || failed.Code == 1002) {
+			break
+		}
 		if err != nil {
 			return fmt.Errorf("%s's tools: %w", p.name, err)
 		}
@@ -111,7 +111,15 @@ func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool strin
 			break
 		}
 	}
-	return p.refusal(ctx, tool)
+	does, listed := p.effects.Load(tool)
+	if !listed || does.(effect.Effect) <= may {
+		return nil
+	}
+	reason := "may be destructive"
+	if does == effect.Write {
+		reason = "is not read-only"
+	}
+	return fmt.Errorf("%s is declared %s and called %s.%s, which %s", caller, may, p.name, tool, reason)
 }
 
 func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
@@ -137,7 +145,7 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		case *mcp.ListToolsResult:
 			r.TTLMs = 0
 			for _, tool := range r.Tools {
-				p.hints.Store(tool.Name, tool.Annotations)
+				p.effects.Store(tool.Name, effectOf(tool.Annotations))
 			}
 		case *mcp.ListPromptsResult:
 			r.TTLMs = 0

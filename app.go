@@ -84,22 +84,22 @@ type DestructiveContext interface {
 
 type (
 	callContext = context.Context
-	mayWrite    = effect.MayWrite
-	mayDestroy  = effect.MayDestroy
+	writer      = effect.Writer
+	destroyer   = effect.Destroyer
 )
 
 // ConfirmedWrite is the WriteContext of a function whose caller confirmed it. It carries what the confirmation callback
 // loaded.
 type ConfirmedWrite[T any] struct {
 	callContext
-	mayWrite
+	writer
 	data T
 }
 
 // Confirmed is the DestructiveContext of a function whose caller confirmed it. It carries what the confirmation callback
 // loaded.
 type Confirmed[T any] struct {
-	mayDestroy
+	destroyer
 	ConfirmedWrite[T]
 }
 
