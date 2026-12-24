@@ -499,6 +499,16 @@ func TestPeerCalls(t *testing.T) {
 	if gotElicitCap.Load() {
 		t.Error("default Connect advertised elicitation without WithElicitation")
 	}
+
+	mcp.AddTool(peer, &mcp.Tool{Name: "routed", InputSchema: map[string]any{
+		"type": "object", "properties": map[string]any{"tenant": map[string]any{"type": "string", "x-mcp-header": "Tenant"}},
+	}}, func(_ context.Context, r *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
+		return nil, map[string]any{"tenant": r.Extra.Header.Get("Mcp-Param-Tenant")}, nil
+	})
+	routed, err := shared.CallTool(t.Context(), &mcp.CallToolParams{Name: "routed", Arguments: map[string]any{"tenant": "acme"}})
+	if err != nil || !reflect.DeepEqual(routed.StructuredContent, map[string]any{"tenant": "acme"}) {
+		t.Errorf("argument sent as a header: %+v, %v", routed, err)
+	}
 }
 
 func TestFrontend(t *testing.T) {
