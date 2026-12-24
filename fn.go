@@ -300,7 +300,7 @@ func offer[In, Out any](app *App, does effect, description string, named any, cf
 	if err != nil {
 		panic(err)
 	}
-	outputKind, outSchema, err := outputSchema[Out](name)
+	outputKind, outSchema, validateOut, err := outputSchema[Out](name)
 	if err != nil {
 		panic(err)
 	}
@@ -349,7 +349,7 @@ func offer[In, Out any](app *App, does effect, description string, named any, cf
 		if err != nil || asked != nil {
 			return asked, err
 		}
-		return packSuccess(out, outputKind, cfg.contentFn)
+		return packSuccess(out, outputKind, validateOut, cfg.contentFn)
 	}))
 	return Func[In, Out]{name}
 }
@@ -399,7 +399,7 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 	return in, err
 }
 
-func packSuccess[Out any](out Out, outputKind string, contentFn func(any) string) (*mcp.CallToolResult, error) {
+func packSuccess[Out any](out Out, outputKind string, validateOut func(json.RawMessage) error, contentFn func(any) string) (*mcp.CallToolResult, error) {
 	if outputKind == "void" && contentFn == nil {
 		return &mcp.CallToolResult{Content: []mcp.Content{}}, nil
 	}
@@ -414,6 +414,11 @@ func packSuccess[Out any](out Out, outputKind string, contentFn func(any) string
 		encoded, err := json.Marshal(out)
 		if err != nil {
 			return nil, err
+		}
+		if validateOut != nil {
+			if err := validateOut(encoded); err != nil {
+				return nil, fmt.Errorf("output validation error: %w", err)
+			}
 		}
 		text, structured = string(encoded), json.RawMessage(encoded)
 	}

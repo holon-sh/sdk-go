@@ -43,26 +43,42 @@ func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, err
 		}
 		schema = derived
 	}
-	raw, err := json.Marshal(schema)
+	validate, err := compileSchema(schema, where, "holon://"+toolName+"/in.json")
 	if err != nil {
-		return nil, nil, fmt.Errorf("holon: %s marshal schema: %w", where, err)
-	}
-	validate, err := compileStrictValidator(raw, "holon://"+toolName+"/in.json")
-	if err != nil {
-		return nil, nil, fmt.Errorf("holon: %s compile schema: %w", where, err)
+		return nil, nil, err
 	}
 	return schema, validate, nil
 }
 
-func outputSchema[Out any](toolName string) (kind string, schema any, err error) {
+func outputSchema[Out any](toolName string) (kind string, schema any, validate func(json.RawMessage) error, err error) {
 	switch reflect.TypeFor[Out]() {
 	case reflect.TypeFor[NoOutput]():
-		return "void", nil, nil
+		return "void", nil, nil, nil
 	case reflect.TypeFor[string]():
-		return "text", nil, nil
+		return "text", nil, nil, nil
 	}
-	derived, err := buildStructSchema[Out](toolName + " output")
-	return "object", derived, err
+	where := toolName + " output"
+	derived, err := buildStructSchema[Out](where)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	validate, err = compileSchema(derived, where, "holon://"+toolName+"/out.json")
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return "object", derived, validate, nil
+}
+
+func compileSchema(schema any, where, uri string) (func(json.RawMessage) error, error) {
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		return nil, fmt.Errorf("holon: %s marshal schema: %w", where, err)
+	}
+	validate, err := compileStrictValidator(raw, uri)
+	if err != nil {
+		return nil, fmt.Errorf("holon: %s compile schema: %w", where, err)
+	}
+	return validate, nil
 }
 
 func buildStructSchema[T any](where string) (*jsonschema.Schema, error) {

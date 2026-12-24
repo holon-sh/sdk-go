@@ -85,6 +85,55 @@ func readPage(t *testing.T, app *holon.App) (string, error) {
 	return page.Contents[0].Text, nil
 }
 
+func TestOutputValidation(t *testing.T) {
+	type invoice struct {
+		Cents int      `json:"cents" min:"1"`
+		Email string   `json:"email" format:"email"`
+		Code  string   `json:"code" pattern:"^[a-z]{3}$"`
+		Items []string `json:"items" minItems:"1"`
+		Photo []byte   `json:"photo,omitempty"`
+	}
+
+	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/billing", Version: "0.1.0", Description: "Billing"})
+	app.Fn.Read("Good.", func(context.Context, holon.NoInput) (invoice, error) {
+		return invoice{Cents: 100, Email: "ada@example.com", Code: "abc", Items: []string{"item"}, Photo: []byte("hi")}, nil
+	}, holon.WithName("good"))
+	for name, bad := range map[string]invoice{
+		"badMin":      {Cents: -50, Email: "ada@example.com", Code: "abc", Items: []string{"item"}},
+		"badFormat":   {Cents: 100, Email: "not-an-email", Code: "abc", Items: []string{"item"}},
+		"badPattern":  {Cents: 100, Email: "ada@example.com", Code: "SECRET_123", Items: []string{"item"}},
+		"badMinItems": {Cents: 100, Email: "ada@example.com", Code: "abc", Items: []string{}},
+		"nilMinItems": {Cents: 100, Email: "ada@example.com", Code: "abc", Items: nil},
+	} {
+		out := bad
+		app.Fn.Read("Bad.", func(context.Context, holon.NoInput) (invoice, error) {
+			return out, nil
+		}, holon.WithName(name))
+	}
+
+	session, err := holontest.New(t, app).RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	okRes, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "good"})
+	if err != nil || okRes.IsError {
+		t.Fatalf("good output failed: res=%+v err=%v", okRes, err)
+	}
+
+	for _, name := range []string{"badMin", "badFormat", "badPattern", "badMinItems", "nilMinItems"} {
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: name})
+		if err != nil {
+			t.Fatalf("%s transport error: %v", name, err)
+		}
+		text := res.Content[0].(*mcp.TextContent).Text
+		if !res.IsError || res.StructuredContent != nil || !strings.Contains(text, "failed. The app's logs have the cause, under ") || strings.Contains(text, "SECRET_123") {
+			t.Errorf("%s = isError:%v structured:%v text:%q", name, res.IsError, res.StructuredContent, text)
+		}
+	}
+}
+
 func TestAppServe(t *testing.T) {
 	app := holon.MustNewApp(holon.AppConfig{
 		Name: "com.example/orders", Version: "2.0.0", Description: "Customer orders",
