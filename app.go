@@ -185,7 +185,7 @@ func MustNewApp(cfg AppConfig) *App {
 }
 
 // Server returns the underlying *mcp.Server for direct mcp.AddTool, AddResource, and AddPrompt interop. Callers see the
-// errors of tools added to it as they are.
+// errors of tools added to it as they are. A tool added under a function's name replaces the function, and the reverse.
 func (a *App) Server() *mcp.Server { return a.server }
 
 // Handler returns the HTTP handler serving /mcp, /mcp/<app>, and any configured page assets.

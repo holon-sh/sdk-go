@@ -49,7 +49,7 @@ func runningIn(ctx context.Context) running {
 // A function can't call one that does more than it declares, and a confirmation callback can call only what a Read
 // function can. In the same app such a call doesn't compile, because Write functions take a [WriteContext] and
 // Destructive ones a [DestructiveContext]. A call to another app's tool returns an error. These calls are not refused:
-//   - to a tool without MCP annotations
+//   - to a tool without MCP annotations, or whose annotations changed since the app last listed them
 //   - when the caller connects or allows the other app during the call
 //   - with a context that doesn't come from the function's own, such as context.Background()
 //   - to Go code that changes something but takes a context.Context
@@ -86,7 +86,7 @@ func (f Fn) WriteConfirmed[In, Loaded, Out any](
 	opts ...MutatingOption,
 ) Func[In, Out] {
 	return declareConfirmed(f.app, effectWrite, description, function, func(c *Confirmed[Loaded], in In) (Out, error) {
-		return function(&c.ConfirmedWrite, in)
+		return function(&c.confirmedWrite, in)
 	}, confirm, configured(opts))
 }
 
@@ -213,7 +213,9 @@ type ConfirmedWrite[T any] struct {
 
 // Confirmed is the DestructiveContext of a function whose caller confirmed it. It carries what the confirmation callback
 // loaded.
-type Confirmed[T any] struct{ ConfirmedWrite[T] }
+type Confirmed[T any] struct{ confirmedWrite[T] }
+
+type confirmedWrite[T any] = ConfirmedWrite[T]
 
 func (Confirmed[T]) declaredDestructive() {}
 
