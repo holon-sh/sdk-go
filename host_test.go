@@ -548,8 +548,8 @@ func TestPeerCalls(t *testing.T) {
 	peer.AddResource(&mcp.Resource{URI: "secret://item", Name: "item"}, func(_ context.Context, r *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		hit := resourceHits.Add(1)
 		return &mcp.ReadResourceResult{
-			Cacheable: mcp.Cacheable{TTLMs: 60000, CacheScope: "private"},
-			Contents:  []*mcp.ResourceContents{{URI: r.Params.URI, Text: r.Extra.Header.Get("X-Holon-Subject") + "#" + strconv.Itoa(int(hit))}},
+			TTLMs: 60000, CacheScope: "private",
+			Contents: []*mcp.ResourceContents{{URI: r.Params.URI, Text: r.Extra.Header.Get("X-Holon-Subject") + "#" + strconv.Itoa(int(hit))}},
 		}, nil
 	})
 	shared, err := holon.Connect(t.Context(), "peer")
@@ -802,7 +802,7 @@ func TestFrontendFallback(t *testing.T) {
 
 func TestShutdown(t *testing.T) {
 	app := mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, &mcp.ServerOptions{
-		HasResources:       true,
+		Capabilities:       &mcp.ServerCapabilities{Resources: &mcp.ResourceCapabilities{ListChanged: true, Subscribe: true}},
 		SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
 		UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
 	})

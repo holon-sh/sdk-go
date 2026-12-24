@@ -94,7 +94,7 @@ func TestInvalidFunctions(t *testing.T) {
 			badPattern
 			Value int `json:"value"`
 		}
-		unexported struct{ value string }
+		unexported struct{ _ string }
 	)
 	for _, tc := range []struct {
 		declare func(holon.Fn)

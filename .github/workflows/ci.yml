@@ -10,6 +10,18 @@ permissions:
   contents: read
 
 jobs:
+  analysis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          # govulncheck judges the standard library by the toolchain it runs on.
+          go-version: stable
+      - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
