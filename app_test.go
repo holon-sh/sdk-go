@@ -394,3 +394,113 @@ func TestServerJSONDefaults(t *testing.T) {
 		}
 	})
 }
+
+func TestInputSchemaAndDecoding(t *testing.T) {
+	type (
+		stringTagged struct {
+			Count int64 `json:"count,string"`
+		}
+		intMapKey struct {
+			ByID map[int]string `json:"byId"`
+		}
+		timeMapKey struct {
+			ByTime map[time.Time]string `json:"byTime"`
+		}
+		unexportedBillingInput struct {
+			Count int       `json:"count"`
+			Big   int64     `json:"big,omitempty"`
+			Small uint      `json:"small,omitempty"`
+			At    time.Time `json:"at"`
+		}
+		billingOut struct {
+			Count int       `json:"count"`
+			Big   int64     `json:"big"`
+			Small uint      `json:"small"`
+			At    time.Time `json:"at"`
+		}
+	)
+
+	assertDeclarePanics := func(name string, declare func(*holon.App)) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s did not panic at declaration time", name)
+				}
+			}()
+			app := holon.MustNewApp(holon.AppConfig{Name: "com.example/bad", Version: "0.1.0", Description: "Bad"})
+			declare(app)
+		})
+	}
+	assertDeclarePanics("json string tag", func(app *holon.App) {
+		app.Fn.Read("String tag.", func(context.Context, stringTagged) (holon.NoOutput, error) { return holon.NoOutput{}, nil }, holon.WithName("bad"))
+	})
+	assertDeclarePanics("map int key", func(app *holon.App) {
+		app.Fn.Read("Int map.", func(context.Context, intMapKey) (holon.NoOutput, error) { return holon.NoOutput{}, nil }, holon.WithName("bad"))
+	})
+	assertDeclarePanics("map time key", func(app *holon.App) {
+		app.Fn.Read("Time map.", func(context.Context, timeMapKey) (holon.NoOutput, error) { return holon.NoOutput{}, nil }, holon.WithName("bad"))
+	})
+
+	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/decode", Version: "0.1.0", Description: "Decode"})
+	app.Fn.Read("Charge.", func(_ context.Context, in unexportedBillingInput) (billingOut, error) {
+		return billingOut{Count: in.Count, Big: in.Big, Small: in.Small, At: in.At}, nil
+	}, holon.WithName("charge"))
+
+	session, err := holontest.New(t, app).RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want billingOut
+	}{
+		{
+			name: "integral float and lowercase rfc3339",
+			raw:  `{"count":7.0,"big":1e2,"small":3.0,"at":"2026-01-01t00:00:00z"}`,
+			want: billingOut{Count: 7, Big: 100, Small: 3, At: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+		},
+		{
+			name: "exponent integer and exact int64",
+			raw:  `{"count":1e2,"big":9007199254740993,"small":0.0,"at":"2026-01-01T00:00:00Z"}`,
+			want: billingOut{Count: 100, Big: 9007199254740993, Small: 0, At: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: json.RawMessage(tc.raw)})
+			if err != nil || res.IsError {
+				t.Fatalf("CallTool(%s) failed: res=%+v err=%v", tc.raw, res, err)
+			}
+			var got billingOut
+			rawOut, _ := json.Marshal(res.StructuredContent)
+			if err := json.Unmarshal(rawOut, &got); err != nil || !got.At.Equal(tc.want.At) || got.Count != tc.want.Count || got.Big != tc.want.Big || got.Small != tc.want.Small {
+				t.Errorf("got %+v (err %v), want %+v", got, err, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"huge overflow", `{"count":99999999999999999999,"at":"2026-01-01T00:00:00Z"}`, "/count"},
+		{"int64 plus one overflow", `{"count":1,"big":9223372036854775808,"at":"2026-01-01T00:00:00Z"}`, "at /big: value out of range"},
+		{"fractional number", `{"count":7.5,"at":"2026-01-01T00:00:00Z"}`, "/count"},
+		{"negative uint", `{"count":1,"small":-1,"at":"2026-01-01T00:00:00Z"}`, "/small"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "charge", Arguments: json.RawMessage(tc.raw)})
+			if err != nil {
+				t.Fatalf("transport error: %v", err)
+			}
+			text := res.Content[0].(*mcp.TextContent).Text
+			if !res.IsError || !strings.Contains(text, tc.want) || strings.Contains(text, "unexportedBillingInput") {
+				t.Errorf("CallTool(%s) = isError:%v text:%q, want %q without Go struct name", tc.raw, res.IsError, text, tc.want)
+			}
+		})
+	}
+}
