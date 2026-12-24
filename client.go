@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -18,12 +19,19 @@ import (
 
 const protocolVersion = "2026-07-28"
 
-// Environment proxy settings would send a peer's cluster-local address elsewhere.
-var direct = func() *http.Transport {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	return transport
-}()
+// direct carries calls to peers. It has the settings net/http gives [http.DefaultTransport], which another package may
+// have replaced, but no proxy: environment proxy settings would send a peer's cluster-local address elsewhere.
+var direct = &http.Transport{
+	DialContext: (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          100,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
 
 var ErrNotBound = errors.New("not bound")
 
