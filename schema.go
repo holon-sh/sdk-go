@@ -3,6 +3,7 @@ package holon
 import (
 	"bytes"
 	"cmp"
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -86,6 +87,19 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()
 	}
+	switch {
+	case defaultForOptions.TypeSchemas[rt] != nil:
+		return nil
+	case isText(rt):
+		text := jsonschema.Schema{Type: "string", Description: schema.Description}
+		if schema.Type == "" {
+			text.Type, text.Types = "", []string{"null", "string"}
+		}
+		*schema = text
+		return nil
+	case reflect.PointerTo(rt).Implements(reflect.TypeFor[json.Marshaler]()), rt == reflect.TypeFor[json.Number]():
+		return fmt.Errorf("holon: %s: %v writes its own JSON, which its schema can't describe; use a plain type or json.RawMessage", where, rt)
+	}
 	switch rt.Kind() {
 	case reflect.Interface:
 		return fmt.Errorf("holon: %s uses untyped interface %v; name a concrete type or json.RawMessage", where, rt)
@@ -101,15 +115,22 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 			if prop == nil || !sf.IsExported() {
 				continue
 			}
-			if err := applyFieldTags(sf, prop, where+"."+name); err != nil {
+			if err := enrichType(sf.Type, prop, where+"."+name); err != nil {
 				return err
 			}
-			if err := enrichType(sf.Type, prop, where+"."+name); err != nil {
+			if err := applyFieldTags(sf, prop, where+"."+name); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func isText(rt reflect.Type) bool {
+	pointer := reflect.PointerTo(rt)
+	return rt.Kind() == reflect.String && rt != reflect.TypeFor[json.Number]() ||
+		rt == reflect.TypeFor[[]byte]() ||
+		pointer.Implements(reflect.TypeFor[encoding.TextMarshaler]()) && !pointer.Implements(reflect.TypeFor[json.Marshaler]())
 }
 
 func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where string) error {
@@ -122,9 +143,9 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 	for ft.Kind() == reflect.Pointer {
 		ft = ft.Elem()
 	}
-	isNum := (ft.Kind() >= reflect.Int && ft.Kind() <= reflect.Uint64) || ft.Kind() == reflect.Float32 || ft.Kind() == reflect.Float64
-	isStr := ft.Kind() == reflect.String || ft == reflect.TypeFor[time.Time]()
-	isSlice := (ft.Kind() == reflect.Slice || ft.Kind() == reflect.Array) && ft != reflect.TypeFor[json.RawMessage]()
+	isStr := isText(ft) || ft == reflect.TypeFor[time.Time]()
+	isNum := !isStr && ((ft.Kind() >= reflect.Int && ft.Kind() <= reflect.Uint64) || ft.Kind() == reflect.Float32 || ft.Kind() == reflect.Float64)
+	isSlice := !isStr && (ft.Kind() == reflect.Slice || ft.Kind() == reflect.Array) && ft != reflect.TypeFor[json.RawMessage]()
 
 	if n, ok, err := parseFloatTag(sf, "min", where, isNum); err != nil {
 		return err
@@ -151,6 +172,9 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 	}
 	if err := applyIntBounds(sf, "minItems", "maxItems", "slices", where, isSlice, &prop.MinItems, &prop.MaxItems); err != nil {
 		return err
+	}
+	if prop.MinItems != nil && *prop.MinItems > 0 {
+		prop.Type, prop.Types = "array", nil
 	}
 
 	if v, ok := sf.Tag.Lookup("pattern"); ok {
