@@ -6,6 +6,7 @@
 // Destructive ones a [holon.DestructiveContext]. A call to another app's tool returns an error. These calls are not
 // refused:
 //   - to a tool without MCP annotations
+//   - when the caller connects or allows the other app during the call
 //   - with a context that doesn't come from the function's own, such as context.Background()
 //   - to Go code that changes something but takes a context.Context
 package fn

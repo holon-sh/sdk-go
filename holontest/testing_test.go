@@ -19,6 +19,7 @@ import (
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/fn"
 	"github.com/holon-sh/sdk-go/holontest"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -375,7 +376,7 @@ func TestConfirmationExpires(t *testing.T) {
 
 func TestCallsToOtherApps(t *testing.T) {
 	var ran atomic.Int64
-	var unlisted atomic.Bool
+	var unlisted atomic.Int64
 	run := func() (holon.NoOutput, error) { ran.Add(1); return holon.NoOutput{}, nil }
 	peer := newApp(
 		fn.Read0("Look.", func(context.Context) (holon.NoOutput, error) { return run() }, fn.WithName("look")),
@@ -392,8 +393,8 @@ func TestCallsToOtherApps(t *testing.T) {
 	add("partial", &mcp.ToolAnnotations{IdempotentHint: true})
 	peer.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-			if method == "tools/list" && unlisted.Load() {
-				return nil, errors.New("listing is down")
+			if code := unlisted.Load(); method == "tools/list" && code != 0 {
+				return nil, &jsonrpc.Error{Code: code, Message: "not listed"}
 			}
 			return next(ctx, method, request)
 		}
@@ -435,6 +436,11 @@ func TestCallsToOtherApps(t *testing.T) {
 			t.Errorf("%s calls %s: refused %t, want %q in the logs: %s", caller, tool, refused, refusal, &logs)
 		}
 	}
+	for code, refusal := range map[int64]string{1001: "", 1002: "", jsonrpc.CodeInternalError: "stock's tools"} {
+		unlisted.Store(code)
+		calls("read", "save", refusal)
+	}
+	unlisted.Store(0)
 	for _, tool := range []string{"look", "unannotated"} {
 		calls("read", tool, "")
 		calls("ask", tool, "")
@@ -451,9 +457,6 @@ func TestCallsToOtherApps(t *testing.T) {
 		t.Errorf("a confirmed write calls wipe: %v, logs: %s", err, &logs)
 	}
 
-	unlisted.Store(true)
-	calls("read", "save", "stock's tools")
-	unlisted.Store(false)
 	add("save", &mcp.ToolAnnotations{ReadOnlyHint: true})
 	calls("read", "save", "")
 }
