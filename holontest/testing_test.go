@@ -314,9 +314,13 @@ func TestConfirmationIsBound(t *testing.T) {
 			fn.WithName(name))
 	}
 	who := holon.Principal{Issuer: "https://issuer.test", Subject: "ada", ClientID: "cli"}
-	otherIssuer, delegated := who, who
-	otherIssuer.Issuer, delegated.Actor = "https://other.test", json.RawMessage(`{"sub":"agent"}`)
-	ada := holontest.New(t, newApp(purge("purge"), purge("archive")), holontest.WithPrincipal(who), holontest.FromCaller("s1", "web"))
+	otherIssuer, otherSubject, otherClient, delegated := who, who, who, who
+	otherIssuer.Issuer, otherSubject.Subject, otherClient.ClientID = "https://other.test", "eve", "other"
+	delegated.Actor = json.RawMessage(`{"sub":"agent"}`)
+	serve := func() *holontest.Client {
+		return holontest.New(t, newApp(purge("purge"), purge("archive")), holontest.WithPrincipal(who), holontest.FromCaller("s1", "web"))
+	}
+	ada := serve()
 	const arguments = `{"id":"7","n":9007199254740993}`
 	state := raw(t, ada, &mcp.CallToolParams{Name: "purge", Arguments: json.RawMessage(arguments)}).RequestState
 	for _, tc := range []struct {
@@ -325,17 +329,25 @@ func TestConfirmationIsBound(t *testing.T) {
 		tool, arguments, state string
 	}{
 		{"another issuer", ada.With(holontest.WithPrincipal(otherIssuer)), "purge", arguments, state},
+		{"another subject", ada.With(holontest.WithPrincipal(otherSubject)), "purge", arguments, state},
+		{"another client", ada.With(holontest.WithPrincipal(otherClient)), "purge", arguments, state},
 		{"another actor", ada.With(holontest.WithPrincipal(delegated)), "purge", arguments, state},
 		{"another app", ada.With(holontest.FromCaller("s1", "other")), "purge", arguments, state},
 		{"another session", ada.With(holontest.FromCaller("s2", "web")), "purge", arguments, state},
 		{"another tool", ada, "archive", arguments, state},
-		{"another argument", ada, "purge", `{"id":"8","n":9007199254740993}`, state},
+		{"a neighboring large integer", ada, "purge", `{"id":"7","n":9007199254740992}`, state},
+		{"another instance", serve(), "purge", arguments, state},
 		{"a later expiry", ada, "purge", arguments, "9" + state},
 	} {
 		if !raw(t, tc.client, answer(tc.tool, tc.arguments, tc.state, "accept")).NeedsInput() {
 			t.Errorf("%s: ran on ada's confirmation", tc.name)
 		}
 	}
+	question = "Purge it and its backups?"
+	if !raw(t, ada, answer("purge", arguments, state, "accept")).NeedsInput() {
+		t.Error("another question: ran on the old confirmation")
+	}
+	question = "Purge it?"
 	if result := raw(t, ada, answer("purge", `{"n":9007199254740993, "id":"7"}`, state, "accept")); result.NeedsInput() || result.IsError {
 		t.Errorf("ada's own confirmation = %+v", result)
 	}
