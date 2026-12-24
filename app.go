@@ -185,7 +185,7 @@ func NewApp(cfg AppConfig) (*App, error) {
 	if cfg.Page != nil {
 		site.files = unwrapPageFS(cfg.Page)
 	} else if cfg.PageDir != "" {
-		site.files = directory(cfg.PageDir)
+		site.files = directory{root: cfg.PageDir}
 	}
 	for _, opt := range cfg.FrontendOptions {
 		opt(&site)
@@ -217,7 +217,7 @@ func NewApp(cfg AppConfig) (*App, error) {
 	if site.files != nil {
 		srv.AddResource(&mcp.Resource{URI: pageURI, Name: "Page", MIMEType: pageMIMEType},
 			func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-				page, err := fs.ReadFile(site.files, "index.html")
+				page, err := readPage(site.files)
 				if err != nil {
 					return nil, errors.New("The app's page has not been built.")
 				}
@@ -282,14 +282,29 @@ func (a *App) Serve(ctx context.Context) error {
 	return Serve(ctx, a.server, func(o *options) { o.frontend = a.frontend })
 }
 
+func readPage(files fs.FS) ([]byte, error) {
+	if page, err := fs.ReadFile(files, "mcp/index.html"); err == nil {
+		return page, nil
+	}
+	return fs.ReadFile(files, "index.html")
+}
+
+func hasPage(files fs.FS) bool {
+	for _, name := range []string{"mcp/index.html", "index.html"} {
+		if info, err := fs.Stat(files, name); err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	info, err := fs.Stat(files, "web")
+	return err == nil && info.IsDir()
+}
+
 func unwrapPageFS(files fs.FS) fs.FS {
-	if _, err := fs.Stat(files, "index.html"); err == nil {
+	if hasPage(files) {
 		return files
 	}
-	if _, err := fs.Stat(files, "dist/index.html"); err == nil {
-		if dist, err := fs.Sub(files, "dist"); err == nil {
-			return dist
-		}
+	if dist, err := fs.Sub(files, "dist"); err == nil && hasPage(dist) {
+		return dist
 	}
 	return files
 }

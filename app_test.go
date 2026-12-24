@@ -167,3 +167,63 @@ func TestPageDirIsReadWhenAsked(t *testing.T) {
 		t.Fatalf("after the build = %q, %v", page, err)
 	}
 }
+
+func TestAppServesHolonUIDistBundles(t *testing.T) {
+	embedded := holon.MustNewApp(holon.AppConfig{
+		Name: "com.example/orders", Version: "2.0.0", Description: "Customer orders",
+		Page: fstest.MapFS{
+			"dist/mcp/index.html": {Data: []byte("<h1>MCP</h1>")},
+			"dist/web/index.html": {Data: []byte("<h1>Web</h1>")},
+			"dist/web/index.md":   {Data: []byte("# Web\n")},
+			"dist/web/app.js":     {Data: []byte("boot();")},
+			"dist/sibling.txt":    {Data: []byte("outside web")},
+		},
+	})
+	origin, _ := serving(t.Context(), t, embedded.Serve)
+	if page, err := readPage(t, embedded); err != nil || page != "<h1>MCP</h1>" {
+		t.Errorf("embedded ui://page = %q, %v", page, err)
+	}
+	for path, want := range map[string]string{"/": "<h1>Web</h1>", "/app.js": "boot();"} {
+		if resp, body := fetch(t, http.MethodGet, origin+path, nil); resp.StatusCode != http.StatusOK || body != want {
+			t.Errorf("embedded GET %s = %d %q", path, resp.StatusCode, body)
+		}
+	}
+	if resp, body := fetch(t, http.MethodGet, origin+"/", http.Header{"Accept": {"text/markdown"}}); resp.StatusCode != http.StatusOK || body != "# Web\n" {
+		t.Errorf("embedded markdown twin = %d %q", resp.StatusCode, body)
+	}
+	if resp, _ := fetch(t, http.MethodGet, origin+"/sibling.txt", nil); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("embedded GET /sibling.txt = %d, want 404", resp.StatusCode)
+	}
+
+	dir := t.TempDir()
+	dist := dir + "/dist"
+	fromDir := holon.MustNewApp(holon.AppConfig{Name: "com.example/orders", Version: "2.0.0", Description: "Customer orders", PageDir: dist})
+	dirOrigin, _ := serving(t.Context(), t, fromDir.Serve)
+	if _, err := readPage(t, fromDir); err == nil || !strings.Contains(err.Error(), "The app's page has not been built.") {
+		t.Fatalf("before build ui://page = %v", err)
+	}
+	if resp, _ := fetch(t, http.MethodGet, dirOrigin+"/", nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("before build GET / = %d", resp.StatusCode)
+	}
+	writeFiles(t, dist, map[string]string{
+		"mcp/index.html": "<h1>MCP dir</h1>",
+		"web/index.html": "<h1>Web dir</h1>",
+		"web/index.md":   "# Web dir\n",
+		"web/app.js":     "dir();",
+		"sibling.txt":    "outside web",
+	})
+	if page, err := readPage(t, fromDir); err != nil || page != "<h1>MCP dir</h1>" {
+		t.Errorf("PageDir ui://page = %q, %v", page, err)
+	}
+	for path, want := range map[string]string{"/": "<h1>Web dir</h1>", "/app.js": "dir();"} {
+		if resp, body := fetch(t, http.MethodGet, dirOrigin+path, nil); resp.StatusCode != http.StatusOK || body != want {
+			t.Errorf("PageDir GET %s = %d %q", path, resp.StatusCode, body)
+		}
+	}
+	if resp, body := fetch(t, http.MethodGet, dirOrigin+"/missing", http.Header{"Accept": {"text/markdown"}}); resp.StatusCode != http.StatusNotFound || !strings.Contains(body, "[./index.md](./index.md)") {
+		t.Errorf("PageDir markdown 404 = %d %q", resp.StatusCode, body)
+	}
+	if resp, _ := fetch(t, http.MethodGet, dirOrigin+"/sibling.txt", nil); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("PageDir GET /sibling.txt = %d, want 404", resp.StatusCode)
+	}
+}
