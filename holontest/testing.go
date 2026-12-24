@@ -14,7 +14,6 @@ import (
 
 	"github.com/holon-sh/protocol/runtimecontract"
 	holon "github.com/holon-sh/sdk-go"
-	"github.com/holon-sh/sdk-go/fn"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -37,14 +36,6 @@ func WithPrincipal(principal holon.Principal) Option {
 func FromCaller(session, app string) Option {
 	return func(c *Client) { c.callerSession, c.callerApp = session, app }
 }
-
-// ToolCallError is returned when a tool completes with IsError=true.
-type ToolCallError struct {
-	Message string
-	Data    any
-}
-
-func (e *ToolCallError) Error() string { return e.Message }
 
 // Client calls an *holon.App over HTTP with the headers the Holon platform sends.
 type Client struct {
@@ -119,34 +110,15 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 	})
 }
 
-// Call invokes a typed Holon function and decodes its typed output.
-func Call[In, Out any](ctx context.Context, c *Client, tool *fn.Func[In, Out], in In) (Out, error) {
+// Call invokes a typed Holon function and decodes its typed output. A tool error is returned as a *holon.ToolError. A
+// function that asks its caller first does nothing; use CallConfirmed.
+func Call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In) (Out, error) {
 	return callInternal[In, Out](ctx, c, tool.Name(), in, nil)
 }
 
-// Call0 invokes a zero-argument typed Holon function.
-func Call0[Out any](ctx context.Context, c *Client, tool *fn.Func[holon.NoInput, Out]) (Out, error) {
-	return Call(ctx, c, tool, holon.NoInput{})
-}
-
 // CallConfirmed invokes a confirmed Holon function, asserting that it prompts with expectedQuestion before accepting.
-func CallConfirmed[In, Out any](ctx context.Context, c *Client, tool *fn.Func[In, Out], in In, expectedQuestion string) (Out, error) {
+func CallConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In, expectedQuestion string) (Out, error) {
 	return callInternal[In, Out](ctx, c, tool.Name(), in, &expectedQuestion)
-}
-
-// Call0Confirmed invokes a zero-argument confirmed Holon function, asserting expectedQuestion before accepting.
-func Call0Confirmed[Out any](ctx context.Context, c *Client, tool *fn.Func[holon.NoInput, Out], expectedQuestion string) (Out, error) {
-	return CallConfirmed(ctx, c, tool, holon.NoInput{}, expectedQuestion)
-}
-
-// CallRaw sends raw CallToolParams without automatic multi-round-trip retries.
-func CallRaw(ctx context.Context, c *Client, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	cs, err := c.RawSession(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer cs.Close()
-	return cs.CallTool(ctx, params)
 }
 
 func callInternal[In, Out any](ctx context.Context, c *Client, name string, in In, expectedQuestion *string) (Out, error) {
@@ -179,7 +151,7 @@ func callInternal[In, Out any](ctx context.Context, c *Client, name string, in I
 		if expectedQuestion != nil && seenPrompt != "" && seenPrompt != *expectedQuestion {
 			return zero, fmt.Errorf("%s asked %q, expected %q", name, seenPrompt, *expectedQuestion)
 		}
-		return zero, &ToolCallError{Message: extractText(res), Data: res.StructuredContent}
+		return zero, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
 	}
 	if expectedQuestion != nil && seenPrompt == "" {
 		return zero, fmt.Errorf("%s ran without asking expected confirmation %q", name, *expectedQuestion)

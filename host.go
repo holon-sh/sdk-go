@@ -35,6 +35,7 @@ const (
 	shutdownTimeout = 5 * time.Second
 )
 
+// Principal is the signed-in person or service that made a request.
 type Principal struct {
 	Issuer   string                     `json:"issuer"`
 	Subject  string                     `json:"subject"`
@@ -50,6 +51,8 @@ type Caller struct {
 	Session string `json:"session"`
 }
 
+// RequestContext says who made a request. Principal is nil for one that is not signed in, and Caller for one that no app
+// made.
 type RequestContext struct {
 	Principal *Principal `json:"principal"`
 	Caller    *Caller    `json:"caller"`
@@ -64,6 +67,7 @@ type requestScope struct {
 	ended     atomic.Bool
 }
 
+// Context returns who made the request a function is running for.
 func Context(ctx context.Context) RequestContext {
 	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
 		return scope.identity

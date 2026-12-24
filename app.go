@@ -11,17 +11,16 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
-	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 	"uuid"
 
-	"github.com/holon-sh/sdk-go/internal/effect"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -35,7 +34,6 @@ const (
 var (
 	serverNameRe  = regexp.MustCompile(`^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$`)
 	toolNameRe    = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
-	logSanitizer  = strings.NewReplacer("\n", `\n`, "\r", `\r`)
 	reservedNames = map[string]bool{
 		"__proto__":            true,
 		"constructor":          true,
@@ -57,72 +55,13 @@ type NoInput struct{}
 // NoOutput represents a function that returns no structured output (`output: "void"`).
 type NoOutput struct{}
 
-// Validator may be implemented by an input struct (value or pointer receiver) for cross-field validation.
+// Validator may be implemented by an input struct (value or pointer receiver) for cross-field validation. Callers see
+// its errors.
 type Validator interface {
 	Validate() error
 }
 
-// Function is implemented by typed function descriptors from package fn.
-type Function interface {
-	Name() string
-	Register(app *App) error
-}
-
-// WriteContext is the context of a running write or destructive function. Go code that takes one, such as a store's
-// method, can be called from those and not from a read function or a confirmation callback.
-type WriteContext interface {
-	context.Context
-	effect.Writer
-}
-
-// DestructiveContext is the context of a running destructive function. Go code that takes one can be called only from
-// those.
-type DestructiveContext interface {
-	WriteContext
-	effect.Destroyer
-}
-
-type (
-	callContext = context.Context
-	writer      = effect.Writer
-	destroyer   = effect.Destroyer
-)
-
-// ConfirmedWrite is the WriteContext of a function whose caller confirmed it. It carries what the confirmation callback
-// loaded.
-type ConfirmedWrite[T any] struct {
-	callContext
-	writer
-	data T
-}
-
-// Confirmed is the DestructiveContext of a function whose caller confirmed it. It carries what the confirmation callback
-// loaded.
-type Confirmed[T any] struct {
-	destroyer
-	ConfirmedWrite[T]
-}
-
-// Data returns the value loaded and authorized by the confirmation callback.
-func (c *ConfirmedWrite[T]) Data() T {
-	if c.callContext == nil {
-		panic("holon: unsealed Confirmed token")
-	}
-	return c.data
-}
-
-// Prompt pairs a confirmation question with the value loaded during confirmation.
-type Prompt[T any] struct {
-	question string
-	data     T
-}
-
-// Ask constructs a confirmation prompt carrying data to the confirmed handler via *Confirmed[T].
-func Ask[T any](question string, data T) Prompt[T] {
-	return Prompt[T]{question: question, data: data}
-}
-
-// ToolError is the only error whose message and optional Data are returned to callers.
+// ToolError is the only error of a function whose message and optional Data are returned to callers.
 // All other errors and panics are redacted behind a logged correlation UUID.
 type ToolError struct {
 	Message string
@@ -137,8 +76,11 @@ func (e *ToolError) Unwrap() error { return e.Cause }
 
 // AppConfig configures a Holon application constructed by NewApp.
 type AppConfig struct {
-	Name            string
-	Version         string
+	// Name is required, such as "com.example/orders".
+	Name string
+	// Version is required.
+	Version string
+	// Description is required, in at most 100 characters.
 	Description     string
 	Title           string
 	WebsiteURL      string
@@ -146,20 +88,22 @@ type AppConfig struct {
 	Page            fs.FS
 	PageDir         string
 	FrontendOptions []FrontendOption
-	ConfirmWithin   time.Duration
-	Functions       []Function
+	// ConfirmWithin is how long the answer to a confirmation counts, however often it is sent. It is 5 minutes if unset.
+	ConfirmWithin time.Duration
 }
 
 // App wraps an *mcp.Server with typed Holon functions, optional UI page serving, and confirmation sealing.
 type App struct {
+	// Fn declares the functions the app offers.
+	Fn            Fn
 	server        *mcp.Server
+	functions     sync.Map
 	frontend      frontendConfig
 	hmacKey       []byte
 	confirmWithin time.Duration
-	Stderr        io.Writer
 }
 
-// NewApp validates cfg, registers any UI page and typed functions, and returns the configured App.
+// NewApp validates cfg, registers any UI page, and returns the configured App.
 func NewApp(cfg AppConfig) (*App, error) {
 	if len(cfg.Name) > 200 || !serverNameRe.MatchString(cfg.Name) {
 		return nil, fmt.Errorf("holon: AppConfig.Name %q must match namespace/name and be at most 200 bytes", cfg.Name)
@@ -211,8 +155,9 @@ func NewApp(cfg AppConfig) (*App, error) {
 		frontend:      site,
 		hmacKey:       key,
 		confirmWithin: within,
-		Stderr:        os.Stderr,
 	}
+
+	app.Fn = Fn{app}
 
 	if site.files != nil {
 		srv.AddResource(&mcp.Resource{URI: pageURI, Name: "Page", MIMEType: pageMIMEType},
@@ -227,30 +172,6 @@ func NewApp(cfg AppConfig) (*App, error) {
 			})
 	}
 
-	seen := make(map[string]bool, len(cfg.Functions))
-	for _, f := range cfg.Functions {
-		if f == nil {
-			return nil, errors.New("holon: nil Function in AppConfig.Functions")
-		}
-		name := f.Name()
-		if name == "" {
-			return nil, errors.New("holon: anonymous function requires fn.WithName(...)")
-		}
-		if !toolNameRe.MatchString(name) {
-			return nil, fmt.Errorf("holon: invalid function name %q", name)
-		}
-		if reservedNames[name] {
-			return nil, fmt.Errorf("holon: function name %q is reserved", name)
-		}
-		if seen[name] {
-			return nil, fmt.Errorf("holon: duplicate function name %q", name)
-		}
-		seen[name] = true
-		if err := f.Register(app); err != nil {
-			return nil, err
-		}
-	}
-
 	return app, nil
 }
 
@@ -263,14 +184,9 @@ func MustNewApp(cfg AppConfig) *App {
 	return app
 }
 
-// Server returns the underlying *mcp.Server for direct mcp.AddTool, AddResource, and AddPrompt interop.
+// Server returns the underlying *mcp.Server for direct mcp.AddTool, AddResource, and AddPrompt interop. Callers see the
+// errors of tools added to it as they are.
 func (a *App) Server() *mcp.Server { return a.server }
-
-// HasPage reports whether the application was configured with a UI page.
-func (a *App) HasPage() bool { return a.frontend.files != nil }
-
-// PageURI returns the MCP resource URI registered for the application's UI page.
-func (a *App) PageURI() string { return pageURI }
 
 // Handler returns the HTTP handler serving /mcp, /mcp/<app>, and any configured page assets.
 func (a *App) Handler(platform bool) http.Handler {
@@ -309,37 +225,41 @@ func unwrapPageFS(files fs.FS) fs.FS {
 	return files
 }
 
-// ErrorResult builds a tool error CallToolResult carrying msg and optional structured data.
-func ErrorResult(msg string, data any) *mcp.CallToolResult {
+func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				result, err = failure(ctx, tool, fmt.Errorf("panic: %v", r)), nil
+			}
+		}()
+		if len(req.Params.Arguments) == 0 {
+			req.Params.Arguments = json.RawMessage("{}")
+		}
+		if result, err = run(ctx, req); err != nil {
+			result = failure(ctx, tool, err)
+		}
+		return result, nil
+	}
+}
+
+func failure(ctx context.Context, tool string, err error) *mcp.CallToolResult {
+	shown, ok := errors.AsType[*ToolError](err)
+	switch {
+	case ok && shown.Cause != nil:
+		slog.WarnContext(ctx, tool+" refused", "message", shown.Message, "cause", fmt.Sprintf("%.4096v", shown.Cause))
+	case ok:
+	case ctx.Err() != nil:
+		shown = &ToolError{Message: tool + " was cancelled."}
+	default:
+		ref := uuid.New()
+		slog.ErrorContext(ctx, tool+" failed", "reference", ref, "cause", fmt.Sprintf("%.4096v", err))
+		shown = &ToolError{Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref)}
+	}
 	return &mcp.CallToolResult{
 		IsError:           true,
-		Content:           []mcp.Content{&mcp.TextContent{Text: msg}},
-		StructuredContent: data,
+		Content:           []mcp.Content{&mcp.TextContent{Text: shown.Message}},
+		StructuredContent: shown.Data,
 	}
-}
-
-// HandleError converts an error returned by a tool or confirmation callback into a safe CallToolResult.
-// ToolError messages pass through; all other errors are logged under a correlation UUID and redacted.
-func (a *App) HandleError(ctx context.Context, tool string, err error) *mcp.CallToolResult {
-	if te, ok := errors.AsType[*ToolError](err); ok {
-		if te.Cause != nil {
-			fmt.Fprintf(a.Stderr, "%s refused: %s\n  cause: %s\n", tool, sanitizeLogLine(te.Message), sanitizeLogLine(te.Cause.Error()))
-		}
-		return ErrorResult(te.Message, te.Data)
-	}
-	if ctx.Err() != nil {
-		return ErrorResult(fmt.Sprintf("%s was cancelled.", tool), nil)
-	}
-	ref := uuid.New()
-	fmt.Fprintf(a.Stderr, "%s failed (%s)\n  %s\n", tool, ref, sanitizeLogLine(err.Error()))
-	return ErrorResult(fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref), nil)
-}
-
-func sanitizeLogLine(s string) string {
-	if len(s) > 4096 {
-		s = s[:4096]
-	}
-	return logSanitizer.Replace(s)
 }
 
 func (a *App) confirmSeal(ctx context.Context, until int64, tool, question string, args json.RawMessage) (string, error) {
@@ -362,37 +282,26 @@ func (a *App) confirmSeal(ctx context.Context, until int64, tool, question strin
 	return fmt.Sprintf("%d.%s", until, base64.RawURLEncoding.EncodeToString(mac.Sum(nil))), nil
 }
 
-// RunConfirmed verifies confirmation for req against prompt and invokes run with a sealed *Confirmed[T]
-// only after the client confirms the exact tool, raw wire arguments, question, principal, app, and session.
-func RunConfirmed[T any](
-	app *App,
-	ctx context.Context,
-	tool string,
-	req *mcp.CallToolRequest,
-	prompt Prompt[T],
-	run func(*Confirmed[T]) (*mcp.CallToolResult, error),
-) (*mcp.CallToolResult, error) {
-	question := strings.TrimSpace(prompt.question)
+func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question string) (*mcp.CallToolResult, error) {
+	tool := req.Params.Name
+	question = strings.TrimSpace(question)
 	if question == "" {
-		return app.HandleError(ctx, tool, fmt.Errorf("holon: %s confirm returned empty question", tool)), nil
+		return nil, fmt.Errorf("holon: %s confirm returned empty question", tool)
 	}
 	now := time.Now()
-	state, err := app.confirmSeal(ctx, now.Add(app.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments)
+	state, err := a.confirmSeal(ctx, now.Add(a.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments)
 	if err != nil {
-		return app.HandleError(ctx, tool, err), nil
+		return nil, err
 	}
 	if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil {
 		var until int64
 		fmt.Sscanf(req.Params.RequestState, "%d.", &until)
-		asked, _ := app.confirmSeal(ctx, until, tool, question, req.Params.Arguments)
+		asked, _ := a.confirmSeal(ctx, until, tool, question, req.Params.Arguments)
 		if until >= now.UnixMilli() && hmac.Equal([]byte(req.Params.RequestState), []byte(asked)) {
 			if answer.Action != "accept" {
-				return ErrorResult(fmt.Sprintf("%s was not confirmed, so it did nothing.", tool), nil), nil
+				return nil, &ToolError{Message: tool + " was not confirmed, so it did nothing."}
 			}
-			if ctx.Err() != nil {
-				return ErrorResult(fmt.Sprintf("%s was cancelled.", tool), nil), nil
-			}
-			return run(&Confirmed[T]{ConfirmedWrite: ConfirmedWrite[T]{callContext: ctx, data: prompt.data}})
+			return nil, ctx.Err()
 		}
 	}
 	return &mcp.CallToolResult{

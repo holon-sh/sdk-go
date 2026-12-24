@@ -1,4 +1,4 @@
-package fn
+package holon
 
 import (
 	"bytes"
@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	holon "github.com/holon-sh/sdk-go"
 	strictschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -36,7 +35,7 @@ var (
 func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, error) {
 	where := toolName + " input"
 	var schema any = noInputSchemaJSON
-	if reflect.TypeFor[In]() != reflect.TypeFor[holon.NoInput]() {
+	if reflect.TypeFor[In]() != reflect.TypeFor[NoInput]() {
 		derived, err := buildStructSchema[In](where)
 		if err != nil {
 			return nil, nil, err
@@ -56,7 +55,7 @@ func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, err
 
 func outputSchema[Out any](toolName string) (kind string, schema any, err error) {
 	switch reflect.TypeFor[Out]() {
-	case reflect.TypeFor[holon.NoOutput]():
+	case reflect.TypeFor[NoOutput]():
 		return "void", nil, nil
 	case reflect.TypeFor[string]():
 		return "text", nil, nil
@@ -86,9 +85,6 @@ func buildStructSchema[T any](where string) (*jsonschema.Schema, error) {
 func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error {
 	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()
-	}
-	if rt == reflect.TypeFor[json.RawMessage]() || rt == reflect.TypeFor[time.Time]() {
-		return nil
 	}
 	switch rt.Kind() {
 	case reflect.Interface:
