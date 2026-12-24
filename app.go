@@ -1,7 +1,6 @@
 package holon
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/hmac"
@@ -17,10 +16,10 @@ import (
 	"net/http"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
 	"github.com/holon-sh/sdk-go/internal/effect"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -30,8 +29,6 @@ const (
 	uiExtension          = "io.modelcontextprotocol/ui"
 	pageURI              = "ui://page"
 	pageMIMEType         = "text/html;profile=mcp-app"
-	confirmMetaKey       = "sh.holon/confirm"
-	confirmSealPrefix    = "holon-confirm."
 	defaultConfirmWithin = 5 * time.Minute
 )
 
@@ -86,47 +83,33 @@ type DestructiveContext interface {
 }
 
 type (
-	mayWrite   = effect.MayWrite
-	mayDestroy = effect.MayDestroy
+	callContext = context.Context
+	mayWrite    = effect.MayWrite
+	mayDestroy  = effect.MayDestroy
 )
 
 // ConfirmedWrite is the WriteContext of a function whose caller confirmed it. It carries what the confirmation callback
 // loaded.
 type ConfirmedWrite[T any] struct {
+	callContext
 	mayWrite
-	ctx    context.Context
-	sealed bool
-	data   T
+	data T
 }
 
 // Confirmed is the DestructiveContext of a function whose caller confirmed it. It carries what the confirmation callback
 // loaded.
 type Confirmed[T any] struct {
-	ConfirmedWrite[T]
 	mayDestroy
+	ConfirmedWrite[T]
 }
-
-var _ DestructiveContext = (*Confirmed[struct{}])(nil)
-
-func (c *ConfirmedWrite[T]) mustValid() {
-	if c == nil || !c.sealed || c.ctx == nil {
-		panic("holon: unsealed Confirmed token")
-	}
-}
-
-func (c *ConfirmedWrite[T]) Deadline() (time.Time, bool) { c.mustValid(); return c.ctx.Deadline() }
-func (c *ConfirmedWrite[T]) Done() <-chan struct{}       { c.mustValid(); return c.ctx.Done() }
-func (c *ConfirmedWrite[T]) Err() error                  { c.mustValid(); return c.ctx.Err() }
-func (c *ConfirmedWrite[T]) Value(key any) any           { c.mustValid(); return c.ctx.Value(key) }
 
 // Data returns the value loaded and authorized by the confirmation callback.
-func (c *ConfirmedWrite[T]) Data() T { c.mustValid(); return c.data }
-
-// Principal returns a defensive copy of the authenticated principal for the confirmed call.
-func (c *ConfirmedWrite[T]) Principal() *Principal { c.mustValid(); return Context(c.ctx).Principal }
-
-// Caller returns a defensive copy of the calling app and session for the confirmed call.
-func (c *ConfirmedWrite[T]) Caller() *Caller { c.mustValid(); return Context(c.ctx).Caller }
+func (c *ConfirmedWrite[T]) Data() T {
+	if c.callContext == nil {
+		panic("holon: unsealed Confirmed token")
+	}
+	return c.data
+}
 
 // Prompt pairs a confirmation question with the value loaded during confirmation.
 type Prompt[T any] struct {
@@ -139,41 +122,18 @@ func Ask[T any](question string, data T) Prompt[T] {
 	return Prompt[T]{question: question, data: data}
 }
 
-func (p Prompt[T]) Question() string { return p.question }
-func (p Prompt[T]) Data() T          { return p.data }
-
 // ToolError is the only error whose message and optional Data are returned to callers.
 // All other errors and panics are redacted behind a logged correlation UUID.
 type ToolError struct {
 	Message string
-	Data    any
-	Cause   error
+	// Data is returned to callers with the message.
+	Data any
+	// Cause is written to the app's logs and never returned to callers.
+	Cause error
 }
 
 func (e *ToolError) Error() string { return e.Message }
 func (e *ToolError) Unwrap() error { return e.Cause }
-
-// ToolErrorOption configures a ToolError.
-type ToolErrorOption func(*ToolError)
-
-// WithErrorData attaches structured error data returned in the tool error result.
-func WithErrorData(data any) ToolErrorOption {
-	return func(e *ToolError) { e.Data = data }
-}
-
-// WithCause records an internal cause logged to the app's Stderr without exposing it to callers.
-func WithCause(err error) ToolErrorOption {
-	return func(e *ToolError) { e.Cause = err }
-}
-
-// NewToolError constructs a caller-visible ToolError.
-func NewToolError(message string, opts ...ToolErrorOption) *ToolError {
-	e := &ToolError{Message: message}
-	for _, opt := range opts {
-		opt(e)
-	}
-	return e
-}
 
 // AppConfig configures a Holon application constructed by NewApp.
 type AppConfig struct {
@@ -207,7 +167,7 @@ func NewApp(cfg AppConfig) (*App, error) {
 	if strings.TrimSpace(cfg.Version) == "" {
 		return nil, errors.New("holon: AppConfig.Version must be non-empty")
 	}
-	if n := utf8.RuneCountInString(cfg.Description); strings.TrimSpace(cfg.Description) == "" || n < 1 || n > 100 {
+	if n := utf8.RuneCountInString(cfg.Description); strings.TrimSpace(cfg.Description) == "" || n > 100 {
 		return nil, errors.New("holon: AppConfig.Description must be 1 to 100 runes")
 	}
 	if cfg.Page != nil && cfg.PageDir != "" {
@@ -219,22 +179,20 @@ func NewApp(cfg AppConfig) (*App, error) {
 	}
 
 	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		return nil, err
-	}
+	rand.Read(key)
 
-	fe := frontendConfig{dir: cfg.PageDir}
+	var site frontendConfig
 	if cfg.Page != nil {
-		fe.fsys = unwrapPageFS(cfg.Page)
+		site.files = unwrapPageFS(cfg.Page)
+	} else if cfg.PageDir != "" {
+		site.files = directory(cfg.PageDir)
 	}
 	for _, opt := range cfg.FrontendOptions {
-		if opt != nil {
-			opt(&fe)
-		}
+		opt(&site)
 	}
 
 	serverOpts := &mcp.ServerOptions{Instructions: cfg.Instructions}
-	if fe.enabled() {
+	if site.files != nil {
 		caps := &mcp.ServerCapabilities{}
 		caps.AddExtension(uiExtension, nil)
 		serverOpts.Capabilities = caps
@@ -250,29 +208,21 @@ func NewApp(cfg AppConfig) (*App, error) {
 
 	app := &App{
 		server:        srv,
-		frontend:      fe,
+		frontend:      site,
 		hmacKey:       key,
 		confirmWithin: within,
 		Stderr:        os.Stderr,
 	}
 
-	if fe.enabled() {
+	if site.files != nil {
 		srv.AddResource(&mcp.Resource{URI: pageURI, Name: "Page", MIMEType: pageMIMEType},
-			func(_ context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-				var (
-					data []byte
-					err  = fs.ErrNotExist
-				)
-				app.frontend.withFS(func(fsys fs.FS) {
-					if fsys != nil {
-						data, err = fs.ReadFile(fsys, "index.html")
-					}
-				})
+			func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+				page, err := fs.ReadFile(site.files, "index.html")
 				if err != nil {
 					return nil, errors.New("The app's page has not been built.")
 				}
 				return &mcp.ReadResourceResult{
-					Contents: []*mcp.ResourceContents{{URI: pageURI, MIMEType: pageMIMEType, Text: string(data)}},
+					Contents: []*mcp.ResourceContents{{URI: pageURI, MIMEType: pageMIMEType, Text: string(page)}},
 				}, nil
 			})
 	}
@@ -317,7 +267,7 @@ func MustNewApp(cfg AppConfig) *App {
 func (a *App) Server() *mcp.Server { return a.server }
 
 // HasPage reports whether the application was configured with a UI page.
-func (a *App) HasPage() bool { return a.frontend.enabled() }
+func (a *App) HasPage() bool { return a.frontend.files != nil }
 
 // PageURI returns the MCP resource URI registered for the application's UI page.
 func (a *App) PageURI() string { return pageURI }
@@ -329,19 +279,19 @@ func (a *App) Handler(platform bool) http.Handler {
 
 // Serve serves the application over HTTP until ctx ends or SIGTERM is received.
 func (a *App) Serve(ctx context.Context) error {
-	return Serve(ctx, a.server, withFrontendConfig(a.frontend))
+	return Serve(ctx, a.server, func(o *options) { o.frontend = a.frontend })
 }
 
-func unwrapPageFS(fsys fs.FS) fs.FS {
-	if info, err := fs.Stat(fsys, "index.html"); err == nil && info.Mode().IsRegular() {
-		return fsys
+func unwrapPageFS(files fs.FS) fs.FS {
+	if _, err := fs.Stat(files, "index.html"); err == nil {
+		return files
 	}
-	if info, err := fs.Stat(fsys, "dist/index.html"); err == nil && info.Mode().IsRegular() {
-		if sub, err := fs.Sub(fsys, "dist"); err == nil {
-			return sub
+	if _, err := fs.Stat(files, "dist/index.html"); err == nil {
+		if dist, err := fs.Sub(files, "dist"); err == nil {
+			return dist
 		}
 	}
-	return fsys
+	return files
 }
 
 // ErrorResult builds a tool error CallToolResult carrying msg and optional structured data.
@@ -356,18 +306,17 @@ func ErrorResult(msg string, data any) *mcp.CallToolResult {
 // HandleError converts an error returned by a tool or confirmation callback into a safe CallToolResult.
 // ToolError messages pass through; all other errors are logged under a correlation UUID and redacted.
 func (a *App) HandleError(ctx context.Context, tool string, err error) *mcp.CallToolResult {
-	out := cmp.Or(a.Stderr, io.Writer(os.Stderr))
 	if te, ok := errors.AsType[*ToolError](err); ok {
 		if te.Cause != nil {
-			fmt.Fprintf(out, "%s refused: %s\n  cause: %s\n", tool, sanitizeLogLine(te.Message), sanitizeLogLine(te.Cause.Error()))
+			fmt.Fprintf(a.Stderr, "%s refused: %s\n  cause: %s\n", tool, sanitizeLogLine(te.Message), sanitizeLogLine(te.Cause.Error()))
 		}
 		return ErrorResult(te.Message, te.Data)
 	}
 	if ctx.Err() != nil {
 		return ErrorResult(fmt.Sprintf("%s was cancelled.", tool), nil)
 	}
-	ref := randomUUID()
-	fmt.Fprintf(out, "%s failed (%s)\n  %s\n", tool, ref, sanitizeLogLine(err.Error()))
+	ref := uuid.New()
+	fmt.Fprintf(a.Stderr, "%s failed (%s)\n  %s\n", tool, ref, sanitizeLogLine(err.Error()))
 	return ErrorResult(fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref), nil)
 }
 
@@ -378,115 +327,24 @@ func sanitizeLogLine(s string) string {
 	return logSanitizer.Replace(s)
 }
 
-func randomUUID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
-type confirmBinding struct {
-	Tool     string `json:"t"`
-	ArgsHash string `json:"a"`
-	QHash    string `json:"q"`
-	WhoHash  string `json:"w"`
-}
-
-type sealedConfirmPayload struct {
-	confirmBinding
-	UntilMs int64 `json:"u"`
-}
-
-func sha256B64(b []byte) string {
-	sum := sha256.Sum256(b)
-	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
-// canonicalJSON canonicalizes raw JSON per [RFC 8785] (JCS) while preserving raw integer representation.
-//
-// [RFC 8785]: https://www.rfc-editor.org/rfc/rfc8785.html
-func canonicalJSON(raw json.RawMessage) ([]byte, error) {
-	v := jsontext.Value(bytes.TrimSpace(raw))
-	if len(v) == 0 {
-		return []byte("{}"), nil
-	}
-	v = slices.Clone(v)
-	if err := v.Canonicalize(jsontext.CanonicalizeRawInts(false)); err != nil {
-		return nil, err
-	}
-	return v, nil
-}
-
-func whoDigest(ctx context.Context) string {
-	rc := Context(ctx)
-	var tuple [6]string
-	if rc.Principal != nil {
-		tuple[0], tuple[1], tuple[2] = rc.Principal.Issuer, rc.Principal.Subject, rc.Principal.ClientID
-		if len(bytes.TrimSpace(rc.Principal.Actor)) > 0 {
-			if canon, err := canonicalJSON(rc.Principal.Actor); err == nil {
-				tuple[3] = string(canon)
-			} else {
-				tuple[3] = string(rc.Principal.Actor)
-			}
-		}
-	}
-	if rc.Caller != nil {
-		tuple[4], tuple[5] = rc.Caller.App, rc.Caller.Session
-	}
-	b, _ := json.Marshal(tuple)
-	return sha256B64(b)
-}
-
-func (a *App) signSeal(enc string) string {
-	mac := hmac.New(sha256.New, a.hmacKey)
-	mac.Write([]byte(enc))
-	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-}
-
-func (a *App) mintConfirmSeal(p sealedConfirmPayload) string {
-	body, _ := json.Marshal(p)
-	enc := base64.RawURLEncoding.EncodeToString(body)
-	return confirmSealPrefix + enc + "." + a.signSeal(enc)
-}
-
-func (a *App) verifyConfirmSeal(token string) (sealedConfirmPayload, bool) {
-	rest, ok := strings.CutPrefix(token, confirmSealPrefix)
-	if !ok {
-		return sealedConfirmPayload{}, false
-	}
-	enc, sig, ok := strings.Cut(rest, ".")
-	if !ok || enc == "" || !hmac.Equal([]byte(sig), []byte(a.signSeal(enc))) {
-		return sealedConfirmPayload{}, false
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(enc)
+func (a *App) confirmSeal(ctx context.Context, until int64, tool, question string, args json.RawMessage) (string, error) {
+	who := Context(ctx)
+	principal, caller := cmp.Or(who.Principal, &Principal{}), cmp.Or(who.Caller, &Caller{})
+	bound, err := json.Marshal([]any{
+		until, tool, question, args,
+		principal.Issuer, principal.Subject, principal.ClientID, principal.Actor, caller.App, caller.Session,
+	})
 	if err != nil {
-		return sealedConfirmPayload{}, false
+		return "", err
 	}
-	var p sealedConfirmPayload
-	return p, json.Unmarshal(raw, &p) == nil
-}
-
-func extractConfirmResponse(req *mcp.CallToolRequest) (token, action string, ok bool) {
-	if req == nil || req.Params == nil {
-		return "", "", false
+	// https://www.rfc-editor.org/rfc/rfc8785.html
+	canonical := jsontext.Value(bound)
+	if err := canonical.Canonicalize(jsontext.CanonicalizeRawInts(false)); err != nil {
+		return "", err
 	}
-	p := req.Params
-	if p.RequestState != "" {
-		if resp, ok := p.InputResponses["confirm"].(*mcp.ElicitResult); ok && resp != nil {
-			return p.RequestState, resp.Action, true
-		}
-	}
-	if m, ok := p.Meta[confirmMetaKey].(map[string]any); ok {
-		tok, _ := m["token"].(string)
-		if tok == "" {
-			tok, _ = m["requestState"].(string)
-		}
-		if act, _ := m["action"].(string); tok != "" && act != "" {
-			return tok, act, true
-		}
-	}
-	return "", "", false
+	mac := hmac.New(sha256.New, a.hmacKey)
+	mac.Write(canonical)
+	return fmt.Sprintf("%d.%s", until, base64.RawURLEncoding.EncodeToString(mac.Sum(nil))), nil
 }
 
 // RunConfirmed verifies confirmation for req against prompt and invokes run with a sealed *Confirmed[T]
@@ -499,48 +357,34 @@ func RunConfirmed[T any](
 	prompt Prompt[T],
 	run func(*Confirmed[T]) (*mcp.CallToolResult, error),
 ) (*mcp.CallToolResult, error) {
-	q := strings.TrimSpace(prompt.Question())
-	if q == "" {
+	question := strings.TrimSpace(prompt.question)
+	if question == "" {
 		return app.HandleError(ctx, tool, fmt.Errorf("holon: %s confirm returned empty question", tool)), nil
 	}
-	var rawArgs json.RawMessage
-	if req != nil && req.Params != nil {
-		rawArgs = req.Params.Arguments
-	}
-	canonArgs, err := canonicalJSON(rawArgs)
+	now := time.Now()
+	state, err := app.confirmSeal(ctx, now.Add(app.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments)
 	if err != nil {
 		return app.HandleError(ctx, tool, err), nil
 	}
-	binding := confirmBinding{
-		Tool:     tool,
-		ArgsHash: sha256B64(canonArgs),
-		QHash:    sha256B64([]byte(q)),
-		WhoHash:  whoDigest(ctx),
-	}
-	now := time.Now().UnixMilli()
-
-	if tok, action, hasResp := extractConfirmResponse(req); hasResp {
-		if sealed, valid := app.verifyConfirmSeal(tok); valid && sealed.UntilMs >= now && sealed.confirmBinding == binding {
-			if action != "accept" {
+	if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil {
+		var until int64
+		fmt.Sscanf(req.Params.RequestState, "%d.", &until)
+		asked, _ := app.confirmSeal(ctx, until, tool, question, req.Params.Arguments)
+		if until >= now.UnixMilli() && hmac.Equal([]byte(req.Params.RequestState), []byte(asked)) {
+			if answer.Action != "accept" {
 				return ErrorResult(fmt.Sprintf("%s was not confirmed, so it did nothing.", tool), nil), nil
 			}
 			if ctx.Err() != nil {
 				return ErrorResult(fmt.Sprintf("%s was cancelled.", tool), nil), nil
 			}
-			return run(&Confirmed[T]{ConfirmedWrite: ConfirmedWrite[T]{ctx: ctx, sealed: true, data: prompt.Data()}})
+			return run(&Confirmed[T]{ConfirmedWrite: ConfirmedWrite[T]{callContext: ctx, data: prompt.data}})
 		}
 	}
-
-	state := app.mintConfirmSeal(sealedConfirmPayload{
-		confirmBinding: binding,
-		UntilMs:        now + app.confirmWithin.Milliseconds(),
-	})
 	return &mcp.CallToolResult{
-		Meta: mcp.Meta{confirmMetaKey: map[string]any{"token": state, "question": q}},
 		InputRequests: mcp.InputRequestMap{
 			"confirm": &mcp.ElicitParams{
 				Mode:            "form",
-				Message:         q,
+				Message:         question,
 				RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 			},
 		},

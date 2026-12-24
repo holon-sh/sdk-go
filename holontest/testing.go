@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -19,48 +18,24 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const (
-	defaultTestIssuer = "https://issuer.test"
-	unsignedJWTHeader = "eyJhbGciOiJub25lIn0" // {"alg":"none"}
-)
+const unsignedJWTHeader = "eyJhbGciOiJub25lIn0" // {"alg":"none"}
 
 // Option configures a test Client.
 type Option func(*Client)
 
-// As configures the test client with a synthetic principal for subject.
+// As makes calls as subject, or anonymously when it is empty.
 func As(subject string) Option {
-	return func(c *Client) {
-		if subject == "" {
-			c.principal = nil
-			return
-		}
-		c.principal = &holon.Principal{
-			Issuer:   defaultTestIssuer,
-			Subject:  subject,
-			ClientID: "holon-testing",
-		}
-	}
+	return WithPrincipal(holon.Principal{Subject: subject})
 }
 
-// WithPrincipal configures the test client with a full Principal identity.
-func WithPrincipal(p holon.Principal) Option {
-	return func(c *Client) {
-		if p.Subject == "" && p.Issuer == "" {
-			c.principal = nil
-			return
-		}
-		cp := clonePrincipal(&p)
-		cp.Issuer = cmp.Or(cp.Issuer, defaultTestIssuer)
-		c.principal = cp
-	}
+// WithPrincipal makes calls as principal, or anonymously when it has no Subject.
+func WithPrincipal(principal holon.Principal) Option {
+	return func(c *Client) { c.principal = principal }
 }
 
 // FromCaller configures the X-Holon-Caller session and app headers.
 func FromCaller(session, app string) Option {
-	return func(c *Client) {
-		c.callerSession = session
-		c.callerApp = app
-	}
+	return func(c *Client) { c.callerSession, c.callerApp = session, app }
 }
 
 // ToolCallError is returned when a tool completes with IsError=true.
@@ -71,96 +46,38 @@ type ToolCallError struct {
 
 func (e *ToolCallError) Error() string { return e.Message }
 
-// Client invokes an *holon.App over a real local HTTP server using platform headers.
+// Client calls an *holon.App over HTTP with the headers the Holon platform sends.
 type Client struct {
-	endpoint      string
-	baseTransport http.RoundTripper
-	principal     *holon.Principal
+	app           http.RoundTripper
+	principal     holon.Principal
 	callerSession string
 	callerApp     string
 }
 
-// New starts an httptest.Server backed by app.Handler(true) and registers teardown on t.Cleanup.
+// New serves app until the test ends and returns a client of it.
 func New(t testing.TB, app *holon.App, opts ...Option) *Client {
 	t.Helper()
-	srv := httptest.NewServer(app.Handler(true))
-	t.Cleanup(srv.Close)
-	return (&Client{
-		endpoint:      srv.URL + "/mcp",
-		baseTransport: srv.Client().Transport,
-	}).with(opts...)
+	return (&Client{app: httptest.NewTestServer(t, app.Handler(true)).Client().Transport}).With(opts...)
 }
 
-// As returns a derived Client for subject while preserving the parent Client's Caller unless overridden by opts.
-func (c *Client) As(subject string, opts ...Option) *Client {
-	return c.with(append([]Option{As(subject)}, opts...)...)
-}
-
-// WithPrincipal returns a derived Client with principal p while preserving Caller unless overridden by opts.
-func (c *Client) WithPrincipal(p holon.Principal, opts ...Option) *Client {
-	return c.with(append([]Option{WithPrincipal(p)}, opts...)...)
-}
-
-// Anonymous returns a derived Client with no Principal while preserving Caller unless overridden by opts.
-func (c *Client) Anonymous(opts ...Option) *Client {
-	return c.with(append([]Option{As("")}, opts...)...)
-}
-
-// WithCaller returns a derived Client with an updated X-Holon-Caller session and app.
-func (c *Client) WithCaller(session, app string) *Client {
-	return c.with(FromCaller(session, app))
-}
-
-func (c *Client) with(opts ...Option) *Client {
-	cp := *c
-	cp.principal = clonePrincipal(c.principal)
+// With returns a copy of the client with opts applied.
+func (c *Client) With(opts ...Option) *Client {
+	derived := *c
 	for _, opt := range opts {
-		if opt != nil {
-			opt(&cp)
-		}
+		opt(&derived)
 	}
-	return &cp
+	return &derived
 }
 
-func clonePrincipal(p *holon.Principal) *holon.Principal {
-	if p == nil {
-		return nil
-	}
-	cp := *p
-	cp.Scopes = slices.Clone(p.Scopes)
-	if p.Claims != nil {
-		cp.Claims = make(map[string]json.RawMessage, len(p.Claims))
-		for k, v := range p.Claims {
-			cp.Claims[k] = slices.Clone(v)
-		}
-	}
-	cp.Actor = slices.Clone(p.Actor)
-	return &cp
-}
+type transport Client
 
-// Endpoint returns the test server's /mcp URL.
-func (c *Client) Endpoint() string { return c.endpoint }
-
-// HTTPClient returns an *http.Client that injects this Client's platform headers on every request.
-func (c *Client) HTTPClient() *http.Client {
-	return &http.Client{Transport: headerTransport{
-		base:   cmp.Or(c.baseTransport, http.DefaultTransport),
-		client: c,
-	}}
-}
-
-type headerTransport struct {
-	base   http.RoundTripper
-	client *Client
-}
-
-func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
-	if p := t.client.principal; p != nil && p.Subject != "" {
+	if p := c.principal; p.Subject != "" {
 		principal := map[string]any{
-			"iss":       p.Issuer,
+			"iss":       cmp.Or(p.Issuer, "https://issuer.test"),
 			"sub":       p.Subject,
-			"client_id": p.ClientID,
+			"client_id": cmp.Or(p.ClientID, "holon-testing"),
 			"scope":     strings.Join(p.Scopes, " "),
 		}
 		if len(p.Claims) > 0 {
@@ -176,17 +93,17 @@ func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		body := base64.RawURLEncoding.EncodeToString(payload)
 		r.Header.Set(runtimecontract.ContextHeader, unsignedJWTHeader+"."+body+".test")
 	}
-	if t.client.callerSession != "" && t.client.callerApp != "" {
-		r.Header.Set(runtimecontract.CallerHeader, t.client.callerSession+"/"+t.client.callerApp)
+	if c.callerSession != "" && c.callerApp != "" {
+		r.Header.Set(runtimecontract.CallerHeader, c.callerSession+"/"+c.callerApp)
 	}
-	return t.base.RoundTrip(r)
+	return c.app.RoundTrip(r)
 }
 
 func (c *Client) connect(ctx context.Context, opts *mcp.ClientOptions) (*mcp.ClientSession, error) {
 	mc := mcp.NewClient(&mcp.Implementation{Name: "holon-testing", Version: "0.1.0"}, opts)
 	return mc.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:             c.endpoint,
-		HTTPClient:           c.HTTPClient(),
+		Endpoint:             "http://app.test/mcp",
+		HTTPClient:           &http.Client{Transport: (*transport)(c)},
 		DisableStandaloneSSE: true,
 		MaxRetries:           -1,
 	}, nil)
@@ -273,7 +190,7 @@ func callInternal[In, Out any](ctx context.Context, c *Client, name string, in I
 func decodeOutput[Out any](res *mcp.CallToolResult) (Out, error) {
 	var zero Out
 	switch reflect.TypeFor[Out]() {
-	case reflect.TypeFor[holon.NoOutput](), reflect.TypeFor[struct{}]():
+	case reflect.TypeFor[holon.NoOutput]():
 		return zero, nil
 	case reflect.TypeFor[string]():
 		return any(extractText(res)).(Out), nil
@@ -292,5 +209,5 @@ func extractText(res *mcp.CallToolResult) string {
 			return tc.Text
 		}
 	}
-	return "tool failed"
+	return ""
 }

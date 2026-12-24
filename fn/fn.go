@@ -11,17 +11,14 @@
 package fn
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 	"unicode"
 
@@ -97,32 +94,23 @@ func WithName(name string) Option { return universalOpt(func(c *config) { c.name
 // WithTitle sets the human-readable tool title.
 func WithTitle(title string) Option { return universalOpt(func(c *config) { c.title = title }) }
 
-// WithPage binds the tool to the application's ui://page MCP App view.
-func WithPage() Option { return universalOpt(func(c *config) { c.page = true }) }
-
-// WithPageVisibility binds the tool to ui://page and sets MCP App UI visibility (such as "model" or "app").
-func WithPageVisibility(vis ...string) Option {
-	return universalOpt(func(c *config) {
-		c.page = true
-		c.pageVisibility = slices.Clone(vis)
-	})
+// WithPage binds the tool to the application's ui://page MCP App view. Naming "model" or "app" limits which of them can
+// call the tool.
+func WithPage(visibility ...string) Option {
+	return universalOpt(func(c *config) { c.page, c.pageVisibility = true, visibility })
 }
 
 // WithContent formats the text content returned alongside a tool's structured result.
 func WithContent[Out any](format func(Out) string) Option {
 	return universalOpt(func(c *config) {
 		c.contentType = reflect.TypeFor[Out]()
-		if format == nil {
-			c.contentFn = nil
-			return
-		}
 		c.contentFn = func(v any) string { return format(v.(Out)) }
 	})
 }
 
 // WithMeta attaches custom key-value pairs to mcp.Tool.Meta alongside Holon metadata.
 func WithMeta(meta map[string]any) Option {
-	return universalOpt(func(c *config) { c.meta = maps.Clone(meta) })
+	return universalOpt(func(c *config) { c.meta = meta })
 }
 
 // WithIdempotent marks a Write or Destructive function as idempotent. It cannot be passed to Read or Read0.
@@ -133,9 +121,7 @@ func WithIdempotent() MutatingOption {
 func applyOpts[O option](opts []O) config {
 	var cfg config
 	for _, o := range opts {
-		if any(o) != nil {
-			o.apply(&cfg)
-		}
+		o.apply(&cfg)
 	}
 	return cfg
 }
@@ -145,6 +131,33 @@ func wrap0[C, Out any](f func(C) (Out, error)) func(C, holon.NoInput) (Out, erro
 		return nil
 	}
 	return func(ctx C, _ holon.NoInput) (Out, error) { return f(ctx) }
+}
+
+type writing struct {
+	context.Context
+	effect.MayWrite
+}
+
+type destroying struct {
+	writing
+	effect.MayDestroy
+}
+
+func asWrite(ctx context.Context) holon.WriteContext { return writing{Context: ctx} }
+
+func asDestructive(ctx context.Context) holon.DestructiveContext {
+	return destroying{writing: writing{Context: ctx}}
+}
+
+func asConfirmedWrite[T any](confirmed *holon.Confirmed[T]) *holon.ConfirmedWrite[T] {
+	return &confirmed.ConfirmedWrite
+}
+
+func taking[From, To, In, Out any](as func(From) To, f func(To, In) (Out, error)) func(From, In) (Out, error) {
+	if f == nil {
+		return nil
+	}
+	return func(ctx From, in In) (Out, error) { return f(as(ctx), in) }
 }
 
 // Func is a typed Holon function descriptor implementing holon.Function while preserving [In, Out] for holontest.
@@ -160,19 +173,19 @@ func (f *Func[In, Out]) Name() string { return f.name }
 func (f *Func[In, Out]) Register(app *holon.App) error { return f.register(app) }
 
 func Read[In, Out any](desc string, f func(context.Context, In) (Out, error), opts ...ReadOption) *Func[In, Out] {
-	return buildPlain(effect.Read, desc, f, asRead, f, applyOpts(opts))
+	return buildPlain(effect.Read, desc, f, f, applyOpts(opts))
 }
 
 func Read0[Out any](desc string, f func(context.Context) (Out, error), opts ...ReadOption) *Func[holon.NoInput, Out] {
-	return buildPlain(effect.Read, desc, f, asRead, wrap0(f), applyOpts(opts))
+	return buildPlain(effect.Read, desc, f, wrap0(f), applyOpts(opts))
 }
 
 func Write[In, Out any](desc string, f func(holon.WriteContext, In) (Out, error), opts ...WriteOption) *Func[In, Out] {
-	return buildPlain(effect.Write, desc, f, asWrite, f, applyOpts(opts))
+	return buildPlain(effect.Write, desc, f, taking(asWrite, f), applyOpts(opts))
 }
 
 func Write0[Out any](desc string, f func(holon.WriteContext) (Out, error), opts ...WriteOption) *Func[holon.NoInput, Out] {
-	return buildPlain(effect.Write, desc, f, asWrite, wrap0(f), applyOpts(opts))
+	return buildPlain(effect.Write, desc, f, taking(asWrite, wrap0(f)), applyOpts(opts))
 }
 
 func WriteConfirmed[In, Loaded, Out any](
@@ -181,7 +194,7 @@ func WriteConfirmed[In, Loaded, Out any](
 	confirm func(context.Context, In) (holon.Prompt[Loaded], error),
 	opts ...WriteOption,
 ) *Func[In, Out] {
-	return buildConfirmed(effect.Write, desc, f, asConfirmedWrite, f, confirm, applyOpts(opts))
+	return buildConfirmed(effect.Write, desc, f, taking(asConfirmedWrite, f), confirm, applyOpts(opts))
 }
 
 func Destructive[In, Loaded, Out any](
@@ -190,7 +203,7 @@ func Destructive[In, Loaded, Out any](
 	confirm func(context.Context, In) (holon.Prompt[Loaded], error),
 	opts ...DestructiveOption,
 ) *Func[In, Out] {
-	return buildConfirmed(effect.Destructive, desc, f, asConfirmed, f, confirm, applyOpts(opts))
+	return buildConfirmed(effect.Destructive, desc, f, f, confirm, applyOpts(opts))
 }
 
 func Destructive0[Loaded, Out any](
@@ -199,7 +212,7 @@ func Destructive0[Loaded, Out any](
 	confirm func(context.Context) (holon.Prompt[Loaded], error),
 	opts ...DestructiveOption,
 ) *Func[holon.NoInput, Out] {
-	return buildConfirmed(effect.Destructive, desc, f, asConfirmed, wrap0(f), wrap0(confirm), applyOpts(opts))
+	return buildConfirmed(effect.Destructive, desc, f, wrap0(f), wrap0(confirm), applyOpts(opts))
 }
 
 func DestructiveWithoutConfirm[In, Out any](
@@ -207,7 +220,7 @@ func DestructiveWithoutConfirm[In, Out any](
 	f func(holon.DestructiveContext, In) (Out, error),
 	opts ...DestructiveOption,
 ) *Func[In, Out] {
-	return buildPlain(effect.Destructive, desc, f, asDestructive, f, applyOpts(opts))
+	return buildPlain(effect.Destructive, desc, f, taking(asDestructive, f), applyOpts(opts))
 }
 
 func Destructive0WithoutConfirm[Out any](
@@ -215,54 +228,19 @@ func Destructive0WithoutConfirm[Out any](
 	f func(holon.DestructiveContext) (Out, error),
 	opts ...DestructiveOption,
 ) *Func[holon.NoInput, Out] {
-	return buildPlain(effect.Destructive, desc, f, asDestructive, wrap0(f), applyOpts(opts))
+	return buildPlain(effect.Destructive, desc, f, taking(asDestructive, wrap0(f)), applyOpts(opts))
 }
 
-func inferFuncName(fnVal any) string {
-	rv := reflect.ValueOf(fnVal)
-	if !rv.IsValid() || rv.Kind() != reflect.Func || rv.IsNil() {
+func inferFuncName(f any) string {
+	value := reflect.ValueOf(f)
+	if value.IsNil() {
 		return ""
 	}
-	rf := runtime.FuncForPC(rv.Pointer())
-	if rf == nil {
+	name := strings.ReplaceAll(strings.TrimSuffix(runtime.FuncForPC(value.Pointer()).Name(), "-fm"), "[...]", "")
+	if anonFuncRe.MatchString(name) {
 		return ""
 	}
-	full := stripGenericBrackets(strings.TrimSuffix(rf.Name(), "-fm"))
-	if anonFuncRe.MatchString(full) {
-		return ""
-	}
-	if idx := strings.LastIndexByte(full, '/'); idx >= 0 {
-		full = full[idx+1:]
-	}
-	if idx := strings.LastIndexByte(full, '.'); idx >= 0 {
-		full = full[idx+1:]
-	}
-	if full == "" {
-		return ""
-	}
-	return toLowerCamel(full)
-}
-
-func stripGenericBrackets(s string) string {
-	if !strings.ContainsRune(s, '[') {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	depth := 0
-	for _, r := range s {
-		switch r {
-		case '[':
-			depth++
-		case ']':
-			depth = max(0, depth-1)
-		default:
-			if depth == 0 {
-				b.WriteRune(r)
-			}
-		}
-	}
-	return b.String()
+	return toLowerCamel(name[strings.LastIndexByte(name, '.')+1:])
 }
 
 func toLowerCamel(s string) string {
@@ -283,59 +261,27 @@ func toLowerCamel(s string) string {
 	return string(runes)
 }
 
-type writing struct {
-	context.Context
-	effect.MayWrite
-}
-
-type destroying struct {
-	writing
-	effect.MayDestroy
-}
-
-func asRead(ctx context.Context) context.Context { return ctx }
-
-func asWrite(ctx context.Context) holon.WriteContext { return writing{Context: ctx} }
-
-func asDestructive(ctx context.Context) holon.DestructiveContext {
-	return destroying{writing: writing{Context: ctx}}
-}
-
-func asConfirmedWrite[T any](confirmed *holon.Confirmed[T]) *holon.ConfirmedWrite[T] {
-	return &confirmed.ConfirmedWrite
-}
-
-func asConfirmed[T any](confirmed *holon.Confirmed[T]) *holon.Confirmed[T] { return confirmed }
-
 func buildTool[Out any](app *holon.App, name, desc string, does effect.Effect, outputKind string, hasConfirm bool, cfg config) (*mcp.Tool, error) {
 	trimmedDesc := strings.TrimSpace(desc)
 	if trimmedDesc == "" {
 		return nil, fmt.Errorf("holon: %s requires a non-empty description", name)
-	}
-	if cfg.page && !app.HasPage() {
-		return nil, fmt.Errorf("holon: %s enables WithPage(), but AppConfig.Page and PageDir are unset", name)
 	}
 	for _, v := range cfg.pageVisibility {
 		if v != "model" && v != "app" {
 			return nil, fmt.Errorf("holon: %s invalid page visibility %q (expected \"model\" or \"app\")", name, v)
 		}
 	}
-	if cfg.contentType != nil {
-		if cfg.contentFn == nil {
-			return nil, fmt.Errorf("holon: %s WithContent requires a non-nil formatter", name)
-		}
-		if cfg.contentType != reflect.TypeFor[Out]() {
-			return nil, fmt.Errorf("holon: %s WithContent expects %v, got %v", name, reflect.TypeFor[Out](), cfg.contentType)
-		}
+	if cfg.page && !app.HasPage() {
+		return nil, fmt.Errorf("holon: %s enables WithPage(), but AppConfig.Page and PageDir are unset", name)
+	}
+	if cfg.contentType != nil && cfg.contentType != reflect.TypeFor[Out]() {
+		return nil, fmt.Errorf("holon: %s WithContent expects %v, got %v", name, reflect.TypeFor[Out](), cfg.contentType)
 	}
 
 	meta := mcp.Meta{}
 	for k, v := range cfg.meta {
-		if k == fnMetaKey {
-			return nil, fmt.Errorf("holon: %s WithMeta cannot override reserved key %q", name, fnMetaKey)
-		}
-		if k == "ui" && cfg.page {
-			return nil, fmt.Errorf("holon: %s cannot combine WithPage() with WithMeta[\"ui\"]", name)
+		if k == fnMetaKey || k == "ui" && cfg.page {
+			return nil, fmt.Errorf("holon: %s WithMeta cannot set reserved key %q", name, k)
 		}
 		meta[k] = v
 	}
@@ -343,7 +289,7 @@ func buildTool[Out any](app *holon.App, name, desc string, does effect.Effect, o
 	if cfg.page {
 		ui := map[string]any{"resourceUri": app.PageURI()}
 		if len(cfg.pageVisibility) > 0 {
-			ui["visibility"] = slices.Clone(cfg.pageVisibility)
+			ui["visibility"] = cfg.pageVisibility
 		}
 		meta["ui"] = ui
 	}
@@ -367,14 +313,8 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 	if err := validateRaw(raw); err != nil {
 		return in, holon.ErrorResult("Input validation error: "+err.Error(), nil)
 	}
-	if reflect.TypeFor[In]() != reflect.TypeFor[holon.NoInput]() {
-		data := bytes.TrimSpace(raw)
-		if len(data) == 0 {
-			data = []byte("{}")
-		}
-		if err := json.Unmarshal(data, &in); err != nil {
-			return in, holon.ErrorResult("Input validation error: "+err.Error(), nil)
-		}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return in, holon.ErrorResult("Input validation error: "+err.Error(), nil)
 	}
 	if v, ok := any(&in).(holon.Validator); ok {
 		if err := v.Validate(); err != nil {
@@ -388,25 +328,22 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 }
 
 func packSuccess[Out any](out Out, outputKind string, contentFn func(any) string) (*mcp.CallToolResult, error) {
-	if outputKind == "void" {
-		content := []mcp.Content{}
-		if contentFn != nil {
-			content = []mcp.Content{&mcp.TextContent{Text: contentFn(out)}}
-		}
-		return &mcp.CallToolResult{Content: content}, nil
+	if outputKind == "void" && contentFn == nil {
+		return &mcp.CallToolResult{Content: []mcp.Content{}}, nil
 	}
 	var (
 		text       string
 		structured any
 	)
-	if outputKind == "text" {
+	switch outputKind {
+	case "text":
 		text = any(out).(string)
-	} else {
-		b, err := json.Marshal(out)
+	case "object":
+		encoded, err := json.Marshal(out)
 		if err != nil {
 			return nil, err
 		}
-		text, structured = string(b), json.RawMessage(b)
+		text, structured = string(encoded), json.RawMessage(encoded)
 	}
 	if contentFn != nil {
 		text = contentFn(out)
@@ -435,11 +372,11 @@ func registerFunc[In, Out any](
 			if errMsg != "" {
 				return fmt.Errorf("holon: %s %s", name, errMsg)
 			}
-			inSchema, validateRaw, err := holon.BuildInputSchema[In](name)
+			inSchema, validateRaw, err := inputSchema[In](name)
 			if err != nil {
 				return err
 			}
-			outputKind, outSchema, err := holon.BuildOutputSchema[Out](name)
+			outputKind, outSchema, err := outputSchema[Out](name)
 			if err != nil {
 				return err
 			}
@@ -465,6 +402,9 @@ func registerFunc[In, Out any](
 						res, err = app.HandleError(ctx, name, fmt.Errorf("panic: %v", r)), nil
 					}
 				}()
+				if len(req.Params.Arguments) == 0 {
+					req.Params.Arguments = json.RawMessage("{}")
+				}
 				in, bad := decodeAndValidate[In](validateRaw, req.Params.Arguments)
 				if bad != nil {
 					return bad, nil
@@ -476,34 +416,23 @@ func registerFunc[In, Out any](
 	}
 }
 
-func buildPlain[C context.Context, In, Out any](
-	does effect.Effect,
-	desc string,
-	nameSrc any,
-	as func(context.Context) C,
-	handler func(C, In) (Out, error),
-	cfg config,
-) *Func[In, Out] {
+func buildPlain[In, Out any](does effect.Effect, desc string, nameSrc any, handler func(context.Context, In) (Out, error), cfg config) *Func[In, Out] {
 	errMsg := ""
 	if handler == nil {
 		errMsg = "requires a non-nil handler"
 	}
 	return registerFunc[In, Out](does, desc, nameSrc, false, cfg, errMsg,
 		func(_ *holon.App, name string, ctx context.Context, _ *mcp.CallToolRequest, in In, finish finishFn[Out]) (*mcp.CallToolResult, error) {
-			if ctx.Err() != nil {
-				return holon.ErrorResult(name+" was cancelled.", nil), nil
-			}
-			out, err := handler(as(effect.Run(ctx, name, does)), in)
+			out, err := handler(effect.Run(ctx, name, does), in)
 			return finish(ctx, out, err)
 		})
 }
 
-func buildConfirmed[C, In, Loaded, Out any](
+func buildConfirmed[In, Loaded, Out any](
 	does effect.Effect,
 	desc string,
 	nameSrc any,
-	as func(*holon.Confirmed[Loaded]) C,
-	handler func(C, In) (Out, error),
+	handler func(*holon.Confirmed[Loaded], In) (Out, error),
 	confirm func(context.Context, In) (holon.Prompt[Loaded], error),
 	cfg config,
 ) *Func[In, Out] {
@@ -518,7 +447,7 @@ func buildConfirmed[C, In, Loaded, Out any](
 				return app.HandleError(ctx, name, err), nil
 			}
 			return holon.RunConfirmed(app, effect.Run(ctx, name, does), name, req, prompt, func(confirmed *holon.Confirmed[Loaded]) (*mcp.CallToolResult, error) {
-				out, err := handler(as(confirmed), in)
+				out, err := handler(confirmed, in)
 				return finish(ctx, out, err)
 			})
 		})
