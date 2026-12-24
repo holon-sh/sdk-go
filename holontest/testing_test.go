@@ -205,14 +205,15 @@ func (s *span) Validate() error {
 
 func TestInputIsValidated(t *testing.T) {
 	type item struct {
-		Name  string          `json:"name,omitempty" minLength:"2" maxLength:"4" pattern:"^[a-z]+$"`
-		Email string          `json:"email,omitempty" format:"email"`
-		Count int             `json:"count,omitempty" min:"1" max:"9"`
-		Tags  []string        `json:"tags,omitempty" minItems:"1" maxItems:"2"`
-		At    *time.Time      `json:"at,omitempty"`
-		Any   json.RawMessage `json:"any,omitempty"`
-		ID    *uuid.UUID      `json:"id,omitempty" format:"uuid"`
-		Photo []byte          `json:"photo,omitempty"`
+		Name  string           `json:"name,omitempty" minLength:"2" maxLength:"4" pattern:"^[a-z]+$"`
+		Email string           `json:"email,omitempty" format:"email"`
+		Count int              `json:"count,omitempty" min:"1" max:"9"`
+		Tags  []string         `json:"tags,omitempty" minItems:"1" maxItems:"2"`
+		At    *time.Time       `json:"at,omitempty"`
+		Any   json.RawMessage  `json:"any,omitempty"`
+		Opt   *json.RawMessage `json:"opt,omitempty"`
+		ID    *uuid.UUID       `json:"id,omitempty" format:"uuid"`
+		Photo []byte           `json:"photo,omitempty"`
 	}
 	app := newApp()
 	app.Fn.Read("Echo.", func(_ context.Context, in item) (item, error) { return in, nil }, holon.WithName("item"))
@@ -220,7 +221,7 @@ func TestInputIsValidated(t *testing.T) {
 	app.Fn.Read("Span.", func(_ context.Context, in span) (span, error) { return in, nil }, holon.WithName("span"))
 	app.Fn.Read("Ping.", ping)
 	client := holontest.New(t, app)
-	const accepted = `{"name":"lamp","email":"ada@example.com","count":9,"tags":["a","b"],"at":"2026-12-24T15:00:00Z","any":{"x":1},"id":"826d3a8c-aaaa-4709-bcc2-1eed556974a2","photo":"aGk="}`
+	const accepted = `{"name":"lamp","email":"ada@example.com","count":9,"tags":["a","b"],"at":"2026-12-24T15:00:00Z","any":{"x":1},"opt":[1],"id":"826d3a8c-aaaa-4709-bcc2-1eed556974a2","photo":"aGk="}`
 	result := raw(t, client, &mcp.CallToolParams{Name: "item", Arguments: json.RawMessage(accepted)})
 	var got, want any
 	sent, _ := json.Marshal(result.StructuredContent)
