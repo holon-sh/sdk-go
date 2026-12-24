@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -704,6 +705,11 @@ func TestFrontendFallback(t *testing.T) {
 }
 
 func TestShutdown(t *testing.T) {
+	app := mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, &mcp.ServerOptions{
+		HasResources:       true,
+		SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
+		UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
+	})
 	for _, tc := range []struct {
 		name    string
 		trigger func(*testing.T, context.CancelFunc)
@@ -727,18 +733,25 @@ func TestShutdown(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			var origin string
-			app := mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil)
-			mcp.AddTool(app, &mcp.Tool{Name: "stop"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct{}, error) {
-				tc.trigger(t, cancel)
-				for deadline := time.Now().Add(5 * time.Second); listening(origin); time.Sleep(10 * time.Millisecond) {
-					if time.Now().After(deadline) {
-						return nil, struct{}{}, errors.New("still listening after shutdown trigger")
-					}
-				}
-				return nil, struct{}{}, nil
-			})
 			origin, done := serve(ctx, t, app)
+			request, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, origin+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"notifications":{"resourceSubscriptions":["app://orders"]},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`))
+			request.Header = http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}, "Mcp-Protocol-Version": {"2026-07-28"}, "Mcp-Method": {"subscriptions/listen"}}
+			listen, err := http.DefaultClient.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listen.Body.Close()
+			mcp.AddTool(app, &mcp.Tool{Name: "stop"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, struct{}, error) {
+				app.ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: "app://orders"})
+				tc.trigger(t, cancel)
+				if body, err := io.ReadAll(listen.Body); err != nil || !strings.Contains(string(body), "resources/updated") || !strings.Contains(string(body), `"result"`) {
+					return nil, struct{}{}, fmt.Errorf("open listen ended with %v after %s", err, body)
+				}
+				for ctx.Err() == nil && listening(origin) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				return nil, struct{}{}, ctx.Err()
+			})
 			callTool(t, origin+"/mcp", nil, "stop")
 			http.DefaultClient.CloseIdleConnections()
 			if err := receive(t, done); !errors.Is(err, tc.wantErr) {
