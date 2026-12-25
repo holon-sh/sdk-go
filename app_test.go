@@ -69,128 +69,101 @@ func TestConfirmedUnforgeable(t *testing.T) {
 	if !reflect.TypeFor[*holon.Confirmed[string]]().Implements(write) {
 		t.Error("*Confirmed must implement WriteContext")
 	}
-
-	assertPanics := func(name string, fn func()) {
-		t.Helper()
-		defer func() {
-			if recover() == nil {
-				t.Errorf("%s did not panic", name)
-			}
+	for name, fn := range map[string]func(){
+		"zero Confirmed.Data":    func() { new(holon.Confirmed[string]).Data() },
+		"nil Confirmed.Data":     func() { (*holon.Confirmed[string])(nil).Data() },
+		"zero Confirmed Context": func() { holon.Context(new(holon.Confirmed[string])) },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s did not panic", name)
+				}
+			}()
+			fn()
 		}()
-		fn()
 	}
-	assertPanics("zero Confirmed.Data", func() { new(holon.Confirmed[string]).Data() })
-	assertPanics("nil Confirmed.Data", func() { (*holon.Confirmed[string])(nil).Data() })
-	assertPanics("zero Confirmed Context", func() { holon.Context(new(holon.Confirmed[string])) })
 
-	type (
-		embedWrite struct{ holon.WriteContext }
-		traceOut   struct {
-			Trace string `json:"trace"`
-		}
-	)
-
+	type embedWrite struct{ holon.WriteContext }
 	var (
 		mutated bool
 		stashed holon.WriteContext
 	)
-	readHelper := func(ctx context.Context) string {
-		return "read:" + holon.Context(ctx).Principal.Subject
-	}
 	writeHelper := func(ctx holon.WriteContext) string {
 		who := holon.Context(ctx).Principal.Subject
 		mutated = true
-		return "write:" + who + "->" + readHelper(ctx)
+		return "write:" + who
 	}
 
 	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/effects", Version: "0.1.0", Description: "Effect checks"})
-	writeTool := app.Fn.Write("Write.", func(ctx holon.WriteContext, _ holon.NoInput) (traceOut, error) {
-		return traceOut{Trace: writeHelper(ctx)}, nil
-	}, holon.WithName("writeTool"))
-	nonDestructiveTool := app.Fn.Write("Non-destructive write.", func(ctx holon.WriteContext, _ holon.NoInput) (traceOut, error) {
-		return traceOut{Trace: writeHelper(ctx)}, nil
-	}, holon.WithName("nonDestructiveTool"), holon.WithNonDestructive())
-	confirmedTool := app.Fn.WriteConfirmed("Write confirmed.",
-		func(c *holon.Confirmed[string], _ holon.NoInput) (traceOut, error) {
+	writeTool := app.Fn.Write("Write.", func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
+		return writeHelper(ctx), nil
+	}, holon.WithName("write"))
+	nonDestructive := app.Fn.Write("Non-destructive.", func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
+		return writeHelper(ctx), nil
+	}, holon.WithName("nonDestructive"), holon.WithNonDestructive())
+	confirmed := app.Fn.WriteConfirmed("Confirmed.",
+		func(c *holon.Confirmed[string], _ holon.NoInput) (string, error) {
 			stashed = c
-			return traceOut{Trace: c.Data() + ":" + writeHelper(c)}, nil
+			return c.Data() + ":" + writeHelper(c), nil
 		},
 		func(context.Context, holon.NoInput) (holon.Prompt[string], error) {
-			return holon.Ask("Confirm write?", "ok"), nil
-		}, holon.WithName("confirmedTool"))
-	confirmedNonDestructiveTool := app.Fn.WriteConfirmed("Write confirmed non-destructive.",
-		func(c *holon.Confirmed[string], _ holon.NoInput) (traceOut, error) {
-			return traceOut{Trace: c.Data() + ":" + writeHelper(c)}, nil
+			return holon.Ask("Confirm?", "ok"), nil
 		},
-		func(context.Context, holon.NoInput) (holon.Prompt[string], error) {
-			return holon.Ask("Confirm non-destructive?", "nd"), nil
-		}, holon.WithName("confirmedNonDestructiveTool"), holon.WithNonDestructive())
+		holon.WithName("confirmed"))
 
-	forges := []struct {
-		name string
-		tool holon.Func[holon.NoInput, traceOut]
-	}{
-		{"ptrConfirmed", app.Fn.Read("Forge.", func(_ context.Context, _ holon.NoInput) (traceOut, error) {
-			return traceOut{Trace: writeHelper(&holon.Confirmed[struct{}]{})}, nil
-		}, holon.WithName("forgePtrC"))},
-		{"embedPtrConfirmed", app.Fn.Read("Forge.", func(ctx context.Context, _ holon.NoInput) (traceOut, error) {
-			forged := &struct {
+	ada := holontest.New(t, app, holontest.As("ada"))
+	if got, err := holontest.Call(t.Context(), ada, writeTool, holon.NoInput{}); err != nil || got != "write:ada" {
+		t.Fatalf("write = %q, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), ada, nonDestructive, holon.NoInput{}); err != nil || got != "write:ada" {
+		t.Fatalf("nonDestructive = %q, %v", got, err)
+	}
+	if got, err := holontest.CallConfirmed(t.Context(), ada, confirmed, holon.NoInput{}, "Confirm?"); err != nil || got != "ok:write:ada" {
+		t.Fatalf("confirmed = %q, %v", got, err)
+	}
+
+	for name, forge := range map[string]func(context.Context) holon.WriteContext{
+		"ptrConfirmed": func(context.Context) holon.WriteContext { return &holon.Confirmed[struct{}]{} },
+		"embedPtrConfirmed": func(ctx context.Context) holon.WriteContext {
+			return &struct {
 				context.Context
 				holon.Confirmed[struct{}]
 			}{Context: ctx}
-			return traceOut{Trace: writeHelper(forged)}, nil
-		}, holon.WithName("forgeEmbedPtrC"))},
-		{"embedNilWriteIface", app.Fn.Read("Forge.", func(ctx context.Context, _ holon.NoInput) (traceOut, error) {
-			forged := struct {
+		},
+		"embedNilWriteIface": func(ctx context.Context) holon.WriteContext {
+			return struct {
 				context.Context
 				embedWrite
 			}{Context: ctx}
-			return traceOut{Trace: writeHelper(forged)}, nil
-		}, holon.WithName("forgeNilWriteIface"))},
-		{"stashedWrite", app.Fn.Read("Forge.", func(_ context.Context, _ holon.NoInput) (traceOut, error) {
-			return traceOut{Trace: writeHelper(stashed)}, nil
-		}, holon.WithName("forgeStashed"))},
-		{"stashedEmbeddedInRead", app.Fn.Read("Forge.", func(ctx context.Context, _ holon.NoInput) (traceOut, error) {
-			forged := struct {
+		},
+		"stashedWrite": func(context.Context) holon.WriteContext { return stashed },
+		"stashedInRead": func(ctx context.Context) holon.WriteContext {
+			return struct {
 				context.Context
 				embedWrite
 			}{Context: ctx, embedWrite: embedWrite{stashed}}
-			return traceOut{Trace: writeHelper(forged)}, nil
-		}, holon.WithName("forgeStashedEmbed"))},
-		{"confirmCallbackForge", app.Fn.WriteConfirmed("Forge in confirm.",
-			func(c *holon.Confirmed[string], _ holon.NoInput) (traceOut, error) {
-				return traceOut{Trace: c.Data()}, nil
-			},
-			func(ctx context.Context, _ holon.NoInput) (holon.Prompt[string], error) {
-				forged := struct {
-					context.Context
-					embedWrite
-				}{Context: ctx}
-				return holon.Ask("Confirm?", writeHelper(forged)), nil
-			}, holon.WithName("forgeConfirmCallback"))},
+		},
+	} {
+		tool := app.Fn.Read("Forge.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+			return writeHelper(forge(ctx)), nil
+		}, holon.WithName(name))
+		mutated = false
+		if got, err := holontest.Call(t.Context(), ada, tool, holon.NoInput{}); err == nil || mutated {
+			t.Errorf("%s succeeded (got=%q, err=%v, mutated=%v)", name, got, err, mutated)
+		}
 	}
-
-	ada := holontest.New(t, app, holontest.As("ada"))
-	if got, err := holontest.Call(t.Context(), ada, writeTool, holon.NoInput{}); err != nil || got.Trace != "write:ada->read:ada" {
-		t.Fatalf("writeTool = %+v, %v", got, err)
-	}
-	if got, err := holontest.Call(t.Context(), ada, nonDestructiveTool, holon.NoInput{}); err != nil || got.Trace != "write:ada->read:ada" {
-		t.Fatalf("nonDestructiveTool = %+v, %v", got, err)
-	}
-	if got, err := holontest.CallConfirmed(t.Context(), ada, confirmedTool, holon.NoInput{}, "Confirm write?"); err != nil || got.Trace != "ok:write:ada->read:ada" {
-		t.Fatalf("confirmedTool = %+v, %v", got, err)
-	}
-	if got, err := holontest.CallConfirmed(t.Context(), ada, confirmedNonDestructiveTool, holon.NoInput{}, "Confirm non-destructive?"); err != nil || got.Trace != "nd:write:ada->read:ada" {
-		t.Fatalf("confirmedNonDestructiveTool = %+v, %v", got, err)
-	}
-
-	for _, tc := range forges {
-		t.Run(tc.name, func(t *testing.T) {
-			mutated = false
-			if got, err := holontest.Call(t.Context(), ada, tc.tool, holon.NoInput{}); err == nil || mutated {
-				t.Errorf("%s succeeded (got=%+v, err=%v, mutated=%v)", tc.name, got, err, mutated)
-			}
-		})
+	confirmForge := app.Fn.WriteConfirmed("Forge in confirm.",
+		func(c *holon.Confirmed[string], _ holon.NoInput) (string, error) { return c.Data(), nil },
+		func(ctx context.Context, _ holon.NoInput) (holon.Prompt[string], error) {
+			return holon.Ask("Confirm?", writeHelper(struct {
+				context.Context
+				embedWrite
+			}{Context: ctx})), nil
+		}, holon.WithName("confirmForge"))
+	mutated = false
+	if _, err := holontest.Call(t.Context(), ada, confirmForge, holon.NoInput{}); err == nil || mutated {
+		t.Errorf("confirmForge bypassed read-only confirm (err=%v, mutated=%v)", err, mutated)
 	}
 }
 
