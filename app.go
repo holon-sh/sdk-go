@@ -18,8 +18,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 	"uuid"
@@ -189,10 +191,15 @@ func NewApp(cfg AppConfig) (*App, error) {
 
 	if site.files != nil {
 		srv.AddResource(&mcp.Resource{URI: pageURI, Name: "Page", MIMEType: pageMIMEType},
-			func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			func(ctx context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 				page, err := readPage(site.files)
 				if err != nil {
-					return nil, errors.New("The app's page has not been built.")
+					message := "The app's page has not been built."
+					if !errors.Is(err, fs.ErrNotExist) {
+						slog.ErrorContext(ctx, pageURI+" failed", "cause", fmt.Sprintf("%.4096v", err))
+						message = "The app's page could not be read. The app's logs have the cause."
+					}
+					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: message}
 				}
 				return &mcp.ReadResourceResult{
 					Contents: []*mcp.ResourceContents{{URI: pageURI, MIMEType: pageMIMEType, Text: string(page)}},
@@ -328,10 +335,11 @@ func (a *App) Serve(ctx context.Context) error {
 }
 
 func readPage(files fs.FS) ([]byte, error) {
-	if page, err := fs.ReadFile(files, "mcp/index.html"); err == nil {
-		return page, nil
+	page, err := fs.ReadFile(files, "mcp/index.html")
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return fs.ReadFile(files, "index.html")
 	}
-	return fs.ReadFile(files, "index.html")
+	return page, err
 }
 
 func hasPage(files fs.FS) bool {
@@ -358,7 +366,7 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				result, err = failure(ctx, tool, fmt.Errorf("panic: %v", r)), nil
+				result, err = failure(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack())), nil
 			}
 		}()
 		if len(req.Params.Arguments) == 0 {
@@ -391,11 +399,11 @@ func failure(ctx context.Context, tool string, err error) *mcp.CallToolResult {
 	}
 }
 
-func (a *App) confirmSeal(ctx context.Context, until int64, tool, question string, args json.RawMessage) (string, error) {
+func (a *App) confirmSeal(ctx context.Context, until int64, tool string, question Question, args json.RawMessage) (string, error) {
 	who := Context(ctx)
 	principal, caller := cmp.Or(who.Principal, &Principal{}), cmp.Or(who.Caller, &Caller{})
 	bound, err := json.Marshal([]any{
-		until, tool, question, args,
+		until, tool, question.text, question.typing, question.typed, args,
 		principal.Issuer, principal.Subject, principal.ClientID, principal.Actor, caller.App, caller.Session,
 	})
 	if err != nil {
@@ -411,11 +419,22 @@ func (a *App) confirmSeal(ctx context.Context, until int64, tool, question strin
 	return fmt.Sprintf("%d.%s", until, base64.RawURLEncoding.EncodeToString(mac.Sum(nil))), nil
 }
 
-func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question string) (*mcp.CallToolResult, error) {
+func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Question) (*mcp.CallToolResult, error) {
+	if question == (Question{}) {
+		return nil, nil
+	}
 	tool := req.Params.Name
-	question = strings.TrimSpace(question)
-	if question == "" {
+	question.text = strings.TrimSpace(question.text)
+	if question.text == "" {
 		return nil, fmt.Errorf("holon: %s confirm returned empty question", tool)
+	}
+	form := map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}
+	if question.typing {
+		if strings.TrimSpace(question.typed) == "" {
+			return nil, fmt.Errorf("holon: %s confirm returned empty text to type", tool)
+		}
+		form["properties"] = map[string]any{"confirmation": map[string]any{"type": "string", "title": "Type " + question.typed + " to confirm"}}
+		form["required"] = []string{"confirmation"}
 	}
 	now := time.Now()
 	state, err := a.confirmSeal(ctx, now.Add(a.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments)
@@ -427,7 +446,11 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question st
 		fmt.Sscanf(req.Params.RequestState, "%d.", &until)
 		asked, _ := a.confirmSeal(ctx, until, tool, question, req.Params.Arguments)
 		if until >= now.UnixMilli() && hmac.Equal([]byte(req.Params.RequestState), []byte(asked)) {
-			if answer.Action != "accept" || len(answer.Content) != 0 {
+			if question.typing {
+				if len(answer.Content) != 1 || answer.Content["confirmation"] != question.typed {
+					return nil, &ToolError{Message: tool + " was not confirmed, so it did nothing. Type " + question.typed + " to confirm."}
+				}
+			} else if len(answer.Content) != 0 {
 				return nil, &ToolError{Message: tool + " was not confirmed, so it did nothing."}
 			}
 			return nil, ctx.Err()
@@ -435,11 +458,7 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question st
 	}
 	return &mcp.CallToolResult{
 		InputRequests: mcp.InputRequestMap{
-			"confirm": &mcp.ElicitParams{
-				Mode:            "form",
-				Message:         question,
-				RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
-			},
+			"confirm": &mcp.ElicitParams{Mode: "form", Message: question.text, RequestedSchema: form},
 		},
 		RequestState: state,
 	}, nil
