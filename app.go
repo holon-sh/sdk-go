@@ -391,11 +391,11 @@ func failure(ctx context.Context, tool string, err error) *mcp.CallToolResult {
 	}
 }
 
-func (a *App) confirmSeal(ctx context.Context, until int64, tool, question string, args json.RawMessage) (string, error) {
+func (a *App) confirmSeal(ctx context.Context, until int64, tool string, question Question, args json.RawMessage) (string, error) {
 	who := Context(ctx)
 	principal, caller := cmp.Or(who.Principal, &Principal{}), cmp.Or(who.Caller, &Caller{})
 	bound, err := json.Marshal([]any{
-		until, tool, question, args,
+		until, tool, question.text, question.typing, question.typed, args,
 		principal.Issuer, principal.Subject, principal.ClientID, principal.Actor, caller.App, caller.Session,
 	})
 	if err != nil {
@@ -411,11 +411,25 @@ func (a *App) confirmSeal(ctx context.Context, until int64, tool, question strin
 	return fmt.Sprintf("%d.%s", until, base64.RawURLEncoding.EncodeToString(mac.Sum(nil))), nil
 }
 
-func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question string) (*mcp.CallToolResult, error) {
+func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Question) (*mcp.CallToolResult, error) {
+	if question == (Question{}) {
+		return nil, nil
+	}
 	tool := req.Params.Name
-	question = strings.TrimSpace(question)
-	if question == "" {
+	question.text = strings.TrimSpace(question.text)
+	if question.text == "" {
 		return nil, fmt.Errorf("holon: %s confirm returned empty question", tool)
+	}
+	form := map[string]any{"type": "object", "properties": map[string]any{}}
+	if question.typing {
+		if strings.TrimSpace(question.typed) == "" {
+			return nil, fmt.Errorf("holon: %s confirm returned empty text to type", tool)
+		}
+		form = map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"confirmation": map[string]any{"type": "string", "title": "Type " + question.typed + " to confirm"}},
+			"required":   []string{"confirmation"},
+		}
 	}
 	now := time.Now()
 	state, err := a.confirmSeal(ctx, now.Add(a.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments)
@@ -427,19 +441,19 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question st
 		fmt.Sscanf(req.Params.RequestState, "%d.", &until)
 		asked, _ := a.confirmSeal(ctx, until, tool, question, req.Params.Arguments)
 		if until >= now.UnixMilli() && hmac.Equal([]byte(req.Params.RequestState), []byte(asked)) {
-			if answer.Action != "accept" {
-				return nil, &ToolError{Message: tool + " was not confirmed, so it did nothing."}
+			refusal := tool + " was not confirmed, so it did nothing."
+			switch {
+			case answer.Action != "accept":
+				return nil, &ToolError{Message: refusal}
+			case question.typing && answer.Content["confirmation"] != question.typed:
+				return nil, &ToolError{Message: refusal + " Type " + question.typed + " to confirm."}
 			}
 			return nil, ctx.Err()
 		}
 	}
 	return &mcp.CallToolResult{
 		InputRequests: mcp.InputRequestMap{
-			"confirm": &mcp.ElicitParams{
-				Mode:            "form",
-				Message:         question,
-				RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-			},
+			"confirm": &mcp.ElicitParams{Mode: "form", Message: question.text, RequestedSchema: form},
 		},
 		RequestState: state,
 	}, nil

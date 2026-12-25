@@ -30,18 +30,18 @@ func findOrder(ctx context.Context, in OrderID) (Order, error) {
 	return order, err
 }
 
-// confirmCancel loads the order and names it in the question the caller has to accept.
-func confirmCancel(ctx context.Context, in OrderID) (holon.Prompt[Order], error) {
+// confirmCancel names the order in the question the caller has to accept.
+func confirmCancel(ctx context.Context, in OrderID) (holon.Question, error) {
 	order, err := findOrder(ctx, in)
 	if err != nil {
-		return holon.Prompt[Order]{}, err
+		return holon.Question{}, err
 	}
-	return holon.Ask(fmt.Sprintf("Cancel order %s for %s?", order.ID, order.Item), order), nil
+	return holon.Ask(fmt.Sprintf("Cancel order %s for %s?", order.ID, order.Item)), nil
 }
 
-// cancelOrder runs once the caller accepts. Data returns the order confirmCancel loaded.
-func cancelOrder(c *holon.Confirmed[Order], _ OrderID) (holon.NoOutput, error) {
-	_, err := db.ExecContext(c, "DELETE FROM orders WHERE id = $1", c.Data().ID)
+// cancelOrder runs once the caller accepts.
+func cancelOrder(ctx holon.WriteContext, in OrderID) (holon.NoOutput, error) {
+	_, err := db.ExecContext(ctx, "DELETE FROM orders WHERE id = $1", in.ID)
 	return holon.NoOutput{}, err
 }
 

@@ -120,15 +120,16 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 // Call invokes a typed Holon function and decodes its typed output. A tool error is returned as a *holon.ToolError. If
 // the function asks its caller first, Call returns an error and the function does not run; use [CallConfirmed].
 func Call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In) (Out, error) {
-	return callInternal[In, Out](ctx, c, tool.Name(), in, nil)
+	return callInternal[In, Out](ctx, c, tool.Name(), in, nil, nil)
 }
 
 // CallConfirmed invokes a confirmed Holon function, asserting that it prompts with expectedQuestion before accepting.
-func CallConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In, expectedQuestion string) (Out, error) {
-	return callInternal[In, Out](ctx, c, tool.Name(), in, &expectedQuestion)
+// It answers a question that wants text typed with typed.
+func CallConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In, expectedQuestion string, typed ...string) (Out, error) {
+	return callInternal[In, Out](ctx, c, tool.Name(), in, &expectedQuestion, typed)
 }
 
-func callInternal[In, Out any](ctx context.Context, c *Client, name string, in In, expectedQuestion *string) (Out, error) {
+func callInternal[In, Out any](ctx context.Context, c *Client, name string, in In, expectedQuestion *string, typed []string) (Out, error) {
 	var (
 		zero       Out
 		seenPrompt string
@@ -140,7 +141,11 @@ func callInternal[In, Out any](ctx context.Context, c *Client, name string, in I
 				return nil, fmt.Errorf("confirmation required: %s", seenPrompt)
 			}
 			if seenPrompt == *expectedQuestion {
-				return &mcp.ElicitResult{Action: "accept", Content: map[string]any{}}, nil
+				content := map[string]any{}
+				if len(typed) > 0 {
+					content["confirmation"] = typed[0]
+				}
+				return &mcp.ElicitResult{Action: "accept", Content: content}, nil
 			}
 			return &mcp.ElicitResult{Action: "decline"}, nil
 		},

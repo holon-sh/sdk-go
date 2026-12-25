@@ -72,15 +72,14 @@ func raw(t *testing.T, client *holontest.Client, params *mcp.CallToolParams) *mc
 }
 
 func TestListedTools(t *testing.T) {
-	ask := func(context.Context, order) (holon.Prompt[string], error) { return holon.Ask("Sure?", ""), nil }
-	confirmed := func(_ *holon.Confirmed[string], in order) (order, error) { return in, nil }
+	ask := func(context.Context, order) (holon.Question, error) { return holon.Ask("Sure?"), nil }
 	app := newApp()
 	app.Fn.Read("Show.", show, holon.WithTitle("Show order"), holon.WithPage("app"), holon.WithMeta(map[string]any{"example.com/x": "y"}))
 	app.Fn.Read("Ping.", ping, holon.WithPage())
 	app.Fn.Write("Save.", save, holon.WithIdempotent(), holon.WithNonDestructive())
 	app.Fn.Write("Touch.", touch, holon.WithNonDestructive())
-	app.Fn.WriteConfirmed("Send.", confirmed, ask, holon.WithName("send"), holon.WithNonDestructive())
-	app.Fn.WriteConfirmed("Remove.", confirmed, ask, holon.WithName("remove"))
+	app.Fn.WriteConfirmed("Send.", save, ask, holon.WithName("send"), holon.WithNonDestructive())
+	app.Fn.WriteConfirmed("Remove.", save, ask, holon.WithName("remove"))
 	app.Fn.Write("Purge.", func(_ holon.WriteContext, in order) (order, error) { return in, nil }, holon.WithName("purge"))
 	client := holontest.New(t, app)
 	session, err := client.RawSession(t.Context())
@@ -295,14 +294,14 @@ func TestErrors(t *testing.T) {
 
 func removal(app *holon.App) holon.Func[order, order] {
 	return app.Fn.WriteConfirmed("Remove.",
-		func(c *holon.Confirmed[string], _ order) (order, error) {
-			return order{ID: c.Data() + " for " + holon.Context(c).Principal.Subject}, c.Err()
+		func(ctx holon.WriteContext, in order) (order, error) {
+			return order{ID: in.ID + " for " + holon.Context(ctx).Principal.Subject}, ctx.Err()
 		},
-		func(ctx context.Context, in order) (holon.Prompt[string], error) {
+		func(ctx context.Context, in order) (holon.Question, error) {
 			if holon.Context(ctx).Principal.Subject != "ada" {
-				return holon.Prompt[string]{}, &holon.ToolError{Message: "You have no such order."}
+				return holon.Question{}, &holon.ToolError{Message: "You have no such order."}
 			}
-			return holon.Ask("Remove it?", "loaded "+in.ID), nil
+			return holon.Ask("Remove it?"), nil
 		}, holon.WithName("remove"))
 }
 
@@ -317,7 +316,7 @@ func TestConfirmation(t *testing.T) {
 	app := newApp()
 	remove, read := removal(app), app.Fn.Read("Show.", show)
 	ada, ctx := holontest.New(t, app, holontest.As("ada")), t.Context()
-	if got, err := holontest.CallConfirmed(ctx, ada, remove, order{ID: "7"}, "Remove it?"); err != nil || got.ID != "loaded 7 for ada" {
+	if got, err := holontest.CallConfirmed(ctx, ada, remove, order{ID: "7"}, "Remove it?"); err != nil || got.ID != "7 for ada" {
 		t.Errorf("confirmed call = %+v, %v", got, err)
 	}
 	for want, call := range map[string]func() (order, error){
@@ -338,16 +337,52 @@ func TestConfirmation(t *testing.T) {
 	}
 }
 
+func TestConfirmationByTyping(t *testing.T) {
+	questions := map[string]holon.Question{
+		"tea":   holon.Ask("Erase it?").Typed("tea"),
+		"blank": holon.Ask(" "),
+		"mute":  holon.Ask("Erase it?").Typed(" "),
+	}
+	app := newApp()
+	erase := app.Fn.WriteConfirmed("Erase.",
+		func(_ holon.WriteContext, in order) (order, error) { return in, nil },
+		func(_ context.Context, in order) (holon.Question, error) { return questions[in.ID], nil },
+		holon.WithName("erase"))
+	client, ctx, logs := holontest.New(t, app), t.Context(), capture(t)
+	if got, err := holontest.CallConfirmed(ctx, client, erase, order{ID: "tea"}, "Erase it?", "tea"); err != nil || got.ID != "tea" {
+		t.Errorf("the text typed = %+v, %v", got, err)
+	}
+	if got, err := holontest.Call(ctx, client, erase, order{ID: "gone"}); err != nil || got.ID != "gone" {
+		t.Errorf("nothing to ask = %+v, %v", got, err)
+	}
+	const refusal = "erase was not confirmed, so it did nothing. Type tea to confirm."
+	if _, err := holontest.CallConfirmed(ctx, client, erase, order{ID: "tea"}, "Erase it?", "Tea"); err == nil || err.Error() != refusal {
+		t.Errorf("other text typed: %v", err)
+	}
+	for id, want := range map[string]string{"blank": "empty question", "mute": "empty text to type"} {
+		if _, err := holontest.Call(ctx, client, erase, order{ID: id}); err == nil || !strings.Contains(logs.String(), want) {
+			t.Errorf("%s: %v, logs: %s", id, err, logs)
+		}
+	}
+	asked := raw(t, client, &mcp.CallToolParams{Name: "erase", Arguments: order{ID: "tea"}})
+	if form, _ := json.Marshal(asked.InputRequests["confirm"].(*mcp.ElicitParams).RequestedSchema); string(form) != `{"properties":{"confirmation":{"title":"Type tea to confirm","type":"string"}},"required":["confirmation"],"type":"object"}` {
+		t.Errorf("form = %s", form)
+	}
+	if untyped := raw(t, client, answer("erase", `{"id":"tea"}`, asked.RequestState, "accept")); !untyped.IsError || untyped.Content[0].(*mcp.TextContent).Text != refusal {
+		t.Errorf("accepted without the text = %+v", untyped)
+	}
+}
+
 func TestConfirmationIsBound(t *testing.T) {
 	type input struct {
 		ID string `json:"id"`
 		N  int64  `json:"n"`
 	}
-	question := "Purge it?"
+	question := holon.Ask("Purge it?")
 	purge := func(app *holon.App, name string) {
 		app.Fn.WriteConfirmed("Purge.",
-			func(*holon.Confirmed[string], input) (holon.NoOutput, error) { return holon.NoOutput{}, nil },
-			func(context.Context, input) (holon.Prompt[string], error) { return holon.Ask(question, ""), nil },
+			func(holon.WriteContext, input) (holon.NoOutput, error) { return holon.NoOutput{}, nil },
+			func(context.Context, input) (holon.Question, error) { return question, nil },
 			holon.WithName(name))
 	}
 	who := holon.Principal{Issuer: "https://issuer.test", Subject: "ada", ClientID: "cli"}
@@ -383,11 +418,18 @@ func TestConfirmationIsBound(t *testing.T) {
 			t.Errorf("%s: ran on ada's confirmation", tc.name)
 		}
 	}
-	question = "Purge it and its backups?"
+	question = holon.Ask("Purge it and its backups?")
 	if !raw(t, ada, answer("purge", arguments, state, "accept")).NeedsInput() {
 		t.Error("another question: ran on the old confirmation")
 	}
-	question = "Purge it?"
+	question = holon.Ask("Purge it?").Typed("7")
+	typed := answer("purge", arguments, raw(t, ada, &mcp.CallToolParams{Name: "purge", Arguments: json.RawMessage(arguments)}).RequestState, "accept")
+	typed.InputResponses["confirm"] = &mcp.ElicitResult{Action: "accept", Content: map[string]any{"confirmation": "8"}}
+	question = holon.Ask("Purge it?").Typed("8")
+	if !raw(t, ada, typed).NeedsInput() {
+		t.Error("other text to type: ran on the old confirmation")
+	}
+	question = holon.Ask("Purge it?")
 	if result := raw(t, ada, answer("purge", `{"n":9007199254740993, "id":"7"}`, state, "accept")); result.NeedsInput() || result.IsError {
 		t.Errorf("ada's own confirmation = %+v", result)
 	}
@@ -448,11 +490,11 @@ func TestCallsToOtherApps(t *testing.T) {
 	}
 	app := newApp()
 	ask := app.Fn.WriteConfirmed("Ask.",
-		func(ctx *holon.Confirmed[string], _ order) (order, error) {
+		func(ctx holon.WriteContext, _ order) (order, error) {
 			return order{}, call(ctx, order{"wipe"})
 		},
-		func(ctx context.Context, in order) (holon.Prompt[string], error) {
-			return holon.Ask("Sure?", ""), call(ctx, in)
+		func(ctx context.Context, in order) (holon.Question, error) {
+			return holon.Ask("Sure?"), call(ctx, in)
 		}, holon.WithName("ask"), holon.WithNonDestructive())
 	app.Fn.Read("Read.", func(ctx context.Context, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("read"))
 	app.Fn.Write("Write.", func(ctx holon.WriteContext, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("write"), holon.WithNonDestructive())

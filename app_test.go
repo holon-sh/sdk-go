@@ -52,16 +52,10 @@ func TestAppConfig(t *testing.T) {
 	}
 }
 
-func TestConfirmedUnforgeable(t *testing.T) {
+func TestContextsDoNotPassForStronger(t *testing.T) {
 	if reflect.TypeFor[context.Context]().Implements(reflect.TypeFor[holon.WriteContext]()) {
 		t.Error("a context passes for one that may do more")
 	}
-	defer func() {
-		if recover() == nil {
-			t.Error("a Confirmed that no confirmation made was usable")
-		}
-	}()
-	new(holon.Confirmed[string]).Data()
 }
 
 func readPage(t *testing.T, app *holon.App) (string, error) {
