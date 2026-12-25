@@ -45,21 +45,23 @@ func runningIn(ctx context.Context) running {
 	return running{effect: effectDestructive}
 }
 
-// Fn declares the functions an app offers: Read one that changes nothing, Write one that changes something, and
-// Destructive one that can destroy something. Callers see which as MCP's readOnlyHint and destructiveHint.
+// Fn declares the functions an app offers: Read one that changes nothing and Write one that changes something. Callers
+// see which as MCP's readOnlyHint and destructiveHint: a write may destroy something unless it has WithNonDestructive.
 //
 // A function can't call one that does more than it declares, and a confirmation callback can call only what a Read
-// function can. In the same app such a call doesn't compile, because Write functions take a [WriteContext] and
-// Destructive ones a [DestructiveContext]. A call to another app's tool returns an error. These calls are not refused:
+// function can. In the same app a read that calls a write doesn't compile, because Write functions take a
+// [WriteContext]. A call to another app's tool returns an error. These calls are not refused:
 //   - to a tool without MCP annotations, or whose annotations changed since the app last listed them
 //   - when the caller connects or allows the other app during the call
 //   - with a context that doesn't come from the function's own, such as context.Background()
 //   - to Go code that changes something but takes a context.Context
+//   - in the same app, from a write with WithNonDestructive to one without
 //
 // A function that asks its caller first runs only as a tool call; code it shares goes in a function that takes a
 // WriteContext. A function declared in another package is offered once the program imports that package.
 //
-// Its methods panic if the function can't be offered, for example because another function has that name.
+// Its methods panic if the function can't be offered, for example because another function has that name. An Fn comes
+// from [App.Fn]; the methods of the zero value always panic.
 type Fn struct{ app *App }
 
 // Func is a function an app offers, which package holontest can call.
@@ -75,7 +77,7 @@ func (f Fn) Read[In, Out any](description string, function func(context.Context,
 
 // Write declares a function that changes something.
 func (f Fn) Write[In, Out any](description string, function func(WriteContext, In) (Out, error), opts ...MutatingOption) Func[In, Out] {
-	return declare(f.app, effectWrite, description, function, func(ctx context.Context, in In) (Out, error) {
+	return declare(f.app, effectDestructive, description, function, func(ctx context.Context, in In) (Out, error) {
 		return function(writing{ctx}, in)
 	}, configured(opts))
 }
@@ -83,35 +85,11 @@ func (f Fn) Write[In, Out any](description string, function func(WriteContext, I
 // WriteConfirmed declares a function that changes something once the caller accepts the question confirm asks.
 func (f Fn) WriteConfirmed[In, Loaded, Out any](
 	description string,
-	function func(*ConfirmedWrite[Loaded], In) (Out, error),
-	confirm func(context.Context, In) (Prompt[Loaded], error),
-	opts ...MutatingOption,
-) Func[In, Out] {
-	return declareConfirmed(f.app, effectWrite, description, function, func(c *Confirmed[Loaded], in In) (Out, error) {
-		return function(&c.confirmedWrite, in)
-	}, confirm, configured(opts))
-}
-
-// Destructive declares a function that can destroy something, and does once the caller accepts the question confirm
-// asks.
-func (f Fn) Destructive[In, Loaded, Out any](
-	description string,
 	function func(*Confirmed[Loaded], In) (Out, error),
 	confirm func(context.Context, In) (Prompt[Loaded], error),
 	opts ...MutatingOption,
 ) Func[In, Out] {
-	return declareConfirmed(f.app, effectDestructive, description, function, function, confirm, configured(opts))
-}
-
-// DestructiveWithoutConfirm declares a function that can destroy something and runs without asking.
-func (f Fn) DestructiveWithoutConfirm[In, Out any](
-	description string,
-	function func(DestructiveContext, In) (Out, error),
-	opts ...MutatingOption,
-) Func[In, Out] {
-	return declare(f.app, effectDestructive, description, function, func(ctx context.Context, in In) (Out, error) {
-		return function(destroying{writing{ctx}}, in)
-	}, configured(opts))
+	return declareConfirmed(f.app, description, function, confirm, configured(opts))
 }
 
 type config struct {
@@ -120,13 +98,14 @@ type config struct {
 	page           bool
 	pageVisibility []string
 	idempotent     bool
+	additive       bool
 	contentType    reflect.Type
 	contentFn      func(any) string
 	meta           map[string]any
 	confirms       bool
 }
 
-// MutatingOption configures a Write or Destructive function.
+// MutatingOption configures a Write function.
 type MutatingOption interface{ apply(*config) }
 
 // FnOption configures any function.
@@ -168,9 +147,14 @@ func WithMeta(meta map[string]any) FnOption {
 	return fnOption{func(c *config) { c.meta = meta }}
 }
 
-// WithIdempotent marks a Write or Destructive function as idempotent. It cannot be passed to Read.
+// WithIdempotent marks a Write function as idempotent. It cannot be passed to Read.
 func WithIdempotent() MutatingOption {
 	return mutatingOption(func(c *config) { c.idempotent = true })
+}
+
+// WithNonDestructive marks a Write function as only adding. It cannot be passed to Read.
+func WithNonDestructive() MutatingOption {
+	return mutatingOption(func(c *config) { c.additive = true })
 }
 
 func configured[O MutatingOption](opts []O) config {
@@ -181,19 +165,12 @@ func configured[O MutatingOption](opts []O) config {
 	return cfg
 }
 
-// WriteContext is the context of a running write or destructive function. Go code that takes one, such as a store's
-// method, can be called from those and not from a read function or a confirmation callback. A context derived from one,
-// as by context.WithTimeout, is an ordinary context.Context.
+// WriteContext is the context of a running write function. Go code that takes one, such as a store's method, can be
+// called from those and not from a read function or a confirmation callback. A context derived from one, as by
+// context.WithTimeout, is an ordinary context.Context.
 type WriteContext interface {
 	context.Context
 	declaredWrite()
-}
-
-// DestructiveContext is the context of a running destructive function. Go code that takes one can be called only from
-// those.
-type DestructiveContext interface {
-	WriteContext
-	declaredDestructive()
 }
 
 type callContext = context.Context
@@ -202,27 +179,15 @@ type writing struct{ callContext }
 
 func (writing) declaredWrite() {}
 
-type destroying struct{ writing }
-
-func (destroying) declaredDestructive() {}
-
-// ConfirmedWrite is the WriteContext of a function whose caller confirmed it. It carries what the confirmation callback
+// Confirmed is the WriteContext of a function whose caller confirmed it. It carries what the confirmation callback
 // loaded.
-type ConfirmedWrite[T any] struct {
+type Confirmed[T any] struct {
 	writing
 	data T
 }
 
-// Confirmed is the DestructiveContext of a function whose caller confirmed it. It carries what the confirmation callback
-// loaded.
-type Confirmed[T any] struct{ confirmedWrite[T] }
-
-type confirmedWrite[T any] = ConfirmedWrite[T]
-
-func (Confirmed[T]) declaredDestructive() {}
-
 // Data returns the value loaded and authorized by the confirmation callback.
-func (c *ConfirmedWrite[T]) Data() T {
+func (c *Confirmed[T]) Data() T {
 	if c.callContext == nil {
 		panic("holon: unsealed Confirmed token")
 	}
@@ -253,9 +218,7 @@ func declare[In, Out any](app *App, does effect, description string, named any, 
 
 func declareConfirmed[In, Loaded, Out any](
 	app *App,
-	does effect,
 	description string,
-	named any,
 	function func(*Confirmed[Loaded], In) (Out, error),
 	confirm func(context.Context, In) (Prompt[Loaded], error),
 	cfg config,
@@ -272,15 +235,18 @@ func declareConfirmed[In, Loaded, Out any](
 			if asked, err = app.confirm(ctx, req, prompt.question); asked != nil || err != nil {
 				return out, asked, err
 			}
-			out, err = function(&Confirmed[Loaded]{ConfirmedWrite[Loaded]{writing{ctx}, prompt.data}}, in)
+			out, err = function(&Confirmed[Loaded]{writing{ctx}, prompt.data}, in)
 			return out, nil, err
 		}
 	}
-	return offer(app, does, description, named, cfg, run)
+	return offer(app, effectDestructive, description, function, cfg, run)
 }
 
 func offer[In, Out any](app *App, does effect, description string, named any, cfg config, run runner[In, Out]) Func[In, Out] {
 	name := cmp.Or(cfg.name, inferFuncName(named))
+	if cfg.additive && does != effectRead {
+		does = effectWrite
+	}
 	fail := func(format string, args ...any) { panic(fmt.Errorf("holon: "+format, args...)) }
 	switch {
 	case name == "":
