@@ -159,10 +159,14 @@ func TestCallsCarryIdentity(t *testing.T) {
 }
 
 func TestResults(t *testing.T) {
+	type report struct {
+		Totals map[string]int `json:"totals"`
+	}
 	app := newApp()
 	app.Fn.Read("Ping.", ping)
 	quiet := app.Fn.Write("Touch.", touch)
 	counted := app.Fn.Read("Show.", show, holon.WithContent(func(o order) string { return "order " + o.ID }))
+	app.Fn.Read("Report.", func(context.Context, holon.NoInput) (report, error) { return report{}, nil }, holon.WithName("report"))
 	client := holontest.New(t, app)
 	if got, err := holontest.Call(t.Context(), client, counted, order{ID: "7"}); err != nil || got.ID != "7" {
 		t.Errorf("typed call = %+v, %v", got, err)
@@ -171,9 +175,10 @@ func TestResults(t *testing.T) {
 		t.Errorf("call without output = %v", err)
 	}
 	for tool, want := range map[string]string{
-		"show":  `{"content":[{"type":"text","text":"order 7"}],"structuredContent":{"id":"7"}}`,
-		"ping":  `{"content":[{"type":"text","text":"pong"}]}`,
-		"touch": `{"content":[]}`,
+		"show":   `{"content":[{"type":"text","text":"order 7"}],"structuredContent":{"id":"7"}}`,
+		"ping":   `{"content":[{"type":"text","text":"pong"}]}`,
+		"touch":  `{"content":[]}`,
+		"report": `{"content":[{"type":"text","text":"{\"totals\":{}}"}],"structuredContent":{"totals":{}}}`,
 	} {
 		params := &mcp.CallToolParams{Name: tool}
 		if tool == "show" {

@@ -377,7 +377,8 @@ func packSuccess[Out any](out Out, outputKind string, contentFn func(any) string
 	case "text":
 		text = any(out).(string)
 	case "object":
-		encoded, err := json.Marshal(out)
+		// The output schema declares a map as an object, so a nil one is written as {} rather than null.
+		encoded, err := jsonv2.Marshal(out, json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false))
 		if err != nil {
 			return nil, err
 		}
