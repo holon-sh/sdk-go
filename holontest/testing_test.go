@@ -9,6 +9,7 @@ import (
 	"log"
 	"log/slog"
 	"maps"
+	"math"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -275,6 +276,8 @@ func TestErrors(t *testing.T) {
 		"failed. The app's logs have the cause, under ":    fail("failed", func() error { return errors.New(secret) }),
 		"panicked failed. The app's logs have the cause, ": fail("panicked", func() error { panic(secret) }),
 		"broken failed. The app's logs have the cause, ":   fail("broken", func() error { return unreadable{} }),
+		"nan failed. The app's logs have the cause, ":      fail("nan", func() error { return &holon.ToolError{Message: "bad", Data: math.NaN(), Cause: errors.New(secret)} }),
+		"fn failed. The app's logs have the cause, ":       fail("fn", func() error { return &holon.ToolError{Message: "bad", Data: func() {}, Cause: errors.New(secret)} }),
 		"No such order.": fail("refused", func() error { return fmt.Errorf("load: %w", refusal) }),
 	} {
 		t.Run(function.Name(), func(t *testing.T) {
@@ -285,6 +288,8 @@ func TestErrors(t *testing.T) {
 				t.Errorf("caller saw %v", err)
 			} else if function.Name() == "refused" && !reflect.DeepEqual(failure.Data, refusal.Data) {
 				t.Errorf("caller saw data %v", failure.Data)
+			} else if function.Name() != "refused" && failure.Data != nil {
+				t.Errorf("caller saw unexpected data %v", failure.Data)
 			}
 			if !strings.Contains(logs.String(), secret) {
 				t.Errorf("logs = %q", logs.String())
