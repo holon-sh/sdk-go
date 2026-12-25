@@ -211,10 +211,12 @@ func (s *span) Validate() error {
 }
 
 func TestInputIsValidated(t *testing.T) {
-	type item struct {
+	type itemInput struct {
 		Name  string           `json:"name,omitempty" minLength:"2" maxLength:"4" pattern:"^[a-z]+$"`
 		Email string           `json:"email,omitempty" format:"email"`
 		Count int              `json:"count,omitempty" min:"1" max:"9"`
+		Big   int64            `json:"big,omitempty"`
+		Small uint             `json:"small,omitempty"`
 		Tags  []string         `json:"tags,omitempty" minItems:"1" maxItems:"2"`
 		At    *time.Time       `json:"at,omitempty"`
 		Any   json.RawMessage  `json:"any,omitempty"`
@@ -223,17 +225,31 @@ func TestInputIsValidated(t *testing.T) {
 		Photo []byte           `json:"photo,omitempty"`
 	}
 	app := newApp()
-	app.Fn.Read("Echo.", func(_ context.Context, in item) (item, error) { return in, nil }, holon.WithName("item"))
+	app.Fn.Read("Echo.", func(_ context.Context, in itemInput) (itemInput, error) { return in, nil }, holon.WithName("item"))
 	app.Fn.Read("Window.", func(_ context.Context, in window) (window, error) { return in, nil }, holon.WithName("window"))
 	app.Fn.Read("Span.", func(_ context.Context, in span) (span, error) { return in, nil }, holon.WithName("span"))
 	app.Fn.Read("Ping.", ping)
 	client := holontest.New(t, app)
-	const accepted = `{"name":"lamp","email":"ada@example.com","count":9,"tags":["a","b"],"at":"2026-12-24T15:00:00Z","any":{"x":1},"opt":[1],"id":"826d3a8c-aaaa-4709-bcc2-1eed556974a2","photo":"aGk="}`
-	result := raw(t, client, &mcp.CallToolParams{Name: "item", Arguments: json.RawMessage(accepted)})
-	var got, want any
-	sent, _ := json.Marshal(result.StructuredContent)
-	if errors.Join(json.Unmarshal(sent, &got), json.Unmarshal([]byte(accepted), &want)) != nil || !reflect.DeepEqual(got, want) {
-		t.Errorf("valid input reached the handler as %s", sent)
+	for _, tc := range []struct{ raw, want string }{
+		{
+			`{"name":"lamp","email":"ada@example.com","count":9,"tags":["a","b"],"at":"2026-12-24T15:00:00Z","any":{"x":1},"opt":[1],"id":"826d3a8c-aaaa-4709-bcc2-1eed556974a2","photo":"aGk="}`,
+			`{"name":"lamp","email":"ada@example.com","count":9,"tags":["a","b"],"at":"2026-12-24T15:00:00Z","any":{"x":1},"opt":[1],"id":"826d3a8c-aaaa-4709-bcc2-1eed556974a2","photo":"aGk="}`,
+		},
+		{
+			`{"count":7.0,"big":1e2,"small":3.0,"at":"2026-01-01t00:00:00z"}`,
+			`{"count":7,"big":100,"small":3,"at":"2026-01-01T00:00:00Z"}`,
+		},
+		{
+			`{"big":9007199254740993}`,
+			`{"big":9007199254740993}`,
+		},
+	} {
+		result := raw(t, client, &mcp.CallToolParams{Name: "item", Arguments: json.RawMessage(tc.raw)})
+		var got, want any
+		sent, _ := json.Marshal(result.StructuredContent)
+		if result.IsError || errors.Join(json.Unmarshal(sent, &got), json.Unmarshal([]byte(tc.want), &want)) != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("valid input %s reached the handler as isError=%v %s", tc.raw, result.IsError, sent)
+		}
 	}
 	for _, tc := range []struct{ tool, input, want string }{
 		{"item", `{"name":"x"}`, "Input validation error"},
@@ -243,6 +259,10 @@ func TestInputIsValidated(t *testing.T) {
 		{"item", `{"count":0}`, "Input validation error"},
 		{"item", `{"count":10}`, "Input validation error"},
 		{"item", `{"count":"9"}`, "Input validation error"},
+		{"item", `{"count":7.5}`, "/count"},
+		{"item", `{"big":99999999999999999999}`, "/big"},
+		{"item", `{"big":9223372036854775808}`, "at /big: value out of range"},
+		{"item", `{"small":-1}`, "/small"},
 		{"item", `{"tags":[]}`, "Input validation error"},
 		{"item", `{"tags":null}`, "Input validation error"},
 		{"item", `{"count":0,"count":1}`, "duplicate"},
@@ -253,8 +273,8 @@ func TestInputIsValidated(t *testing.T) {
 		{"span", `{"min":-1}`, `"text":"min is negative"}],"structuredContent":{"field":"min"}`},
 	} {
 		result := raw(t, client, &mcp.CallToolParams{Name: tc.tool, Arguments: json.RawMessage(tc.input)})
-		if sent, _ := json.Marshal(result); !result.IsError || !strings.Contains(string(sent), tc.want) {
-			t.Errorf("%s %s = %s, want %q", tc.tool, tc.input, sent, tc.want)
+		if sent, _ := json.Marshal(result); !result.IsError || !strings.Contains(string(sent), tc.want) || strings.Contains(string(sent), "itemInput") {
+			t.Errorf("%s %s = %s, want %q without Go struct name", tc.tool, tc.input, sent, tc.want)
 		}
 	}
 }

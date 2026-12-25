@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"regexp"
 	"slices"
@@ -112,11 +113,11 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 	case reflect.Int64:
 		schema.Minimum, schema.Maximum = new(float64(math.MinInt64)), new(float64(math.MaxInt64))
 	case reflect.Uint:
-		schema.Minimum, schema.Maximum = new(float64(0)), new(float64(math.MaxUint))
+		schema.Maximum = new(float64(math.MaxUint))
 	case reflect.Uint64:
-		schema.Minimum, schema.Maximum = new(float64(0)), new(float64(math.MaxUint64))
+		schema.Maximum = new(float64(math.MaxUint64))
 	case reflect.Uintptr:
-		schema.Minimum, schema.Maximum = new(float64(0)), new(float64(^uintptr(0)))
+		schema.Maximum = new(float64(^uintptr(0)))
 	case reflect.Interface:
 		return fmt.Errorf("holon: %s uses untyped interface %v; name a concrete type or json.RawMessage", where, rt)
 	case reflect.Map:
@@ -308,39 +309,51 @@ var (
 			if d.PeekKind() != '0' {
 				return errors.ErrUnsupported
 			}
-			rv := reflect.ValueOf(dst)
-			if rv.Kind() != reflect.Pointer || rv.IsNil() {
-				return errors.ErrUnsupported
-			}
-			elem := rv.Elem()
-			kind := elem.Kind()
-			signed := kind >= reflect.Int && kind <= reflect.Int64
-			unsigned := kind >= reflect.Uint && kind <= reflect.Uintptr
-			if !signed && !unsigned {
+			elem := reflect.ValueOf(dst).Elem()
+			if !elem.CanInt() && !elem.CanUint() {
 				return errors.ErrUnsupported
 			}
 			tok, err := d.ReadToken()
 			if err != nil {
 				return err
 			}
-			bits := elem.Type().Bits()
-			if signed {
-				n, err := parseJSONInt(tok.String(), bits)
-				if err != nil {
-					return err
-				}
-				elem.SetInt(n)
-				return nil
-			}
-			u, err := parseJSONUint(tok.String(), bits)
-			if err != nil {
-				return err
-			}
-			elem.SetUint(u)
-			return nil
+			return unmarshalJSONInteger(tok.String(), elem)
 		}),
 	)
 )
+
+func unmarshalJSONInteger(s string, elem reflect.Value) error {
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		exp, err := strconv.ParseInt(s[i+1:], 10, 64)
+		if err != nil || exp < -int64(len(s)) || exp > int64(len(s))+20 {
+			switch {
+			case strings.Trim(s[:i], "-0.") == "":
+				s = "0"
+			case err == nil && exp < 0 || strings.HasPrefix(s[i+1:], "-"):
+				return errNotAnInteger
+			default:
+				return strconv.ErrRange
+			}
+		}
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || !r.IsInt() {
+		return errNotAnInteger
+	}
+	n := r.Num()
+	if elem.CanInt() {
+		if !n.IsInt64() || elem.OverflowInt(n.Int64()) {
+			return strconv.ErrRange
+		}
+		elem.SetInt(n.Int64())
+		return nil
+	}
+	if !n.IsUint64() || elem.OverflowUint(n.Uint64()) {
+		return strconv.ErrRange
+	}
+	elem.SetUint(n.Uint64())
+	return nil
+}
 
 func unmarshalInput(raw json.RawMessage, dst any) error {
 	err := jsonv2.Unmarshal(
@@ -350,114 +363,26 @@ func unmarshalInput(raw json.RawMessage, dst any) error {
 		jsontext.AllowDuplicateNames(false),
 		jsonv2.WithUnmarshalers(inputUnmarshalers),
 	)
-	if err != nil {
-		return errors.New(formatUnmarshalError(err))
+	if err == nil {
+		return nil
 	}
-	return nil
-}
-
-func formatUnmarshalError(err error) string {
 	if se, ok := errors.AsType[*jsonv2.SemanticError](err); ok {
-		where := cmp.Or(string(se.JSONPointer), "/")
 		reason := "invalid value"
 		switch {
 		case errors.Is(se.Err, strconv.ErrRange):
 			reason = "value out of range"
-		case errors.Is(se.Err, errNotAnInteger):
-			reason = errNotAnInteger.Error()
 		case se.Err != nil:
 			if _, nested := errors.AsType[*jsonv2.SemanticError](se.Err); !nested {
 				reason = se.Err.Error()
 			}
 		}
-		return fmt.Sprintf("at %s: %s", where, reason)
+		return fmt.Errorf("at %s: %s", cmp.Or(string(se.JSONPointer), "/"), reason)
 	}
 	if syn, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
 		if syn.JSONPointer != "" {
-			return fmt.Sprintf("at %s: %v", syn.JSONPointer, syn.Err)
+			return fmt.Errorf("at %s: %v", syn.JSONPointer, syn.Err)
 		}
-		return syn.Err.Error()
+		return syn.Err
 	}
-	return "invalid JSON input"
-}
-
-func parseJSONInt(raw string, bits int) (int64, error) {
-	dec, err := normalizeJSONInteger(raw)
-	if err != nil {
-		return 0, err
-	}
-	return strconv.ParseInt(dec, 10, bits)
-}
-
-func parseJSONUint(raw string, bits int) (uint64, error) {
-	dec, err := normalizeJSONInteger(raw)
-	if err != nil {
-		return 0, err
-	}
-	if strings.HasPrefix(dec, "-") {
-		return 0, strconv.ErrRange
-	}
-	return strconv.ParseUint(dec, 10, bits)
-}
-
-func normalizeJSONInteger(raw string) (string, error) {
-	if !strings.ContainsAny(raw, ".eE") {
-		if raw == "-0" {
-			return "0", nil
-		}
-		return raw, nil
-	}
-	s := raw
-	neg := strings.HasPrefix(s, "-")
-	if neg {
-		s = s[1:]
-	}
-	mantissa := s
-	expStr := ""
-	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		mantissa, expStr = s[:i], s[i+1:]
-	}
-	intPart, fracPart, _ := strings.Cut(mantissa, ".")
-	digits := strings.TrimLeft(intPart+fracPart, "0")
-	if digits == "" {
-		return "0", nil
-	}
-	var exp int64
-	if expStr != "" {
-		parsed, err := strconv.ParseInt(expStr, 10, 64)
-		if err != nil {
-			if strings.HasPrefix(expStr, "-") {
-				return "", errNotAnInteger
-			}
-			return "", strconv.ErrRange
-		}
-		exp = parsed
-	}
-	maxShift := int64(len(raw))
-	if exp < -maxShift {
-		return "", errNotAnInteger
-	}
-	if exp > maxShift+20 {
-		return "", strconv.ErrRange
-	}
-	trimmed := strings.TrimRight(digits, "0")
-	exp += int64(len(digits)-len(trimmed)) - int64(len(fracPart))
-	if exp < 0 {
-		return "", errNotAnInteger
-	}
-	if int64(len(trimmed))+exp > 20 {
-		return "", strconv.ErrRange
-	}
-	var buf [21]byte
-	n := 0
-	if neg {
-		buf[n] = '-'
-		n++
-	}
-	n += copy(buf[n:], trimmed)
-	for range exp {
-		buf[n] = '0'
-		n++
-	}
-	return string(buf[:n]), nil
+	return errors.New("invalid JSON input")
 }
