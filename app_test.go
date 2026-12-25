@@ -60,6 +60,79 @@ func TestContextsDoNotPassForStronger(t *testing.T) {
 	if reflect.TypeFor[context.Context]().Implements(reflect.TypeFor[holon.WriteContext]()) {
 		t.Error("a context passes for one that may do more")
 	}
+
+	type embedWrite struct{ holon.WriteContext }
+	var (
+		mutated bool
+		stashed holon.WriteContext
+	)
+	writeHelper := func(ctx holon.WriteContext) string {
+		who := holon.Context(ctx).Principal.Subject
+		mutated = true
+		return "write:" + who
+	}
+
+	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/effects", Version: "0.1.0", Description: "Effect checks"})
+	writeTool := app.Fn.Write("Write.", func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
+		return writeHelper(ctx), nil
+	}, holon.WithName("write"))
+	nonDestructive := app.Fn.Write("Non-destructive.", func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
+		return writeHelper(ctx), nil
+	}, holon.WithName("nonDestructive"), holon.WithNonDestructive())
+	confirmed := app.Fn.WriteConfirmed("Confirmed.",
+		func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
+			stashed = ctx
+			return writeHelper(ctx), nil
+		},
+		func(context.Context, holon.NoInput) (holon.Question, error) { return holon.Ask("Confirm?"), nil },
+		holon.WithName("confirmed"))
+
+	ada := holontest.New(t, app, holontest.As("ada"))
+	if got, err := holontest.Call(t.Context(), ada, writeTool, holon.NoInput{}); err != nil || got != "write:ada" {
+		t.Fatalf("write = %q, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), ada, nonDestructive, holon.NoInput{}); err != nil || got != "write:ada" {
+		t.Fatalf("nonDestructive = %q, %v", got, err)
+	}
+	if got, err := holontest.CallConfirmed(t.Context(), ada, confirmed, holon.NoInput{}, "Confirm?"); err != nil || got != "write:ada" {
+		t.Fatalf("confirmed = %q, %v", got, err)
+	}
+
+	for name, forge := range map[string]func(context.Context) holon.WriteContext{
+		"embedNilWriteIface": func(ctx context.Context) holon.WriteContext {
+			return struct {
+				context.Context
+				embedWrite
+			}{Context: ctx}
+		},
+		"stashedWrite": func(context.Context) holon.WriteContext { return stashed },
+		"stashedInRead": func(ctx context.Context) holon.WriteContext {
+			return struct {
+				context.Context
+				embedWrite
+			}{Context: ctx, embedWrite: embedWrite{stashed}}
+		},
+	} {
+		tool := app.Fn.Read("Forge.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+			return writeHelper(forge(ctx)), nil
+		}, holon.WithName(name))
+		mutated = false
+		if got, err := holontest.Call(t.Context(), ada, tool, holon.NoInput{}); err == nil || mutated {
+			t.Errorf("%s succeeded (got=%q, err=%v, mutated=%v)", name, got, err, mutated)
+		}
+	}
+	confirmForge := app.Fn.WriteConfirmed("Forge in confirm.",
+		func(holon.WriteContext, holon.NoInput) (string, error) { return "ok", nil },
+		func(ctx context.Context, _ holon.NoInput) (holon.Question, error) {
+			return holon.Ask(writeHelper(struct {
+				context.Context
+				embedWrite
+			}{Context: ctx})), nil
+		}, holon.WithName("confirmForge"))
+	mutated = false
+	if _, err := holontest.Call(t.Context(), ada, confirmForge, holon.NoInput{}); err == nil || mutated {
+		t.Errorf("confirmForge bypassed read-only confirm (err=%v, mutated=%v)", err, mutated)
+	}
 }
 
 func readPage(t *testing.T, app *holon.App) (string, error) {

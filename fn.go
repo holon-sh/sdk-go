@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -175,11 +176,40 @@ type WriteContext interface {
 	declaredWrite()
 }
 
+func requireWrite(ctx context.Context) {
+	if r := runningIn(ctx); r.effect < effectWrite {
+		panic(fmt.Sprintf("holon: WriteContext used inside a %s function", r.effect))
+	}
+}
+
+func verifyWrite(ctx context.Context) {
+	if w, ok := ctx.(WriteContext); ok {
+		w.declaredWrite()
+		requireWrite(ctx)
+	}
+}
+
 type callContext = context.Context
 
-type writing struct{ callContext }
+type writing struct {
+	callContext
+	ended *atomic.Bool
+}
 
-func (writing) declaredWrite() {}
+func (w *writing) declaredWrite() {
+	if w == nil || w.callContext == nil || w.ended == nil || w.ended.Load() {
+		panic("holon: unsealed WriteContext")
+	}
+	requireWrite(w.callContext)
+}
+
+func runWrite[In, Out any](ctx context.Context, in In, function func(WriteContext, In) (Out, error)) (Out, error) {
+	ended := new(atomic.Bool)
+	defer ended.Store(true)
+	w := &writing{ctx, ended}
+	w.declaredWrite()
+	return function(w, in)
+}
 
 // Question is what a confirmation callback asks the caller before a function runs. The zero Question asks nothing, and
 // the function runs at once.
@@ -201,7 +231,7 @@ func (q Question) Typed(text string) Question {
 }
 
 func writes[In, Out any](function func(WriteContext, In) (Out, error)) func(context.Context, In) (Out, error) {
-	return func(ctx context.Context, in In) (Out, error) { return function(writing{ctx}, in) }
+	return func(ctx context.Context, in In) (Out, error) { return runWrite(ctx, in, function) }
 }
 
 func offer[In, Out any](

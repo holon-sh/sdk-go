@@ -96,6 +96,7 @@ type requestScope struct {
 // belong to a request, or if the app does not run on the platform (see [App.Handler]). The result shares memory with
 // the request, so it must not be modified.
 func Context(ctx context.Context) RequestContext {
+	verifyWrite(ctx)
 	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
 		return scope.identity
 	}
