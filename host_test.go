@@ -406,6 +406,25 @@ func TestRequestContext(t *testing.T) {
 	})
 }
 
+func TestClusterHostOnLoopback(t *testing.T) {
+	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/app", Version: "1", Description: "App"})
+	for platform, want := range map[bool]int{true: http.StatusOK, false: http.StatusForbidden} {
+		server := httptest.NewServer(app.Handler(platform))
+		defer server.Close()
+		request, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		request.Host = "app-orders.holon-s-1.svc.cluster.local:3000"
+		request.Header = http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		if body, _ := io.ReadAll(response.Body); response.StatusCode != want {
+			t.Errorf("platform=%t: got %d %s, want %d", platform, response.StatusCode, body, want)
+		}
+	}
+}
+
 func TestCallerIdentifier(t *testing.T) {
 	if got, err := (holon.Caller{App: "my-app", Session: "alice-dev"}).Identifier(); err != nil || !strings.HasPrefix(got, "dev_my_app_alice_dev_") {
 		t.Errorf("dev identifier = %q, %v", got, err)

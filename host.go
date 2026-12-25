@@ -355,7 +355,8 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 				limit += (app.(*App).maxInlineBytes() + 2) / 3 * 4
 			}
 			mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
-				&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: limit}).ServeHTTP(w, r)
+				// On the platform, an app run from source listens on loopback behind a proxy that keeps its cluster Host.
+				&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: limit, DisableLocalhostProtection: platform}).ServeHTTP(w, r)
 		case site.files != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 			frontend(w, r, site)
 		default:
