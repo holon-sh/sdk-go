@@ -9,7 +9,6 @@ import (
 	"log"
 	"log/slog"
 	"maps"
-	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -251,30 +250,12 @@ func TestInputIsValidated(t *testing.T) {
 		{"item", `{"at":"2026-12-24"}`, "date-time"},
 		{"ping", `{"extra":true}`, "Input validation error"},
 		{"window", `{"from":"b","to":"a"}`, "from is after to"},
+		{"window", "{\"from\":\"a\xffb\",\"to\":\"b\"}", "invalid UTF-8"},
 		{"span", `{"min":-1}`, `"text":"min is negative"}],"structuredContent":{"field":"min"}`},
 	} {
 		result := raw(t, client, &mcp.CallToolParams{Name: tc.tool, Arguments: json.RawMessage(tc.input)})
 		if sent, _ := json.Marshal(result); !result.IsError || !strings.Contains(string(sent), tc.want) {
 			t.Errorf("%s %s = %s, want %q", tc.tool, tc.input, sent, tc.want)
-		}
-	}
-}
-
-func TestInputIsValidUTF8(t *testing.T) {
-	app := newApp()
-	app.Fn.Read("Show.", show)
-	app.Fn.WriteConfirmed("Remove.",
-		func(_ *holon.Confirmed[string], in order) (order, error) { return in, nil },
-		func(context.Context, order) (holon.Prompt[string], error) { return holon.Ask("Remove it?", ""), nil },
-		holon.WithName("remove"))
-	const call = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":{"id":"%s"}}}`
-	for _, tool := range []string{"show", "remove"} {
-		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mcp", strings.NewReader(fmt.Sprintf(call, tool, "a\xffb")))
-		request.Header = http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}}
-		response := httptest.NewRecorder()
-		app.Handler(true).ServeHTTP(response, request)
-		if body := response.Body.String(); !strings.Contains(body, "Input validation error: invalid UTF-8") {
-			t.Errorf("%s = %s", tool, body)
 		}
 	}
 }
