@@ -89,12 +89,12 @@ func outputSchema[Out any](toolName string) (string, any, func(json.RawMessage) 
 	return kind, schema, validate, err
 }
 
-func buildStructSchema[T any](where string, nonNullSlices bool) (*jsonschema.Schema, error) {
+func buildStructSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error) {
 	rt := reflect.TypeFor[T]()
 	if rt.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
 	}
-	schema, err := buildSchema[T](where, nonNullSlices)
+	schema, err := buildSchema[T](where, isOutput)
 	if err != nil {
 		return nil, err
 	}
@@ -104,13 +104,13 @@ func buildStructSchema[T any](where string, nonNullSlices bool) (*jsonschema.Sch
 	return schema, nil
 }
 
-func buildSchema[T any](where string, nonNullSlices bool) (*jsonschema.Schema, error) {
+func buildSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error) {
 	rt := reflect.TypeFor[T]()
 	schema, err := jsonschema.For[T](defaultForOptions)
 	if err != nil {
 		return nil, fmt.Errorf("holon: %s schema error: %w", where, err)
 	}
-	if err := enrichType(rt, schema, where, nonNullSlices); err != nil {
+	if err := enrichType(rt, schema, where, isOutput); err != nil {
 		return nil, err
 	}
 	elem := rt
@@ -123,7 +123,7 @@ func buildSchema[T any](where string, nonNullSlices bool) (*jsonschema.Schema, e
 	return schema, nil
 }
 
-func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, nonNullSlices bool) error {
+func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutput bool) error {
 	pointer := rt.Kind() == reflect.Pointer
 	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()
@@ -136,7 +136,7 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, nonNul
 		return nil
 	case isText(rt):
 		text := jsonschema.Schema{Type: "string", Description: schema.Description}
-		if pointer || !nonNullSlices && schema.Type == "" {
+		if pointer || !isOutput && schema.Type == "" {
 			text.Type, text.Types = "", []string{"null", "string"}
 		}
 		*schema = text
@@ -161,12 +161,12 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, nonNul
 		if rt.Key().Kind() != reflect.String {
 			return fmt.Errorf("holon: %s uses map key type %v; use string keys", where, rt.Key())
 		}
-		return enrichType(rt.Elem(), schema.AdditionalProperties, where+"[*]", nonNullSlices)
+		return enrichType(rt.Elem(), schema.AdditionalProperties, where+"[*]", isOutput)
 	case reflect.Slice, reflect.Array:
-		if nonNullSlices && !pointer && rt.Kind() == reflect.Slice {
+		if isOutput && !pointer && rt.Kind() == reflect.Slice {
 			schema.Type, schema.Types = "array", nil
 		}
-		return enrichType(rt.Elem(), schema.Items, where+"[]", nonNullSlices)
+		return enrichType(rt.Elem(), schema.Items, where+"[]", isOutput)
 	case reflect.Struct:
 		for _, sf := range reflect.VisibleFields(rt) {
 			name, opts, _ := strings.Cut(sf.Tag.Get("json"), ",")
@@ -178,11 +178,15 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, nonNul
 			if slices.Contains(strings.Split(opts, ","), "string") {
 				return fmt.Errorf("holon: %s.%s uses json \",string\" tag, which is unsupported", where, name)
 			}
-			if err := enrichType(sf.Type, prop, where+"."+name, nonNullSlices); err != nil {
+			if err := enrichType(sf.Type, prop, where+"."+name, isOutput); err != nil {
 				return err
 			}
 			if err := applyFieldTags(sf, prop, where+"."+name); err != nil {
 				return err
+			}
+			// A nil pointer in a result is written as null, which its enum must list too.
+			if isOutput && prop.Enum != nil && slices.Contains(prop.Types, "null") {
+				prop.Enum = append(prop.Enum, nil)
 			}
 		}
 	}
