@@ -79,7 +79,8 @@ func checkEventSource[In any](cfg config, input, output any) error {
 	var lists []*jsonschema.Schema
 	if outputs, _ := output.(*jsonschema.Schema); outputs != nil {
 		for _, property := range outputs.Properties {
-			if property.Type == "array" || slices.Contains(property.Types, "array") {
+			// Holon looks for the rows' schema in this type alone, and not in a list that can be null.
+			if property.Type == "array" {
 				lists = append(lists, property)
 			}
 		}

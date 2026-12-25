@@ -300,6 +300,7 @@ func TestInvalidFunctions(t *testing.T) {
 		{sourcing[after, string](), "this one holds 0"},
 		{sourcing[after, sample](), "this one holds 0"},
 		{sourcing[after, twoLists](), "this one holds 2"},
+		{sourcing[after, struct{ Rows *[]row }](), "this one holds 0"},
 		{sourcing[after, []string](), "rows that each have an id"},
 		{sourcing[after, []sample](), "rows that each have an id"},
 		{sourcing[after, []maybeID](), "rows that each have an id"},
