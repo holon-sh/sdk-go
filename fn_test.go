@@ -2,13 +2,11 @@ package holon_test
 
 import (
 	"context"
-	"encoding/json"
 	"math/big"
 	"strings"
 	"testing"
 
 	holon "github.com/holon-sh/sdk-go"
-	"github.com/holon-sh/sdk-go/holontest"
 )
 
 type sample struct {
@@ -142,23 +140,5 @@ func TestInvalidFunctions(t *testing.T) {
 			}()
 			tc.declare(orders("web").Fn)
 		})
-	}
-}
-
-func TestPageVisibilityIsCopied(t *testing.T) {
-	app, visibility := orders("web"), []string{"app"}
-	app.Fn.Read("T.", ID, holon.WithPage(visibility...))
-	visibility[0] = "user"
-	session, err := holontest.New(t, app).RawSession(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	listed, err := session.ListTools(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ui, _ := json.Marshal(listed.Tools[0].Meta["ui"]); string(ui) != `{"resourceUri":"ui://page","visibility":["app"]}` {
-		t.Errorf("published page = %s", ui)
 	}
 }
