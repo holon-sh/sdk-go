@@ -361,6 +361,7 @@ func unmarshalInput(raw json.RawMessage, dst any) error {
 		json.DefaultOptionsV1(),
 		json.ReportErrorsWithLegacySemantics(false),
 		jsontext.AllowDuplicateNames(false),
+		jsontext.AllowInvalidUTF8(false),
 		jsonv2.WithUnmarshalers(inputUnmarshalers),
 	)
 	if err == nil {
