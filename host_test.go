@@ -581,6 +581,46 @@ func TestPeerCalls(t *testing.T) {
 	}
 }
 
+func TestPeerCallEndsWithItsRequest(t *testing.T) {
+	started, ended := make(chan struct{}, 1), make(chan struct{}, 1)
+	peer := holon.MustNewApp(holon.AppConfig{Name: "com.example/peer", Version: "1", Description: "Waits"})
+	peer.Fn.Read("Wait until the caller hangs up.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		ended <- struct{}{}
+		return "", ctx.Err()
+	}, holon.WithName("wait"))
+	served := httptest.NewServer(peer.Handler(true))
+	defer served.Close()
+	t.Setenv("PEER_MCP_URL", served.URL+"/mcp")
+	session, err := holon.Connect(t.Context(), "peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	for name, acting := range map[string]func(context.Context) context.Context{
+		"its caller": func(ctx context.Context) context.Context { return ctx },
+		"ActAs":      func(ctx context.Context) context.Context { return holon.ActAs(ctx, "alice") },
+		"AsApp":      holon.AsApp,
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := holon.MustNewApp(holon.AppConfig{Name: "com.example/app", Version: "1", Description: "Calls a peer"})
+			app.Fn.Read("Wait for the peer.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+				_, err := session.CallTool(acting(ctx), &mcp.CallToolParams{Name: "wait"})
+				return "", err
+			}, holon.WithName("wait"))
+			origin := httptest.NewServer(app.Handler(true))
+			defer origin.Close()
+			ctx, hangUp := context.WithCancel(t.Context())
+			defer hangUp()
+			go func() { _, _ = tryTool(ctx, origin.URL+"/mcp", nil, "wait") }()
+			receive(t, started)
+			hangUp()
+			receive(t, ended)
+		})
+	}
+}
+
 func TestFrontend(t *testing.T) {
 	t.Chdir(t.TempDir())
 	origin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend("web"))

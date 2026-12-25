@@ -32,8 +32,9 @@ const (
 	// markdownType is Markdown's media type with the charset that [RFC 7763 §2] requires.
 	//
 	// [RFC 7763 §2]: https://www.rfc-editor.org/rfc/rfc7763.html#section-2
-	markdownType    = "text/markdown; charset=utf-8"
-	shutdownTimeout = 5 * time.Second
+	markdownType = "text/markdown; charset=utf-8"
+	// shutdownTimeout ends within the 60 seconds the platform gives an app to stop, 5 of which pass before SIGTERM.
+	shutdownTimeout = 50 * time.Second
 )
 
 // Principal is the signed-in person or service that made a request.
@@ -281,7 +282,7 @@ func WithFrontend(dir string, opts ...FrontendOption) Option {
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
 // the process receives SIGTERM, after which subscriptions end and other requests in flight finish.
 //
-// Those requests have 5 seconds to finish before their connections are closed. After SIGTERM, Serve returns nil if they
+// Those requests have 50 seconds to finish before their connections are closed. After SIGTERM, Serve returns nil if they
 // finish in time and [context.DeadlineExceeded] if they do not. When ctx ends, it returns ctx.Err() either way. It
 // returns a failure to listen or serve as it is.
 func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
