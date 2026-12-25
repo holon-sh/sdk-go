@@ -1,12 +1,16 @@
 package holon_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -157,8 +161,33 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 	dist := t.TempDir() + "/dist"
 	fromDir := holon.MustNewApp(holon.AppConfig{Name: "com.example/orders", Version: "1", Description: "Orders", PageDir: dist})
 	dirOrigin, _ := serving(t.Context(), t, fromDir.Serve)
-	if _, err := readPage(t, fromDir); err == nil || !strings.Contains(err.Error(), "The app's page has not been built.") {
-		t.Fatalf("before the build = %v", err)
+	logs, logger, output, flags := new(bytes.Buffer), slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	defer func() {
+		slog.SetDefault(logger)
+		log.SetOutput(output)
+		log.SetFlags(flags)
+	}()
+	for _, stage := range []struct {
+		files       map[string]string
+		want, cause string
+	}{
+		{nil, "The app's page has not been built.", ""},
+		{map[string]string{"mcp/index.html/keep": ""}, "The app's page could not be read.", dist + "/mcp/index.html"},
+		{map[string]string{"index.html/keep": ""}, "The app's page could not be read.", dist + "/index.html"},
+		{map[string]string{"mcp": "", "index.html": "<h1>Orders</h1>"}, "<h1>Orders</h1>", ""},
+	} {
+		writeFiles(t, dist, stage.files)
+		got, err := readPage(t, fromDir)
+		if err != nil {
+			got = err.Error()
+		}
+		if !strings.Contains(got, stage.want) || strings.Contains(got, dist) || !strings.Contains(logs.String(), stage.cause) {
+			t.Errorf("ui://page over %v = %q, want %q; logs: %s", stage.files, got, stage.want, logs)
+		}
+		if err := os.RemoveAll(dist); err != nil {
+			t.Fatal(err)
+		}
 	}
 	writeFiles(t, dist, map[string]string{"mcp/index.html": "<h1>MCP</h1>", "web/index.html": "<h1>Web</h1>", "web/index.md": "# Web\n"})
 	embedded := holon.MustNewApp(holon.AppConfig{
