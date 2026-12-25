@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -358,7 +359,7 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				result, err = failure(ctx, tool, fmt.Errorf("panic: %v", r)), nil
+				result, err = failure(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack())), nil
 			}
 		}()
 		if len(req.Params.Arguments) == 0 {
