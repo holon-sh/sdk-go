@@ -3,12 +3,14 @@ package holon_test
 import (
 	"context"
 	"math/big"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/ext/files"
+	"github.com/holon-sh/sdk-go/holontest"
 )
 
 type sample struct {
@@ -77,9 +79,42 @@ func TestIntegerBoundPrecision(t *testing.T) {
 	}
 }
 
-func reading[In any](opts ...holon.FnOption) func(holon.Fn) {
+func reading[In any](opts ...holon.ReadOption) func(holon.Fn) {
 	return func(fn holon.Fn) {
-		fn.Read("T.", func(context.Context, In) (sample, error) { return sample{}, nil }, append([]holon.FnOption{holon.WithName("f")}, opts...)...)
+		fn.Read("T.", func(context.Context, In) (sample, error) { return sample{}, nil }, append([]holon.ReadOption{holon.WithName("f")}, opts...)...)
+	}
+}
+
+func sourcing[In, Out any](opts ...holon.ReadOption) func(holon.Fn) {
+	now := func(context.Context, In) (holon.Cursor, error) { return "", nil }
+	return func(fn holon.Fn) {
+		fn.Read("T.", func(context.Context, In) (Out, error) { return *new(Out), nil }, append(opts, holon.WithName("f"), holon.WithNow(now))...)
+	}
+}
+
+func TestMarks(t *testing.T) {
+	type orders struct {
+		Orders []*row `json:"orders"`
+		Total  int    `json:"total"`
+	}
+	app := newReports()
+	sourcing[after, orders]()(app.Fn)
+	listed, err := connect(t, holontest.New(t, app.App)).ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	for _, tool := range listed.Tools {
+		got[tool.Name] = tool.Meta["sh.holon/fn"]
+	}
+	want := map[string]any{
+		"export": map[string]any{"effect": "destructive", "output": "object", "confirm": false, "task": true},
+		"wipe":   map[string]any{"effect": "destructive", "output": "object", "confirm": true, "task": true},
+		"hello":  map[string]any{"effect": "read", "output": "object", "confirm": false},
+		"f":      map[string]any{"effect": "read", "output": "object", "confirm": false, "now": true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("marks = %v, want %v", got, want)
 	}
 }
 
@@ -169,6 +204,22 @@ func TestInvalidFunctions(t *testing.T) {
 		badMaxSize struct {
 			Report files.File `json:"report" maxSize:"5MB"`
 		}
+		textPlace struct {
+			Since string `json:"since,omitempty"`
+		}
+		required struct {
+			Since holon.Cursor `json:"since"`
+		}
+		twoLists struct {
+			Rows []row    `json:"rows"`
+			Tags []string `json:"tags"`
+		}
+		maybeID struct {
+			ID string `json:"id,omitempty"`
+		}
+		realID struct {
+			ID float64 `json:"id"`
+		}
 	)
 	for _, tc := range []struct {
 		declare func(holon.Fn)
@@ -239,6 +290,21 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[sample](holon.WithMeta(map[string]any{"sh.holon/fn": "forged"})), `reserved key "sh.holon/fn"`},
 		{func(holon.Fn) { reading[sample](holon.WithPage())(orders("").Fn) }, "AppConfig.Page and PageDir are unset"},
 		{reading[sample](holon.WithPage("user")), "invalid page visibility"},
+		{reading[after](holon.WithNow[after](nil)), "nil function"},
+		{reading[after](holon.WithNow(func(context.Context, sample) (holon.Cursor, error) { return "", nil })), "WithNow expects"},
+		{sourcing[after, []row](holon.WithTask()), "both WithNow and WithTask"},
+		{sourcing[sample, []row](), "Since holon.Cursor"},
+		{sourcing[holon.NoInput, []row](), "Since holon.Cursor"},
+		{sourcing[textPlace, []row](), "Since holon.Cursor"},
+		{sourcing[required, []row](), "Since holon.Cursor"},
+		{sourcing[after, string](), "this one holds 0"},
+		{sourcing[after, sample](), "this one holds 0"},
+		{sourcing[after, twoLists](), "this one holds 2"},
+		{sourcing[after, struct{ Rows *[]row }](), "this one holds 0"},
+		{sourcing[after, []string](), "rows that each have an id"},
+		{sourcing[after, []sample](), "rows that each have an id"},
+		{sourcing[after, []maybeID](), "rows that each have an id"},
+		{sourcing[after, []realID](), "rows that each have an id"},
 		{reading[sample](holon.WithPage(), holon.WithMeta(map[string]any{"ui": ""})), `reserved key "ui"`},
 	} {
 		t.Run(tc.want, func(t *testing.T) { rejects(t, tc.declare, tc.want) })
