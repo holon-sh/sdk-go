@@ -21,6 +21,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 	"uuid"
@@ -190,10 +191,15 @@ func NewApp(cfg AppConfig) (*App, error) {
 
 	if site.files != nil {
 		srv.AddResource(&mcp.Resource{URI: pageURI, Name: "Page", MIMEType: pageMIMEType},
-			func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			func(ctx context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 				page, err := readPage(site.files)
 				if err != nil {
-					return nil, errors.New("The app's page has not been built.")
+					message := "The app's page has not been built."
+					if !errors.Is(err, fs.ErrNotExist) {
+						slog.ErrorContext(ctx, pageURI+" failed", "cause", fmt.Sprintf("%.4096v", err))
+						message = "The app's page could not be read. The app's logs have the cause."
+					}
+					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: message}
 				}
 				return &mcp.ReadResourceResult{
 					Contents: []*mcp.ResourceContents{{URI: pageURI, MIMEType: pageMIMEType, Text: string(page)}},
@@ -329,10 +335,11 @@ func (a *App) Serve(ctx context.Context) error {
 }
 
 func readPage(files fs.FS) ([]byte, error) {
-	if page, err := fs.ReadFile(files, "mcp/index.html"); err == nil {
-		return page, nil
+	page, err := fs.ReadFile(files, "mcp/index.html")
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return fs.ReadFile(files, "index.html")
 	}
-	return fs.ReadFile(files, "index.html")
+	return page, err
 }
 
 func hasPage(files fs.FS) bool {
