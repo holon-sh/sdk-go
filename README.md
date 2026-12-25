@@ -73,6 +73,58 @@ hub.HubSearch(ctx, huggingface.HubRepoSearchInput{Query: &query})
 
 Sessions can be shared across requests. Calls carry the requester's identity from `ctx` (valid for up to 5 minutes per request), or override it per call with `holon.ActAs(ctx, subject)` or `holon.AsApp(ctx)`. Pass `holon.WithActor(app)` only when calling on behalf of another app whose `mayAct` lists this app. Resource subscriptions (`Subscribe`) are not supported on shared sessions.
 
+## The caller
+
+`holon.Context` tells a function who called it:
+
+```go
+import (
+	"context"
+	"log"
+
+	holon "github.com/holon-sh/sdk-go"
+)
+
+var app = holon.MustNewApp(holon.AppConfig{})
+
+func greet(ctx context.Context, _ holon.NoInput) (string, error) {
+	if principal := holon.Context(ctx).Principal; principal != nil {
+		return "Hello, " + principal.Subject + "!", nil
+	}
+	return "Hello, guest!", nil
+}
+
+var Greet = app.Fn.Read("Greet the caller.", greet)
+
+func main() {
+	if err := app.Serve(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+`Principal` is the signed-in user, or nil when there is none. `holon.Context` also works outside a function, such as in a resource added to `app.Server()`.
+
+## A page in MCP Apps hosts
+
+An MCP Apps host can show your app's page next to a function's result. Give the app the page that [`holon-ui`](https://github.com/holon-sh/sdk-ui#building-the-page) built, and `holon.WithPage()` to the functions that should open it:
+
+```go
+var app = holon.MustNewApp(holon.AppConfig{PageDir: "dist"})
+
+type Orders struct {
+	Orders []Order `json:"orders"`
+}
+
+func listOrders(_ context.Context, _ holon.NoInput) (Orders, error) {
+	return Orders{Orders: orders}, nil
+}
+
+var ListOrders = app.Fn.Read("List the orders.", listOrders, holon.WithPage())
+```
+
+With `holon.WithPage("app")`, hosts keep the function from their model and leave it to the page. Other clients can still call it.
+
 ## Community
 
 Ask questions and share what you're building on the [Holon Discord](https://discord.gg/jXExyBdy).
