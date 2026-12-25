@@ -55,43 +55,38 @@ func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, err
 	where := toolName + " input"
 	var schema any = noInputSchemaJSON
 	if reflect.TypeFor[In]() != reflect.TypeFor[NoInput]() {
-		derived, err := buildStructSchema[In](where, false)
-		if err != nil {
+		var err error
+		if schema, err = buildStructSchema[In](where, false); err != nil {
 			return nil, nil, err
 		}
-		schema = derived
 	}
-	raw, err := json.Marshal(schema)
-	if err != nil {
-		return nil, nil, fmt.Errorf("holon: %s marshal schema: %w", where, err)
-	}
-	validate, err := compileStrictValidator(raw, "holon://"+toolName+"/in.json")
-	if err != nil {
-		return nil, nil, fmt.Errorf("holon: %s compile schema: %w", where, err)
-	}
-	return schema, validate, nil
+	validate, err := compileSchema(schema, where, "holon://"+toolName+"/in.json")
+	return schema, validate, err
 }
 
-func outputSchema[Out any](toolName string) (kind string, schema any, err error) {
+func outputSchema[Out any](toolName string) (string, any, func(json.RawMessage) error, error) {
 	switch reflect.TypeFor[Out]() {
 	case reflect.TypeFor[NoOutput]():
-		return "void", nil, nil
+		return "void", nil, nil, nil
 	case reflect.TypeFor[string]():
-		return "text", nil, nil
+		return "text", nil, nil, nil
 	}
-	derived, err := buildSchema[Out](toolName+" output", true)
+	where := toolName + " output"
+	kind := "object"
+	schema, err := buildSchema[Out](where, true)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	if derived.Type == "object" {
-		return "object", derived, nil
+	if schema.Type != "object" {
+		kind, schema = "value", &jsonschema.Schema{
+			Type:                 "object",
+			Properties:           map[string]*jsonschema.Schema{"result": schema},
+			Required:             []string{"result"},
+			AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
+		}
 	}
-	return "value", &jsonschema.Schema{
-		Type:                 "object",
-		Properties:           map[string]*jsonschema.Schema{"result": derived},
-		Required:             []string{"result"},
-		AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
-	}, nil
+	validate, err := compileSchema(schema, where, "holon://"+toolName+"/out.json")
+	return kind, schema, validate, err
 }
 
 func buildStructSchema[T any](where string, nonNullSlices bool) (*jsonschema.Schema, error) {
@@ -197,7 +192,7 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, nonNul
 func isText(rt reflect.Type) bool {
 	pointer := reflect.PointerTo(rt)
 	return rt.Kind() == reflect.String && rt != reflect.TypeFor[json.Number]() ||
-		rt == reflect.TypeFor[[]byte]() ||
+		rt.Kind() == reflect.Slice && rt.Elem() == reflect.TypeFor[byte]() ||
 		pointer.Implements(reflect.TypeFor[encoding.TextMarshaler]()) && !pointer.Implements(reflect.TypeFor[json.Marshaler]())
 }
 
@@ -332,19 +327,23 @@ func applyIntBounds(sf reflect.StructField, minKey, maxKey, kind, where string, 
 	return nil
 }
 
-func compileStrictValidator(schemaJSON []byte, uri string) (func(json.RawMessage) error, error) {
-	doc, err := strictschema.UnmarshalJSON(bytes.NewReader(schemaJSON))
+func compileSchema(schema any, where, uri string) (func(json.RawMessage) error, error) {
+	raw, err := json.Marshal(schema)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("holon: %s marshal schema: %w", where, err)
+	}
+	doc, err := strictschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("holon: %s compile schema: %w", where, err)
 	}
 	c := strictschema.NewCompiler()
 	c.AssertFormat()
 	if err := c.AddResource(uri, doc); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("holon: %s compile schema: %w", where, err)
 	}
 	compiled, err := c.Compile(uri)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("holon: %s compile schema: %w", where, err)
 	}
 	return func(raw json.RawMessage) error {
 		val, err := strictschema.UnmarshalJSON(bytes.NewReader(raw))
