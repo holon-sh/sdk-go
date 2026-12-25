@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -60,7 +61,8 @@ func runningIn(ctx context.Context) running {
 // A function that asks its caller first runs only as a tool call; code it shares goes in a function that takes a
 // WriteContext. A function declared in another package is offered once the program imports that package.
 //
-// Its methods panic if the function can't be offered, for example because another function has that name.
+// Its methods panic if the function can't be offered, for example because another function has that name. An Fn comes
+// from [App.Fn]; the methods of the zero value always panic.
 type Fn struct{ app *App }
 
 // Func is a function an app offers, which package holontest can call.
@@ -130,6 +132,7 @@ func WithTitle(title string) FnOption { return fnOption{func(c *config) { c.titl
 // WithPage binds the tool to the application's ui://page MCP App view. Naming "model" or "app" limits which of them can
 // call the tool.
 func WithPage(visibility ...string) FnOption {
+	visibility = slices.Clone(visibility)
 	return fnOption{func(c *config) { c.page, c.pageVisibility = true, visibility }}
 }
 
@@ -246,7 +249,7 @@ func offer[In, Out any](app *App, does effect, description string, named any, cf
 	if cfg.additive && does != effectRead {
 		does = effectWrite
 	}
-	fail := func(format string, args ...any) { panic(fmt.Errorf("holon: "+format, args...)) }
+	fail := func(format string, args ...any) { panic(errors.New("holon: " + fmt.Sprintf(format, args...))) }
 	switch {
 	case name == "":
 		fail("anonymous function requires holon.WithName(...)")
@@ -286,6 +289,8 @@ func offer[In, Out any](app *App, does effect, description string, named any, cf
 			if v != "model" && v != "app" {
 				fail("%s invalid page visibility %q (expected \"model\" or \"app\")", name, v)
 			}
+		}
+		if len(cfg.pageVisibility) > 0 {
 			ui["visibility"] = cfg.pageVisibility
 		}
 		meta["ui"] = ui
@@ -353,7 +358,8 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 	var in In
 	err := validateRaw(raw)
 	if err == nil {
-		err = jsonv2.Unmarshal(raw, &in, json.DefaultOptionsV1(), jsontext.AllowDuplicateNames(false))
+		err = jsonv2.Unmarshal(raw, &in,
+			json.DefaultOptionsV1(), jsontext.AllowDuplicateNames(false), jsontext.AllowInvalidUTF8(false))
 	}
 	if v, ok := any(&in).(Validator); ok && err == nil {
 		err = v.Validate()
@@ -376,7 +382,8 @@ func packSuccess[Out any](out Out, outputKind string, contentFn func(any) string
 	case "text":
 		text = any(out).(string)
 	case "object":
-		encoded, err := json.Marshal(out)
+		// The output schema declares a map as an object, so a nil one is written as {} rather than null.
+		encoded, err := jsonv2.Marshal(out, json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false))
 		if err != nil {
 			return nil, err
 		}

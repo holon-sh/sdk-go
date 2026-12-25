@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -18,15 +19,24 @@ import (
 
 const protocolVersion = "2026-07-28"
 
-// Environment proxy settings would send a peer's cluster-local address elsewhere.
-var direct = func() *http.Transport {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	return transport
-}()
+// direct carries calls to peers. It has the settings net/http gives [http.DefaultTransport], which another package may
+// have replaced, but no proxy: environment proxy settings would send a peer's cluster-local address elsewhere.
+var direct = &http.Transport{
+	DialContext: (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          100,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
 
+// ErrNotBound is the error [Connect] wraps when the environment names no endpoint for a dependency.
 var ErrNotBound = errors.New("not bound")
 
+// ConnectOption configures [Connect].
 type ConnectOption func(*connecting)
 
 type connecting struct {
@@ -34,14 +44,28 @@ type connecting struct {
 	elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 }
 
+// WithTransport wraps the HTTP transport a session's requests go through. The wrapper sees each request before the
+// caller's identity and the dependency's token are added to it.
 func WithTransport(wrap func(http.RoundTripper) http.RoundTripper) ConnectOption {
 	return func(c *connecting) { c.http = wrap(c.http) }
 }
 
+// WithElicitation answers with handler the questions a dependency's tools ask during a call, such as a confirmation.
+// Without it the session does not offer elicitation, and a call to a tool that asks returns the question, in a result
+// whose NeedsInput method reports true.
 func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) ConnectOption {
 	return func(c *connecting) { c.elicit = handler }
 }
 
+// Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
+// endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
+// "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset the error wraps [ErrNotBound].
+//
+// The session can be shared across requests. Each call is made for the [Principal] of the request its ctx belongs to,
+// or as this app alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal
+// fails once that request has ended, so work that outlives the request needs one of those. A call from a function
+// declared through [Fn] to a tool that does more than the function declares returns an error, with the exceptions Fn
+// lists. Resource subscriptions are not supported. The caller closes the session.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
 	endpoint := os.Getenv(variable)
@@ -174,6 +198,7 @@ type acting struct {
 
 type actingKey struct{}
 
+// ActAsOption configures [ActAs].
 type ActAsOption func(*acting)
 
 // ActAs returns a context in which calls to other apps are made for subject, a person's principal subject, the subject
@@ -214,7 +239,7 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case as != nil && as.asApp:
 	case as != nil:
 		if as.subject == "" {
-			return nil, errors.New("ActAs needs the subject of a person")
+			return refuse(r, "ActAs needs the subject of a person")
 		}
 		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
 		if as.actor != "" {
@@ -223,12 +248,12 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case scope != nil && scope.token != "":
 		if scope.ended.Load() {
 			if scope.identity.Principal != nil {
-				return nil, errors.New("the request this call began in has ended; pass holon.ActAs or holon.AsApp")
+				return refuse(r, "the request this call began in has ended; pass holon.ActAs or holon.AsApp")
 			}
 			break
 		}
 		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
-			return nil, errors.New("the active request's caller context has expired; pass holon.ActAs or holon.AsApp")
+			return refuse(r, "the active request's caller context has expired; pass holon.ActAs or holon.AsApp")
 		}
 		r.Header.Set(runtimecontract.ContextHeader, scope.token)
 	}
@@ -236,4 +261,12 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
 	}
 	return direct.RoundTrip(r)
+}
+
+// refuse closes r's body, as [http.RoundTripper] requires, and returns reason as the call's error.
+func refuse(r *http.Request, reason string) (*http.Response, error) {
+	if r.Body != nil {
+		r.Body.Close()
+	}
+	return nil, errors.New(reason)
 }

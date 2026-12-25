@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"maps"
 	"net/http/httptest"
@@ -45,8 +46,14 @@ func newApp() *holon.App {
 
 func capture(t *testing.T) *bytes.Buffer {
 	logs, previous := new(bytes.Buffer), slog.Default()
+	writer, flags := log.Writer(), log.Flags()
 	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		// SetDefault also redirects the log package, and restoring the default does not undo that.
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	})
 	return logs
 }
 
@@ -68,7 +75,9 @@ func TestListedTools(t *testing.T) {
 	ask := func(context.Context, order) (holon.Prompt[string], error) { return holon.Ask("Sure?", ""), nil }
 	confirmed := func(_ *holon.Confirmed[string], in order) (order, error) { return in, nil }
 	app := newApp()
-	app.Fn.Read("Show.", show, holon.WithTitle("Show order"), holon.WithPage("app"), holon.WithMeta(map[string]any{"example.com/x": "y"}))
+	visibility := []string{"app"}
+	app.Fn.Read("Show.", show, holon.WithTitle("Show order"), holon.WithPage(visibility...), holon.WithMeta(map[string]any{"example.com/x": "y"}))
+	visibility[0] = "model"
 	app.Fn.Read("Ping.", ping, holon.WithPage())
 	app.Fn.Write("Save.", save, holon.WithIdempotent(), holon.WithNonDestructive())
 	app.Fn.Write("Touch.", touch, holon.WithNonDestructive())
@@ -152,10 +161,14 @@ func TestCallsCarryIdentity(t *testing.T) {
 }
 
 func TestResults(t *testing.T) {
+	type report struct {
+		Totals map[string]int `json:"totals"`
+	}
 	app := newApp()
 	app.Fn.Read("Ping.", ping)
 	quiet := app.Fn.Write("Touch.", touch)
 	counted := app.Fn.Read("Show.", show, holon.WithContent(func(o order) string { return "order " + o.ID }))
+	app.Fn.Read("Report.", func(context.Context, holon.NoInput) (report, error) { return report{}, nil }, holon.WithName("report"))
 	client := holontest.New(t, app)
 	if got, err := holontest.Call(t.Context(), client, counted, order{ID: "7"}); err != nil || got.ID != "7" {
 		t.Errorf("typed call = %+v, %v", got, err)
@@ -164,9 +177,10 @@ func TestResults(t *testing.T) {
 		t.Errorf("call without output = %v", err)
 	}
 	for tool, want := range map[string]string{
-		"show":  `{"content":[{"type":"text","text":"order 7"}],"structuredContent":{"id":"7"}}`,
-		"ping":  `{"content":[{"type":"text","text":"pong"}]}`,
-		"touch": `{"content":[]}`,
+		"show":   `{"content":[{"type":"text","text":"order 7"}],"structuredContent":{"id":"7"}}`,
+		"ping":   `{"content":[{"type":"text","text":"pong"}]}`,
+		"touch":  `{"content":[]}`,
+		"report": `{"content":[{"type":"text","text":"{\"totals\":{}}"}],"structuredContent":{"totals":{}}}`,
 	} {
 		params := &mcp.CallToolParams{Name: tool}
 		if tool == "show" {
@@ -243,6 +257,7 @@ func TestInputIsValidated(t *testing.T) {
 		{"item", `{"at":"2026-12-24"}`, "date-time"},
 		{"ping", `{"extra":true}`, "Input validation error"},
 		{"window", `{"from":"b","to":"a"}`, "from is after to"},
+		{"window", "{\"from\":\"a\xffb\",\"to\":\"b\"}", "invalid UTF-8"},
 		{"span", `{"min":-1}`, `"text":"min is negative"}],"structuredContent":{"field":"min"}`},
 	} {
 		result := raw(t, client, &mcp.CallToolParams{Name: tc.tool, Arguments: json.RawMessage(tc.input)})
@@ -281,6 +296,9 @@ func TestErrors(t *testing.T) {
 			}
 			if !strings.Contains(logs.String(), secret) {
 				t.Errorf("logs = %q", logs.String())
+			}
+			if function.Name() == "panicked" && !strings.Contains(logs.String(), "testing_test.go:") {
+				t.Errorf("logs do not say where it panicked: %q", logs)
 			}
 		})
 	}
