@@ -330,7 +330,8 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 
 func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Handler {
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
-		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true})
+		// On the platform, an app run from source listens on loopback behind a proxy that keeps its cluster Host.
+		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, DisableLocalhostProtection: platform})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dir, file := path.Split(r.URL.Path)
 		switch {
