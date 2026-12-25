@@ -197,7 +197,7 @@ func TestReceivedFileNames(t *testing.T) {
 	}, holon.WithName("name"))
 	session := connect(t, holontest.New(t, app))
 	for name, want := range map[string]string{
-		"../../q3.csv": "q3.csv", `..\..\q3.csv`: "q3.csv", "C:D:q3.csv": "q3.csv", "report: ..é.csv": "report: ..é.csv",
+		"../../q3.csv": "q3.csv", `..\..\q3.csv`: "q3.csv", "C:D:q3.csv": "q3.csv", "9:30 ..é.csv": "9:30 ..é.csv",
 		"a/C:..": "", "a/.": "", "a/": "",
 	} {
 		result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "name", Arguments: map[string]any{"file": sent("f", name, "text/csv", 0, "")}})

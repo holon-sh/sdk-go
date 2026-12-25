@@ -26,7 +26,7 @@ type File struct {
 }
 
 // Folders and Windows drives, and a name that is itself a folder.
-var folder = regexp.MustCompile(`(?s)^(.*[/\\])?(.:)*(\.\.?$)?`)
+var folder = regexp.MustCompile(`(?s)^(.*[/\\])?([A-Za-z]:)*(\.\.?$)?`)
 
 // New returns a file whose Name has no folder in it, so that it is safe to save under.
 func New(name, mimeType string, size int64, open func(context.Context) (io.ReadCloser, error)) File {
