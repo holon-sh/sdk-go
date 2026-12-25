@@ -185,63 +185,6 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 	}
 }
 
-func TestConfirmationRejectsUnexpectedContent(t *testing.T) {
-	ran := false
-	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/confirm", Version: "0.1.0", Description: "Confirm"})
-	app.Fn.WriteConfirmed("Wipe.",
-		func(*holon.Confirmed[string], holon.NoInput) (string, error) {
-			ran = true
-			return "wiped", nil
-		},
-		func(context.Context, holon.NoInput) (holon.Prompt[string], error) {
-			return holon.Ask("Wipe everything?", "all"), nil
-		}, holon.WithName("wipe"))
-
-	session, err := holontest.New(t, app).RawSession(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-
-	asked, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "wipe"})
-	if err != nil || !asked.NeedsInput() {
-		t.Fatalf("first call = %+v, %v", asked, err)
-	}
-	elicit, ok := asked.InputRequests["confirm"].(*mcp.ElicitParams)
-	if !ok {
-		t.Fatalf("missing confirm elicit request: %+v", asked.InputRequests)
-	}
-	schemaBytes, _ := json.Marshal(elicit.RequestedSchema)
-	if !strings.Contains(string(schemaBytes), `"additionalProperties":false`) {
-		t.Errorf("confirm requestedSchema = %s, want additionalProperties:false", schemaBytes)
-	}
-
-	rejected, err := session.CallTool(t.Context(), &mcp.CallToolParams{
-		Name:         "wipe",
-		RequestState: asked.RequestState,
-		InputResponses: mcp.InputResponseMap{
-			"confirm": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"sure": false}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("accept with extra content error: %v", err)
-	}
-	if !rejected.IsError || ran {
-		t.Errorf("accept with extra content: isError=%v ran=%v", rejected.IsError, ran)
-	}
-
-	accepted, err := session.CallTool(t.Context(), &mcp.CallToolParams{
-		Name:         "wipe",
-		RequestState: asked.RequestState,
-		InputResponses: mcp.InputResponseMap{
-			"confirm": &mcp.ElicitResult{Action: "accept", Content: map[string]any{}},
-		},
-	})
-	if err != nil || accepted.IsError || !ran {
-		t.Errorf("accept with empty content: res=%+v err=%v ran=%v", accepted, err, ran)
-	}
-}
-
 func TestBindingProvider(t *testing.T) {
 	if _, err := holon.RequireCaller(t.Context()); err == nil || err.Error() != "Binding tools require a Holon caller context." {
 		t.Fatalf("RequireCaller without caller = %v", err)

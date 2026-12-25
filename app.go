@@ -436,13 +436,9 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question st
 	return &mcp.CallToolResult{
 		InputRequests: mcp.InputRequestMap{
 			"confirm": &mcp.ElicitParams{
-				Mode:    "form",
-				Message: question,
-				RequestedSchema: map[string]any{
-					"type":                 "object",
-					"properties":           map[string]any{},
-					"additionalProperties": false,
-				},
+				Mode:            "form",
+				Message:         question,
+				RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 			},
 		},
 		RequestState: state,

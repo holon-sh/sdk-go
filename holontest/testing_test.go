@@ -332,9 +332,17 @@ func TestConfirmation(t *testing.T) {
 			t.Errorf("error = %v, want %q", err, want)
 		}
 	}
-	state := raw(t, ada, &mcp.CallToolParams{Name: "remove", Arguments: order{ID: "7"}}).RequestState
-	if declined := raw(t, ada, answer("remove", `{"id":"7"}`, state, "decline")); !declined.IsError {
+	asked := raw(t, ada, &mcp.CallToolParams{Name: "remove", Arguments: order{ID: "7"}})
+	if schema, _ := json.Marshal(asked.InputRequests["confirm"].(*mcp.ElicitParams).RequestedSchema); !strings.Contains(string(schema), `"additionalProperties":false`) {
+		t.Errorf("confirm requestedSchema = %s", schema)
+	}
+	if declined := raw(t, ada, answer("remove", `{"id":"7"}`, asked.RequestState, "decline")); !declined.IsError {
 		t.Errorf("declined = %+v", declined)
+	}
+	extra := answer("remove", `{"id":"7"}`, asked.RequestState, "accept")
+	extra.InputResponses["confirm"].(*mcp.ElicitResult).Content = map[string]any{"sure": false}
+	if rejected := raw(t, ada, extra); !rejected.IsError || rejected.StructuredContent != nil {
+		t.Errorf("accept with extra content = %+v", rejected)
 	}
 }
 
