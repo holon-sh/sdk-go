@@ -623,6 +623,21 @@ func TestEnumTag(t *testing.T) {
 			t.Errorf("invalid enum input %s was accepted", bad)
 		}
 	}
+
+	type ticket struct {
+		Kind     *string `json:"kind" enum:"bug,task"`
+		Priority *int    `json:"priority" enum:"1,2,3"`
+	}
+	var next ticket
+	app.Fn.Read("Ticket.", func(context.Context, holon.NoInput) (ticket, error) { return next, nil }, holon.WithName("ticket"))
+	if res := raw(t, client, &mcp.CallToolParams{Name: "ticket"}); res.IsError {
+		t.Errorf("nil enum pointers in a result = %+v", res)
+	}
+	capture(t)
+	next.Kind = new("feature")
+	if res := raw(t, client, &mcp.CallToolParams{Name: "ticket"}); !res.IsError {
+		t.Errorf("result outside its enum was accepted: %+v", res)
+	}
 }
 
 const secret = "password=hunter2"
