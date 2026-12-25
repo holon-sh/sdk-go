@@ -75,71 +75,166 @@ Sessions can be shared across requests. Calls carry the requester's identity fro
 
 ## Tasks, watching and events
 
-A function is an ordinary function that returns its value. Two options say more about it:
+A function is an ordinary function that returns its value. Two options say more about it. Here an app `reports` has one function of each kind; `allOrders`, `upload`, `ordersAfter`, `newestOrderID` and `countOpen` are its own database and storage code:
 
 ```go
-var (
-	// A caller can start the function and collect the result later. The work goes on if the caller leaves.
-	ExportOrders = app.Fn.Write("Export a store's orders to a file.", exportOrders,
-		holon.WithNonDestructive(), holon.WithIdempotent(), holon.WithTask())
-
-	// Each row the function returns is an event that callers can subscribe to.
-	OrderPlaced = app.Fn.Read("Orders placed in a store, oldest first.", orderPlaced, holon.WithNow(newestOrder))
-)
-
-type PlacedIn struct {
-	Store string       `json:"store"`
-	Since holon.Cursor `json:"since,omitempty"` // the id of the last row the caller has
+type InStore struct {
+	Store string `json:"store"`
 }
 
-func orderPlaced(ctx context.Context, in PlacedIn) ([]Order, error) {
-	return db.OrdersAfter(ctx, in.Store, in.Since, 100) // WHERE id > since ORDER BY id LIMIT 100
+type Export struct {
+	URL string `json:"url"`
+}
+
+// exportOrders is an ordinary function. WithTask below lets a caller start it and collect the result later.
+func exportOrders(ctx holon.WriteContext, in InStore) (Export, error) {
+	orders, err := allOrders(ctx, in.Store) // stops when ctx ends, which a cancel does
+	if err != nil {
+		return Export{}, err
+	}
+	url, err := upload(ctx, orders)
+	return Export{URL: url}, err
+}
+
+type OrdersSince struct {
+	Store string       `json:"store"`
+	Since holon.Cursor `json:"since,omitempty"` // Holon fills this in for a subscriber
+}
+
+// orderPlaced returns the orders with an ID above in.Since. WithNow below makes each of them an event.
+func orderPlaced(ctx context.Context, in OrdersSince) ([]Order, error) {
+	return ordersAfter(ctx, in.Store, in.Since)
 }
 
 // newestOrder is where a new subscriber starts.
-func newestOrder(ctx context.Context, in PlacedIn) (holon.Cursor, error) {
-	return db.NewestOrderID(ctx, in.Store)
+func newestOrder(ctx context.Context, in OrdersSince) (holon.Cursor, error) {
+	return newestOrderID(ctx, in.Store)
+}
+
+type Count struct {
+	Orders int `json:"orders"`
+}
+
+// openOrders declares nothing more, because every read can be watched.
+func openOrders(ctx context.Context, in InStore) (Count, error) {
+	n, err := countOpen(ctx, in.Store)
+	return Count{Orders: n}, err
+}
+
+func main() {
+	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/reports", Version: "0.1.0", Description: "Order reports"})
+	app.Fn.Write("Export a store's orders to a file.", exportOrders, holon.WithNonDestructive(), holon.WithTask())
+	app.Fn.Read("Orders placed in a store, oldest first.", orderPlaced, holon.WithNow(newestOrder))
+	app.Fn.Read("How many orders a store has open.", openOrders)
+	if err := app.Serve(context.Background()); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
-Every read can be watched with nothing declared. Watchers read again whenever a write function ends; call `app.Changed(ctx)` after a change made elsewhere, such as in a webhook.
+`WithTask` adds a way to start the function and takes nothing away: a plain call still works, and waits for the answer. After a change that no write function made, such as in a webhook, call `app.Changed(ctx)`, so that watchers and subscribers read again.
 
-`holon types generate` writes a client for each in the calling app, beside `Client`:
+An app `shop` lists `reports` under `requires`, and `holon types generate` writes the package `reports` with `Client`, `Tasks`, `Watches` and `Events`. They take the session that `shop` opens when it starts:
 
 ```go
-// Start a task, and collect its result now or later, even from another process.
-exports := shop.Tasks{Caller: session}.ExportOrders()
-task, err := exports.Start(ctx, shop.ExportOrdersInput{Store: "sf"})
-file, err := task.Result(ctx) // ctx ends the wait, not the work
+var session *mcp.ClientSession // session, err = holon.Connect(ctx, "reports") in main
+```
 
-task = exports.Get(savedID)
-file, done, err := task.Poll(ctx)
-err = task.Cancel(ctx)
+### Starting a task
 
-// Keep an answer current.
-for orders, err := range (shop.Watches{Caller: session}).Orders(ctx, shop.OrdersInput{Store: "sf"}) {
-	if err != nil {
-		return err
-	}
-	render(orders.Result)
+The ID of a task can go to the caller or into a database, and gives the task again later, in another request or process:
+
+```go
+type InStore struct {
+	Store string `json:"store"`
 }
 
-// Get every event once, from now or from a saved cursor.
-placed, err := shop.Events{Caller: session}.OrderPlaced(ctx, shop.OrderPlacedInput{Store: "sf", Since: new(string(saved))})
-if err != nil {
-	return err
+type ExportID struct {
+	ID string `json:"id"`
 }
-save(placed.Cursor())
-for event, err := range placed.All() {
+
+// startExport starts the function and answers at once with the ID to collect the file with.
+func startExport(ctx holon.WriteContext, in InStore) (ExportID, error) {
+	run, err := reports.Tasks{Caller: session}.ExportOrders().Start(ctx, reports.ExportOrdersInput{Store: in.Store})
 	if err != nil {
-		return err
+		return ExportID{}, err
 	}
-	reserveStock(event.Data)
-	save(placed.Cursor())
+	return ExportID{ID: run.ID()}, nil
+}
+
+type ExportState struct {
+	Done bool   `json:"done"`
+	URL  string `json:"url,omitempty"`
+}
+
+// getExport takes the ID that startExport returned.
+func getExport(ctx context.Context, in ExportID) (ExportState, error) {
+	run := reports.Tasks{Caller: session}.ExportOrders().Get(in.ID)
+	file, done, err := run.Poll(ctx) // asks once. run.Result(ctx) waits for the end instead
+	if errors.Is(err, holon.ErrTaskCancelled) {
+		return ExportState{}, &holon.ToolError{Message: "The export was stopped."}
+	}
+	return ExportState{Done: done, URL: file.Url}, err
 }
 ```
 
-Holon runs a task once at most and keeps it in memory. A task ends with the function's own answer or with one of `holon.ErrTaskCancelled`, `ErrTaskInterrupted` (a crash or a deploy cut it, so what it did is unknown), `ErrTaskTimedOut`, `ErrTaskLimit` and `ErrTaskGone`. Work that has to survive a crash belongs in a job queue of the app. Tasks and events need Holon in front of the app: under a plain local run, a start returns `holon.ErrNotATask`.
+`Cancel` on the same task ends the `ctx` of `exportOrders`. The ID works for whoever started the task, through the same app.
+
+Holon runs a task once at most and keeps it in memory. A task ends with the function's own answer or with one of `holon.ErrTaskCancelled`, `ErrTaskInterrupted` (a crash or a deploy cut it, so what it did is unknown), `ErrTaskTimedOut`, `ErrTaskLimit` and `ErrTaskGone`. Work that has to survive a crash belongs in a job queue of the app.
+
+### Subscribing to events
+
+Holon keeps no place for a subscriber, so `shop` saves its own. `loadCursor`, `saveCursor` and `reserveStock` are its own database code:
+
+```go
+// reserveNewOrders handles every order once it is placed, and goes on where it was after a restart.
+func reserveNewOrders(ctx context.Context) error {
+	cursor, err := loadCursor(ctx) // from shop's own database. nil the first time, which starts at the next order
+	if err != nil {
+		return err
+	}
+	placed, err := reports.Events{Caller: session}.OrderPlaced(ctx, reports.OrderPlacedInput{Store: "sf", Since: cursor})
+	if err != nil {
+		return err
+	}
+	if err := saveCursor(ctx, string(placed.Cursor())); err != nil {
+		return err
+	}
+	for event, err := range placed.All() { // connects again by itself
+		if err != nil {
+			return err
+		}
+		if err := reserveStock(ctx, event.Data.Id); err != nil { // safe to repeat: an order can come again
+			return err
+		}
+		if err := saveCursor(ctx, string(placed.Cursor())); err != nil { // now the place right after this order
+			return err
+		}
+	}
+	return ctx.Err()
+}
+```
+
+### Watching a read
+
+```go
+var open atomic.Int64 // the number of open orders, for shop to show
+
+// countOpenOrders keeps open current: each pass is a new answer of openOrders, after something in reports changed.
+func countOpenOrders(ctx context.Context) error {
+	for count, err := range (reports.Watches{Caller: session}).OpenOrders(ctx, reports.OpenOrdersInput{Store: "sf"}) {
+		if err != nil {
+			return err
+		}
+		open.Store(count.Orders)
+	}
+	return ctx.Err()
+}
+```
+
+`shop` runs both in the background from when it starts, as itself and for no person: `go func() { log.Fatal(reserveNewOrders(holon.AsApp(ctx))) }()`.
+
+Tasks and events need Holon in front of the app: under a plain local run, a start returns `holon.ErrNotATask`.
 
 ## Community
 

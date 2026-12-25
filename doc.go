@@ -14,5 +14,7 @@
 //
 // [Connect] opens a session with an MCP server the app requires, and [ActAs] and [AsApp] choose whom its calls are
 // made for. Through the clients that "holon types generate" writes, a session also starts another app's tasks
-// ([TaskFunc]), watches its reads ([Watch]) and subscribes to its events ([Subscribe]). Package [github.com/holon-sh/sdk-go/holontest] calls an app's functions in tests.
+// ([TaskFunc]), watches its reads ([Watch]) and subscribes to its events ([Subscribe]).
+//
+// Package [github.com/holon-sh/sdk-go/holontest] calls an app's functions in tests.
 package holon
