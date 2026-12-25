@@ -255,6 +255,7 @@ func TestInputIsValidated(t *testing.T) {
 		{"item", `{"at":"2026-12-24"}`, "date-time"},
 		{"ping", `{"extra":true}`, "Input validation error"},
 		{"window", `{"from":"b","to":"a"}`, "from is after to"},
+		{"window", "{\"from\":\"a\xffb\",\"to\":\"b\"}", "invalid UTF-8"},
 		{"span", `{"min":-1}`, `"text":"min is negative"}],"structuredContent":{"field":"min"}`},
 	} {
 		result := raw(t, client, &mcp.CallToolParams{Name: tc.tool, Arguments: json.RawMessage(tc.input)})
