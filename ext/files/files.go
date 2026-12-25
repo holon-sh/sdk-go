@@ -10,14 +10,14 @@ import (
 	"mime"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 
 	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// File has the Name, MIMEType and Size in bytes its sender gave, and Open(ctx) returns its bytes for the caller to close.
+// File has the Name, MIMEType and Size in bytes its sender gave, the Name without any folder, and Open(ctx) returns its
+// bytes for the caller to close.
 type File = file.File
 
 // Path returns the file at a path, with the base name and the media type of its extension.
@@ -29,7 +29,7 @@ func Path(name string) (File, error) {
 	if !info.Mode().IsRegular() {
 		return File{}, errors.New("files: " + name + " is not a regular file")
 	}
-	return file.New(filepath.Base(name), mime.TypeByExtension(filepath.Ext(name)), info.Size(), func(context.Context) (io.ReadCloser, error) {
+	return file.New(name, mime.TypeByExtension(filepath.Ext(name)), info.Size(), func(context.Context) (io.ReadCloser, error) {
 		return os.Open(name)
 	}), nil
 }
@@ -53,8 +53,8 @@ func Downloads(result *mcp.CallToolResult) []File {
 			continue
 		}
 		blob, name := embedded.Resource.Blob, ""
-		if uri, err := url.Parse(embedded.Resource.URI); err == nil && uri.Path != "" {
-			name = path.Base(uri.Path)
+		if uri, err := url.Parse(embedded.Resource.URI); err == nil {
+			name = uri.Path
 		}
 		files = append(files, file.New(name, embedded.Resource.MIMEType, int64(len(blob)), func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(blob)), nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -184,6 +185,31 @@ func TestFileArguments(t *testing.T) {
 				t.Error("asked before it refused")
 			}
 		})
+	}
+}
+
+func TestReceivedFileNames(t *testing.T) {
+	app := orders("")
+	app.Fn.Read("Name a file.", func(_ context.Context, in struct {
+		File files.File `json:"file" maxSize:"1"`
+	}) (string, error) {
+		return in.File.Name, nil
+	}, holon.WithName("name"))
+	session := connect(t, holontest.New(t, app))
+	for name, want := range map[string]string{
+		"../../q3.csv": "q3.csv", `..\..\q3.csv`: "q3.csv", "C:D:q3.csv": "q3.csv", "9:30 ..é.csv": "9:30 ..é.csv",
+		"a/C:..": "", "a/.": "", "a/": "",
+	} {
+		result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "name", Arguments: map[string]any{"file": sent("f", name, "text/csv", 0, "")}})
+		if err != nil || text(result) != want {
+			t.Errorf("argument %q = %+v, %v", name, result, err)
+		}
+		returned := files.Downloads(&mcp.CallToolResult{Content: []mcp.Content{&mcp.EmbeddedResource{
+			Resource: &mcp.ResourceContents{URI: "file:///" + url.PathEscape(name), Blob: []byte{}},
+		}}})
+		if len(returned) != 1 || returned[0].Name != want {
+			t.Errorf("download %q = %+v", name, returned)
+		}
 	}
 }
 
