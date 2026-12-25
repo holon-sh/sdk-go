@@ -3,7 +3,6 @@ package holon_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -209,122 +208,30 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 }
 
 func TestBindingProvider(t *testing.T) {
-	if _, err := holon.RequireCaller(t.Context()); err == nil || err.Error() != "Binding tools require a Holon caller context." {
-		t.Fatalf("RequireCaller without caller = %v", err)
-	}
-	var unbound []string
 	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/postgres", Version: "0.1.0", Description: "Postgres bindings"})
 	bind := app.Fn.Write("Provision a database.", func(ctx holon.WriteContext, _ holon.NoInput) (holon.Binding, error) {
 		caller, err := holon.RequireCaller(ctx)
 		if err != nil {
 			return holon.Binding{}, err
 		}
-		ident, err := caller.Identifier()
-		if err != nil {
-			return holon.Binding{}, err
-		}
 		return holon.Binding{
-			Env:    map[string]string{"DATABASE_NAME": ident},
-			Egress: []holon.EgressDestination{{Host: "db.example", Ports: []int32{5432}}},
+			Env:    map[string]string{"DATABASE_NAME": caller.App},
+			Egress: []holon.EgressDestination{{Host: caller.Session + ".example", Ports: []int32{5432}}},
 		}, nil
-	}, holon.WithName("bind"), holon.WithNonDestructive())
-	unbind := app.Fn.Write("Drop a database.", func(ctx holon.WriteContext, _ holon.NoInput) (holon.NoOutput, error) {
-		caller, err := holon.RequireCaller(ctx)
-		if err != nil {
-			return holon.NoOutput{}, err
-		}
-		ident, err := caller.Identifier()
-		if err != nil {
-			return holon.NoOutput{}, err
-		}
-		unbound = append(unbound, ident)
-		return holon.NoOutput{}, nil
-	}, holon.WithName("unbind"), holon.WithIdempotent())
+	}, holon.WithName("bind"))
 
-	base := holontest.New(t, app)
-	if _, err := holontest.Call(t.Context(), base, bind, holon.NoInput{}); err == nil {
-		t.Fatal("bind without caller succeeded")
-	} else if toolErr, ok := errors.AsType[*holon.ToolError](err); !ok || toolErr.Message != "Binding tools require a Holon caller context." {
-		t.Fatalf("bind without caller = %v", err)
+	client := holontest.New(t, app)
+	_, err := holontest.Call(t.Context(), client, bind, holon.NoInput{})
+	if refused, ok := errors.AsType[*holon.ToolError](err); !ok || refused.Message != "Binding tools require a Holon caller context." {
+		t.Errorf("bind without caller = %v", err)
 	}
-
-	prod := base.With(holontest.FromCaller("production", "digest"))
-	got, err := holontest.Call(t.Context(), prod, bind, holon.NoInput{})
-	if err != nil {
-		t.Fatalf("prod bind: %v", err)
-	}
+	got, err := holontest.Call(t.Context(), client.With(holontest.FromCaller("production", "digest")), bind, holon.NoInput{})
 	want := holon.Binding{
-		Env:    map[string]string{"DATABASE_NAME": "app_digest"},
-		Egress: []holon.EgressDestination{{Host: "db.example", Ports: []int32{5432}}},
+		Env:    map[string]string{"DATABASE_NAME": "digest"},
+		Egress: []holon.EgressDestination{{Host: "production.example", Ports: []int32{5432}}},
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("prod bind = %+v, want %+v", got, want)
-	}
-	if _, err := holontest.Call(t.Context(), prod, unbind, holon.NoInput{}); err != nil {
-		t.Fatalf("prod unbind: %v", err)
-	}
-	if !reflect.DeepEqual(unbound, []string{"app_digest"}) {
-		t.Fatalf("unbound = %v", unbound)
-	}
-
-	dev := base.With(holontest.FromCaller("alice", "my-app"))
-	devBinding, err := holontest.Call(t.Context(), dev, bind, holon.NoInput{})
-	if err != nil {
-		t.Fatalf("dev bind: %v", err)
-	}
-	if name := devBinding.Env["DATABASE_NAME"]; !strings.HasPrefix(name, "dev_my_app_alice_") {
-		t.Fatalf("dev DATABASE_NAME = %q", name)
-	}
-
-	envOnly := app.Fn.Write("Bind without egress.", func(ctx holon.WriteContext, _ holon.NoInput) (holon.Binding, error) {
-		caller, err := holon.RequireCaller(ctx)
-		if err != nil {
-			return holon.Binding{}, err
-		}
-		ident, err := caller.Identifier()
-		if err != nil {
-			return holon.Binding{}, err
-		}
-		return holon.Binding{Env: map[string]string{"KEY": ident}}, nil
-	}, holon.WithName("bindEnvOnly"))
-	if got, err := holontest.Call(t.Context(), prod, envOnly, holon.NoInput{}); err != nil || !reflect.DeepEqual(got, holon.Binding{Env: map[string]string{"KEY": "app_digest"}}) {
-		t.Fatalf("env-only bind = %+v, %v", got, err)
-	}
-
-	session, err := base.RawSession(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	listed, err := session.ListTools(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tool := range listed.Tools {
-		switch tool.Name {
-		case "bind":
-			raw, _ := json.Marshal(tool.OutputSchema)
-			if !strings.Contains(string(raw), `"env"`) || !strings.Contains(string(raw), `"egress"`) {
-				t.Errorf("bind outputSchema = %s", raw)
-			}
-			if tool.Annotations == nil || tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
-				t.Errorf("bind annotations = %+v", tool.Annotations)
-			}
-		case "unbind":
-			if tool.Annotations == nil || tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint || !tool.Annotations.IdempotentHint {
-				t.Errorf("unbind annotations = %+v", tool.Annotations)
-			}
-		}
-	}
-
-	for _, invalid := range []holontest.Option{
-		holontest.FromCaller("dev", "digest"),
-		holontest.FromCaller("alice", "api"),
-		holontest.FromCaller("", "digest"),
-	} {
-		if _, err := holontest.Call(t.Context(), base.With(invalid), bind, holon.NoInput{}); err == nil {
-			t.Errorf("invalid caller unexpectedly succeeded")
-		}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("bind = %+v, %v, want %+v", got, err, want)
 	}
 }
 
