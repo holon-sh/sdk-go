@@ -24,6 +24,8 @@ import (
 )
 
 var (
+	// structTagPairRe matches the key:"value" pair a struct tag starts with, by the grammar of [reflect.StructTag].
+	structTagPairRe           = regexp.MustCompile(`(?s)^ *([^\x00-\x20\x7f:"]+):"(?:[^"\\]|\\.)*"`)
 	supportedConstraintTags   = []string{"min", "max", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems", "enum", "accept", "maxSize"}
 	unsupportedConstraintTags = map[string]bool{
 		"minimum":          true,
@@ -433,38 +435,15 @@ func isUnsupportedConstraintTag(key string) bool {
 
 func structTagKeys(tag reflect.StructTag) []string {
 	var keys []string
-	for tag != "" {
-		i := 0
-		for i < len(tag) && tag[i] == ' ' {
-			i++
+	rest := string(tag)
+	for {
+		pair := structTagPairRe.FindStringSubmatch(rest)
+		if pair == nil {
+			return keys
 		}
-		tag = tag[i:]
-		if tag == "" {
-			break
-		}
-		i = 0
-		for i < len(tag) && tag[i] > ' ' && tag[i] != ':' && tag[i] != '"' && tag[i] != 0x7f {
-			i++
-		}
-		if i == 0 || i+1 >= len(tag) || tag[i] != ':' || tag[i+1] != '"' {
-			break
-		}
-		name := string(tag[:i])
-		tag = tag[i+1:]
-		i = 1
-		for i < len(tag) && tag[i] != '"' {
-			if tag[i] == '\\' {
-				i++
-			}
-			i++
-		}
-		if i >= len(tag) {
-			break
-		}
-		keys = append(keys, name)
-		tag = tag[i+1:]
+		keys = append(keys, pair[1])
+		rest = rest[len(pair[0]):]
 	}
-	return keys
 }
 
 var (
