@@ -20,6 +20,8 @@ import (
 
 	"github.com/holon-sh/protocol/runtimecontract"
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/holon-sh/sdk-go/ext/files"
+	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -102,21 +104,21 @@ func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func (c *Client) connect(ctx context.Context, opts *mcp.ClientOptions) (*mcp.ClientSession, error) {
+	opts.Capabilities = &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}}}
+	opts.Capabilities.AddExtension(file.Extension, map[string]any{})
 	mc := mcp.NewClient(&mcp.Implementation{Name: "holon-testing", Version: "0.1.0"}, opts)
 	return mc.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             "http://app.test/mcp",
 		HTTPClient:           &http.Client{Transport: (*transport)(c)},
 		DisableStandaloneSSE: true,
 		MaxRetries:           -1,
+		MaxEventSize:         -1,
 	}, nil)
 }
 
 // RawSession connects an MCP ClientSession with automatic multi-round-trip disabled for low-level wire assertions.
 func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 	return c.connect(ctx, &mcp.ClientOptions{
-		Capabilities: &mcp.ClientCapabilities{
-			Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}},
-		},
 		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
 	})
 }
@@ -159,7 +161,13 @@ func callInternal[In, Out any](ctx context.Context, c *Client, name string, in I
 	}
 	defer cs.Close()
 
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: in})
+	arguments, err := file.Inline(ctx, in, func() (*mcp.ServerCapabilities, error) {
+		return cs.InitializeResult().Capabilities, nil
+	})
+	if err != nil {
+		return zero, err
+	}
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: arguments})
 	if err != nil {
 		return zero, err
 	}
@@ -183,6 +191,12 @@ func decodeOutput[Out any](res *mcp.CallToolResult) (Out, error) {
 		return out, nil
 	case reflect.TypeFor[string]():
 		return any(extractText(res)).(Out), nil
+	case reflect.TypeFor[files.File]():
+		returned := files.Downloads(res)
+		if len(returned) != 1 {
+			return out, fmt.Errorf("the result holds %d files, not one", len(returned))
+		}
+		return any(returned[0]).(Out), nil
 	}
 	raw, err := json.Marshal(res.StructuredContent)
 	if err != nil {

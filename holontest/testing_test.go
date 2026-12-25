@@ -756,6 +756,43 @@ func TestConfirmationByTyping(t *testing.T) {
 	if untyped := raw(t, client, answer("erase", `{"id":"tea"}`, asked.RequestState, "accept")); !untyped.IsError || untyped.Content[0].(*mcp.TextContent).Text != refusal {
 		t.Errorf("accepted without the text = %+v", untyped)
 	}
+	const cannot = "erase asks its caller to confirm first, which this client cannot do."
+	for _, tc := range []struct {
+		version  string
+		declared *mcp.ElicitationCapabilities
+		want     string
+	}{
+		{"2025-11-25", nil, cannot},
+		{"2026-07-28", nil, cannot},
+		{"2026-07-28", &mcp.ElicitationCapabilities{URL: &mcp.URLElicitationCapabilities{}}, cannot},
+		{"2026-07-28", &mcp.ElicitationCapabilities{}, ""},
+	} {
+		host := mcp.NewClient(&mcp.Implementation{Name: "host", Version: "1"}, &mcp.ClientOptions{
+			Capabilities:   &mcp.ClientCapabilities{Elicitation: tc.declared},
+			MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
+		})
+		near, far := mcp.NewInMemoryTransports()
+		if _, err := app.Server().Connect(ctx, far, nil); err != nil {
+			t.Fatal(err)
+		}
+		session, err := host.Connect(ctx, near, &mcp.ClientSessionOptions{ProtocolVersion: tc.version})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "erase", Arguments: order{ID: "tea"}})
+		if err != nil {
+			t.Errorf("%s, declaring %+v: %v", tc.version, tc.declared, err)
+			continue
+		}
+		var said string
+		if result.IsError {
+			said = result.Content[0].(*mcp.TextContent).Text
+		}
+		if said != tc.want || result.NeedsInput() != (tc.want == "") {
+			t.Errorf("%s, declaring %+v = %+v", tc.version, tc.declared, result)
+		}
+	}
 	for _, action := range []string{"decline", "cancel"} {
 		if refused := raw(t, client, answer("erase", `{"id":"gone"}`, asked.RequestState, action)); !refused.IsError {
 			t.Errorf("%s with nothing left to ask = %+v", action, refused)

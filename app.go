@@ -186,6 +186,7 @@ func NewApp(cfg AppConfig) (*App, error) {
 		hmacKey:       key,
 		confirmWithin: within,
 	}
+	srv.AddReceivingMiddleware(app.offerFiles)
 
 	app.Fn = Fn{app}
 
@@ -451,6 +452,10 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Qu
 			}
 			return nil, ctx.Err()
 		}
+	}
+	declared := req.ClientCapabilities()
+	if declared == nil || declared.Elicitation == nil || declared.Elicitation.Form == nil && declared.Elicitation.URL != nil {
+		return nil, &ToolError{Message: tool + " asks its caller to confirm first, which this client cannot do."}
 	}
 	return &mcp.CallToolResult{
 		InputRequests: mcp.InputRequestMap{
