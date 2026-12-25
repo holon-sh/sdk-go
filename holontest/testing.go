@@ -112,6 +112,7 @@ func (c *Client) connect(ctx context.Context, opts *mcp.ClientOptions) (*mcp.Cli
 		HTTPClient:           &http.Client{Transport: (*transport)(c)},
 		DisableStandaloneSSE: true,
 		MaxRetries:           -1,
+		MaxEventSize:         -1,
 	}, nil)
 }
 

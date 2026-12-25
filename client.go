@@ -91,9 +91,10 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	client := mcp.NewClient(&mcp.Implementation{Name: "holon-go", Version: "0.1.0"}, clientOpts)
 	client.AddSendingMiddleware((&peer{name: name, effects: map[string]effect{}}).middleware)
 	return client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
-		Endpoint:   endpoint,
-		HTTPClient: httpClient,
-		MaxRetries: -1,
+		Endpoint:     endpoint,
+		HTTPClient:   httpClient,
+		MaxRetries:   -1,
+		MaxEventSize: -1,
 	}, nil)
 }
 

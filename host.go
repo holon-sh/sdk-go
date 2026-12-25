@@ -330,8 +330,8 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 
 func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Handler {
 	limit := int64(mcp.DefaultMaxRequestBodyBytes)
-	if _, ok := fileServers.Load(server); ok {
-		limit = maxFileBodyBytes
+	if app, ok := fileApps.Load(server); ok {
+		limit += (app.(*App).maxInlineBytes() + 2) / 3 * 4
 	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: limit})

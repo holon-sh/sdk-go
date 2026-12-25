@@ -1,21 +1,14 @@
-package files_test
+package holon_test
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
-	"net"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/ext/files"
@@ -27,14 +20,21 @@ const extension = "io.modelcontextprotocol/files"
 
 type filing struct {
 	Folder string       `json:"folder"`
-	Report files.File   `json:"report" accept:"application/pdf,.pdf" maxSize:"52428800"`
-	Photos []files.File `json:"photos,omitempty" accept:"image/*" maxSize:"1048576"`
+	Report files.File   `json:"report" accept:"application/pdf,.pdf" maxSize:"1048576"`
+	Photos []files.File `json:"photos,omitempty" accept:"image/*" maxSize:"4" maxItems:"2"`
+}
+
+type scan struct {
+	Pages []struct {
+		Front files.File `json:"front" maxSize:"1000000"`
+		Back  files.File `json:"back" maxSize:"500000"`
+	} `json:"pages" maxItems:"3"`
 }
 
 type filed struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
-	Sum  string `json:"sum"`
+	Body string `json:"body"`
 }
 
 type export struct {
@@ -43,37 +43,27 @@ type export struct {
 	Size int64  `json:"size"`
 }
 
-func newApp() *holon.App {
-	return holon.MustNewApp(holon.AppConfig{Name: "com.example/reports", Version: "0.1.0", Description: "Reports"})
+func content(size int) string {
+	return strings.Repeat("orders,", size/7+1)[:size]
 }
 
-func content(size int) []byte {
-	data := make([]byte, size)
-	for i := range data {
-		data[i] = byte(i >> (i % 3 * 8))
-	}
-	return data
-}
-
-func sum(data []byte) string {
-	digest := sha256.Sum256(data)
-	return hex.EncodeToString(digest[:])
-}
-
-func read(ctx context.Context, f files.File) (string, error) {
+func contents(ctx context.Context, f files.File) (string, error) {
 	body, err := f.Open(ctx)
 	if err != nil {
 		return "", err
 	}
 	defer body.Close()
-	hash := sha256.New()
-	_, err = io.Copy(hash, body)
-	return hex.EncodeToString(hash.Sum(nil)), err
+	data, err := io.ReadAll(body)
+	return string(data), err
 }
 
 func fileReport(ctx context.Context, in filing) (filed, error) {
-	sum, err := read(ctx, in.Report)
-	return filed{in.Report.Name, in.Report.MIMEType, sum}, err
+	body, err := contents(ctx, in.Report)
+	return filed{in.Report.Name, in.Report.MIMEType, body}, err
+}
+
+func exportOrders(_ context.Context, in export) (files.File, error) {
+	return files.Reader(in.Name, in.Type, in.Size, strings.NewReader(content(int(in.Size)))), nil
 }
 
 func connect(t *testing.T, client *holontest.Client) *mcp.ClientSession {
@@ -88,24 +78,8 @@ func connect(t *testing.T, client *holontest.Client) *mcp.ClientSession {
 
 func connectApp(t *testing.T, app *holon.App, opts ...holon.ConnectOption) *mcp.ClientSession {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	listener.Close()
-	t.Setenv("PORT", address[strings.LastIndex(address, ":")+1:])
-	t.Setenv("REPORTS_MCP_URL", "http://"+address+"/mcp")
-	served := make(chan error, 1)
-	go func() { served <- holon.Serve(t.Context(), app.Server()) }()
-	t.Cleanup(func() { <-served })
-	for {
-		if conn, err := net.Dial("tcp", address); err == nil {
-			conn.Close()
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	origin, _ := serve(t.Context(), t, app.Server())
+	t.Setenv("REPORTS_MCP_URL", origin+"/mcp")
 	session, err := holon.Connect(t.Context(), "reports", opts...)
 	if err != nil {
 		t.Fatal(err)
@@ -124,24 +98,25 @@ func text(result *mcp.CallToolResult) string {
 	return result.Content[0].(*mcp.TextContent).Text
 }
 
-func TestListing(t *testing.T) {
-	app := newApp()
+func TestListedFileFunctions(t *testing.T) {
+	app := orders("")
 	app.Fn.Read("File a report.", fileReport)
-	app.Fn.Read("Export orders.", func(context.Context, export) (files.File, error) { panic("") }, holon.WithName("exportOrders"))
+	app.Fn.Read("Export orders.", exportOrders)
+	app.Fn.Read("Scan pages.", func(context.Context, scan) (string, error) { return "", nil }, holon.WithName("scan"))
 	session := connect(t, holontest.New(t, app))
-	if got, _ := json.Marshal(session.InitializeResult().Capabilities.Extensions[extension]); string(got) != `{"maxInlineBytes":8388608}` {
+	if got, _ := json.Marshal(session.InitializeResult().Capabilities.Extensions[extension]); string(got) != `{"maxInlineBytes":4500000}` {
 		t.Errorf("settings = %s", got)
 	}
 	listed, err := session.ListTools(t.Context(), nil)
-	if err != nil || len(listed.Tools) != 2 {
+	if err != nil || len(listed.Tools) != 3 {
 		t.Fatalf("tools = %+v, %v", listed, err)
 	}
 	const shape = `"properties":{"data":{"type":"string"},"digest":{"type":"object","properties":{"algorithm":{"const":"sha-256"},"value":{"type":"string"}},"required":["algorithm","value"]},` +
 		`"id":{"type":"string","minLength":1,"maxLength":128},"mimeType":{"type":"string"},"name":{"type":"string"},"size":{"type":"integer","minimum":0}},"required":["id","mimeType","size"]`
 	var want any
 	if err := json.Unmarshal([]byte(`{"type":"object","additionalProperties":false,"required":["folder","report"],"properties":{"folder":{"type":"string"},`+
-		`"report":{"type":"object","x-mcp-file":{"accept":["application/pdf",".pdf"],"maxSize":52428800},`+shape+`},`+
-		`"photos":{"type":["null","array"],"items":{"type":"object","x-mcp-file":{"accept":["image/*"],"maxSize":1048576},`+shape+`}}}}`), &want); err != nil {
+		`"report":{"type":"object","x-mcp-file":{"accept":["application/pdf",".pdf"],"maxSize":1048576},`+shape+`},`+
+		`"photos":{"type":["null","array"],"maxItems":2,"items":{"type":"object","x-mcp-file":{"accept":["image/*"],"maxSize":4},`+shape+`}}}}`), &want); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := json.Marshal(listed.Tools[1].InputSchema); !reflect.DeepEqual(listed.Tools[1].InputSchema, want) {
@@ -161,7 +136,7 @@ func TestListing(t *testing.T) {
 
 func TestFileArguments(t *testing.T) {
 	var asked atomic.Int32
-	app := newApp()
+	app := orders("")
 	app.Fn.WriteConfirmed("File a report.", func(ctx holon.WriteContext, in filing) (filed, error) { return fileReport(ctx, in) },
 		func(ctx context.Context, in filing) (holon.Question, error) {
 			asked.Add(1)
@@ -172,7 +147,6 @@ func TestFileArguments(t *testing.T) {
 		}, holon.WithName("file"))
 	session := connect(t, holontest.New(t, app))
 	pdf, photo := []byte("%PDF"), sent("p", "a.png", "image/png", 4, []byte("\x89PNG"))
-	big := content(8 << 20)
 	for _, tc := range []struct {
 		name   string
 		report map[string]any
@@ -180,17 +154,18 @@ func TestFileArguments(t *testing.T) {
 		refuse string
 	}{
 		{"media type", sent("r", "q3", "application/pdf; version=2", 4, pdf), []any{photo}, ""},
+		{"the most it takes", sent("r", "q3.pdf", "application/pdf", 1<<20, []byte(content(1<<20))), []any{photo, sent("q", "b.png", "image/png", 4, pdf)}, ""},
 		{"extension", sent("r", "Q3.PDF", "application/octet-stream", 4, pdf), nil, ""},
 		{"empty", map[string]any{"id": "r", "name": "q3.pdf", "mimeType": "application/pdf", "size": 0}, nil, ""},
 		{"neither type nor extension", sent("r", "q3.txt", "text/plain", 4, pdf), nil, "/report"},
 		{"wrong type in a list", sent("r", "q3.pdf", "application/pdf", 4, pdf), []any{photo, sent("t", "a.txt", "text/plain", 4, pdf)}, "/photos/1"},
-		{"over maxSize", map[string]any{"id": "r", "name": "q3.pdf", "mimeType": "application/pdf", "size": 52428801}, nil, "52428800"},
+		{"over maxSize", map[string]any{"id": "r", "name": "q3.pdf", "mimeType": "application/pdf", "size": 1<<20 + 1}, nil, "1048576"},
+		{"too many", sent("r", "q3.pdf", "application/pdf", 4, pdf), []any{photo, photo, photo}, "/photos"},
 		{"no data", map[string]any{"id": "r", "name": "q3.pdf", "mimeType": "application/pdf", "size": 4}, nil, "inline"},
 		{"same id", sent("p", "q3.pdf", "application/pdf", 4, pdf), []any{photo}, `"p"`},
 		{"null data", sent("r", "q3.pdf", "application/pdf", 4, nil), nil, "/report/data"},
 		{"data that is not base64", sent("r", "q3.pdf", "application/pdf", 4, "JVBE\nRg=="), nil, "/report/data"},
 		{"data of another size", sent("r", "q3.pdf", "application/pdf", 5, pdf), nil, "size"},
-		{"over 8 MiB inline", sent("r", "q3.pdf", "application/pdf", 8<<20, big), []any{photo}, "8388608"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			asked.Store(0)
@@ -212,37 +187,29 @@ func TestFileArguments(t *testing.T) {
 	}
 }
 
-type closing struct {
-	io.Reader
-	closed *atomic.Bool
-}
-
-func (c closing) Close() error {
-	c.closed.Store(true)
-	return nil
-}
-
 func TestReturnedFile(t *testing.T) {
 	var closed atomic.Bool
-	app := newApp()
+	app := orders("")
 	exports := app.Fn.Read("Export orders.", func(_ context.Context, in export) (files.File, error) {
-		return files.Reader(in.Name, in.Type, in.Size, closing{bytes.NewReader(content(max(4, int(in.Size)))), &closed}), nil
+		return files.Reader(in.Name, in.Type, in.Size, &closing{
+			ReadCloser: io.NopCloser(strings.NewReader(content(max(4, int(in.Size))))), close: func() { closed.Store(true) },
+		}), nil
 	}, holon.WithName("export"))
 	client := holontest.New(t, app)
-	orders, err := holontest.Call(t.Context(), client, exports, export{"q3 orders.csv", "text/csv", 8 << 20})
+	returned, err := holontest.Call(t.Context(), client, exports, export{"q3 orders.csv", "text/csv", 12 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := read(t.Context(), orders); err != nil || got != sum(content(8<<20)) || orders.Name != "q3 orders.csv" || orders.MIMEType != "text/csv" || orders.Size != 8<<20 {
-		t.Errorf("returned %+v, %v", orders, err)
+	if got, err := contents(t.Context(), returned); err != nil || got != content(12<<20) || returned.Name != "q3 orders.csv" || returned.MIMEType != "text/csv" || returned.Size != 12<<20 {
+		t.Errorf("returned %+v, %v", returned, err)
 	}
 
 	session := connect(t, client)
 	for in, want := range map[export]string{
 		{"q3 orders.csv", "text/csv", 4}: `{"content":[{"type":"text","text":"q3 orders.csv (text/csv, 4 bytes)"},` +
-			`{"type":"resource","resource":{"uri":"file:///q3%20orders.csv","mimeType":"text/csv","blob":"AAAAAw=="}}],"resultType":"complete"}`,
+			`{"type":"resource","resource":{"uri":"file:///q3%20orders.csv","mimeType":"text/csv","blob":"b3JkZQ=="}}],"resultType":"complete"}`,
 		{Size: 4}: `{"content":[{"type":"text","text":"file (application/octet-stream, 4 bytes)"},` +
-			`{"type":"resource","resource":{"uri":"file:///file","mimeType":"application/octet-stream","blob":"AAAAAw=="}}],"resultType":"complete"}`,
+			`{"type":"resource","resource":{"uri":"file:///file","mimeType":"application/octet-stream","blob":"b3JkZQ=="}}],"resultType":"complete"}`,
 	} {
 		result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Meta: undeclared, Name: "export", Arguments: in})
 		if err != nil {
@@ -254,107 +221,62 @@ func TestReturnedFile(t *testing.T) {
 		}
 	}
 
-	for size, refusal := range map[int64]string{8<<20 + 1: "8388609", 3: "export"} {
-		closed.Store(false)
-		if _, err := holontest.Call(t.Context(), client, exports, export{Size: size}); err == nil || !strings.Contains(err.Error(), refusal) || !closed.Load() {
-			t.Errorf("%d bytes = %v, closed %t", size, err, closed.Load())
-		}
+	closed.Store(false)
+	if _, err := holontest.Call(t.Context(), client, exports, export{Size: 3}); err == nil || !closed.Load() {
+		t.Errorf("4 bytes returned as 3 = %v, closed %t", err, closed.Load())
 	}
 }
 
-func TestConnectedApp(t *testing.T) {
-	var calls atomic.Int32
-	app := newApp()
+func TestFilesBetweenApps(t *testing.T) {
+	app := orders("")
 	app.Fn.WriteConfirmed("File a report.", func(ctx holon.WriteContext, in filing) (filed, error) { return fileReport(ctx, in) },
 		func(context.Context, filing) (holon.Question, error) { return holon.Ask("File it?"), nil }, holon.WithName("file"))
-	app.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method == "tools/call" {
-				calls.Add(1)
-			}
-			return next(ctx, method, req)
-		}
-	})
+	app.Fn.Read("Export orders.", exportOrders)
 	reports := connectApp(t, app, holon.WithElicitation(func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "accept"}, nil
 	}))
 
-	if listed, err := reports.ListTools(t.Context(), nil); err != nil || len(listed.Tools) != 1 {
+	if listed, err := reports.ListTools(t.Context(), nil); err != nil || len(listed.Tools) != 2 {
 		t.Errorf("tools = %+v, %v", listed, err)
+	}
+	exported, err := reports.CallTool(t.Context(), &mcp.CallToolParams{Name: "exportOrders", Arguments: export{Size: 12 << 20}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if returned := files.Downloads(exported); len(returned) != 1 || returned[0].Size != 12<<20 {
+		t.Errorf("exported %d files", len(returned))
 	}
 
 	dir := t.TempDir()
 	if _, err := files.Path(dir); err == nil {
 		t.Error("took a directory as a file")
 	}
-	const limit = 8 << 20
-	path := filepath.Join(dir, "q3.pdf")
-	if err := os.WriteFile(path, content(limit-3), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	report, err := files.Path(path)
+	writeFiles(t, dir, map[string]string{"q3.pdf": content(1 << 20)})
+	report, err := files.Path(filepath.Join(dir, "q3.pdf"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	file := func(photo string) (*mcp.CallToolResult, error) {
-		return reports.CallTool(t.Context(), &mcp.CallToolParams{Name: "file", Arguments: filing{
-			Folder: strings.Repeat("q", 4<<20-4096), Report: report,
-			Photos: []files.File{files.Reader("a.png", "image/png", int64(len(photo)), strings.NewReader(photo))},
-		}})
+	file := func(folder int, photos ...string) (*mcp.CallToolResult, error) {
+		in := filing{Folder: strings.Repeat("q", folder), Report: report}
+		for _, photo := range photos {
+			in.Photos = append(in.Photos, files.Reader("a.png", "image/png", int64(len(photo)), strings.NewReader(photo)))
+		}
+		return reports.CallTool(t.Context(), &mcp.CallToolParams{Name: "file", Arguments: in})
 	}
-	done, err := file("png")
-	if err != nil || !reflect.DeepEqual(done.StructuredContent, map[string]any{"name": "q3.pdf", "type": "application/pdf", "sum": sum(content(limit - 3))}) {
+	done, err := file(4<<20-4096, "jpeg", "webp")
+	if err != nil || !reflect.DeepEqual(done.StructuredContent, map[string]any{"name": "q3.pdf", "type": "application/pdf", "body": content(1 << 20)}) {
 		t.Errorf("filed = %+v, %v", done, err)
 	}
-	calls.Store(0)
-	if _, err := file("jpeg"); err == nil || !strings.Contains(err.Error(), "8388608") || calls.Load() != 0 {
-		t.Errorf("over the inline limit = %v after %d calls", err, calls.Load())
+	if _, err := file(4<<20, "jpeg", "webp"); err == nil || !strings.Contains(err.Error(), "Request Entity Too Large") {
+		t.Errorf("4 MiB beside the files = %v", err)
+	}
+	if _, err := file(0, "jpeg", "webp", "g"); err == nil || !strings.Contains(err.Error(), "1048584") {
+		t.Errorf("over the inline limit = %v", err)
 	}
 
-	other := newApp()
-	other.Fn.Read("Note.", func(context.Context, holon.NoInput) (string, error) { return "", nil }, holon.WithName("note"))
-	if _, err := connectApp(t, other).CallTool(t.Context(), &mcp.CallToolParams{Name: "note", Arguments: map[string]any{"file": files.File{}}}); err == nil || !strings.Contains(err.Error(), "does not take files") {
+	other := orders("")
+	other.Fn.Read("Health.", health)
+	if _, err := connectApp(t, other).CallTool(t.Context(), &mcp.CallToolParams{Name: "health", Arguments: map[string]any{"file": files.File{}}}); err == nil || !strings.Contains(err.Error(), "does not take files") {
 		t.Errorf("a file for an app that takes none = %v", err)
-	}
-}
-
-func TestDeclarations(t *testing.T) {
-	for want, declare := range map[string]func(holon.Fn){
-		"whole result": func(fn holon.Fn) {
-			fn.Read("Export.", func(context.Context, export) (struct{ Orders []files.File }, error) { panic("") }, holon.WithName("f"))
-		},
-		"concrete struct": func(fn holon.Fn) {
-			fn.Read("File.", func(context.Context, files.File) (string, error) { panic("") }, holon.WithName("f"))
-		},
-		"only to files": func(fn holon.Fn) {
-			fn.Read("File.", func(context.Context, struct {
-				Name string `maxSize:"5"`
-			}) (string, error) {
-				panic("")
-			}, holon.WithName("f"))
-		},
-		"invalid `accept`": func(fn holon.Fn) {
-			fn.Read("File.", func(context.Context, struct {
-				Report files.File `accept:"image/*,*/*"`
-			}) (string, error) {
-				panic("")
-			}, holon.WithName("f"))
-		},
-		"invalid `maxSize`": func(fn holon.Fn) {
-			fn.Read("File.", func(context.Context, struct {
-				Report files.File `maxSize:"5MB"`
-			}) (string, error) {
-				panic("")
-			}, holon.WithName("f"))
-		},
-	} {
-		t.Run(want, func(t *testing.T) {
-			defer func() {
-				if got := fmt.Sprint(recover()); !strings.Contains(got, want) {
-					t.Errorf("panic = %s", got)
-				}
-			}()
-			declare(newApp().Fn)
-		})
 	}
 }

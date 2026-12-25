@@ -1,4 +1,5 @@
-// Package files types the files a function takes, limited by the field tags accept and maxSize, and the file it returns.
+// Package files types the files a function takes and the file it returns. A field that takes files states the most bytes
+// each can hold in a maxSize tag and, if it is a slice, the most files in a maxItems tag. An accept tag limits the types.
 package files
 
 import (

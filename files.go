@@ -25,20 +25,15 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const (
-	maxFileBytes     = 8 << 20
-	maxFileBodyBytes = mcp.DefaultMaxRequestBodyBytes + (maxFileBytes+2)/3*4
+const fileKeyword = "x-mcp-file"
 
-	fileKeyword = "x-mcp-file"
-)
-
-var fileServers sync.Map
+var fileApps sync.Map
 
 var acceptEntry = regexp.MustCompile(`^(\.[^\s/]+|[^\s/*]+/(\*|[^\s/*]+))$`)
 
 type fileRules struct {
 	Accept  []string `json:"accept,omitempty"`
-	MaxSize int64    `json:"maxSize,omitempty"`
+	MaxSize int64    `json:"maxSize"`
 }
 
 func (r fileRules) accepts(mimeType, name string) bool {
@@ -51,14 +46,52 @@ func (r fileRules) accepts(mimeType, name string) bool {
 	})
 }
 
-func takesFile(schema *jsonschema.Schema) bool {
-	return schema != nil && (schema.Extra[fileKeyword] != nil || takesFile(schema.Items) || takesFile(schema.AdditionalProperties) ||
-		slices.ContainsFunc(slices.Collect(maps.Values(schema.Properties)), takesFile))
+func inlineBytes(schema *jsonschema.Schema, where string) (float64, error) {
+	if schema == nil {
+		return 0, nil
+	}
+	if rules, ok := schema.Extra[fileKeyword].(fileRules); ok {
+		if rules.MaxSize == 0 {
+			return 0, fmt.Errorf("holon: %s is a file with no largest size; state it in bytes in its field's `maxSize` tag", where)
+		}
+		return float64(rules.MaxSize), nil
+	}
+	if each, err := inlineBytes(schema.AdditionalProperties, where); each > 0 || err != nil {
+		return 0, fmt.Errorf("holon: %s is a map of files, which has no largest length; use a slice with a `maxItems` tag", where)
+	}
+	total, err := inlineBytes(schema.Items, where+"[]")
+	switch {
+	case err != nil:
+		return 0, err
+	case total > 0 && schema.MaxItems == nil:
+		return 0, fmt.Errorf("holon: %s holds files and has no largest length; state it in its field's `maxItems` tag", where)
+	case total > 0:
+		total *= float64(*schema.MaxItems)
+	}
+	for _, name := range slices.Sorted(maps.Keys(schema.Properties)) {
+		each, err := inlineBytes(schema.Properties[name], where+"."+name)
+		if err != nil {
+			return 0, err
+		}
+		total += each
+	}
+	if total > maxExactJSONInt {
+		return 0, fmt.Errorf("holon: %s takes more than %d bytes of files", where, maxExactJSONInt)
+	}
+	return total, nil
+}
+
+func (a *App) maxInlineBytes() (largest int64) {
+	a.functions.Range(func(_, inline any) bool {
+		largest = max(largest, inline.(int64))
+		return true
+	})
+	return largest
 }
 
 func fileRulesAt(schema *jsonschema.Schema, at jsontext.Pointer) fileRules {
 	for token := range at.Tokens() {
-		schema = cmp.Or(schema.Properties[token], schema.Items, schema.AdditionalProperties)
+		schema = cmp.Or(schema.Properties[token], schema.Items)
 	}
 	return schema.Extra[fileKeyword].(fileRules)
 }
@@ -91,7 +124,7 @@ func applyFileTags(sf reflect.StructField, prop *jsonschema.Schema, where string
 	}
 	held := cmp.Or(prop.Items, prop)
 	if held.Extra[fileKeyword] == nil {
-		return fmt.Errorf("holon: %s tags `accept` and `maxSize` apply only to files", where)
+		return fmt.Errorf("holon: %s tags `accept` and `maxSize` apply only to a file or a slice of files", where)
 	}
 	var rules fileRules
 	if accepts {
@@ -118,8 +151,8 @@ func (a *App) offerFiles(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		switch r := result.(type) {
 		case *mcp.DiscoverResult:
-			if _, ok := fileServers.Load(a.server); ok {
-				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": maxFileBytes})
+			if largest := a.maxInlineBytes(); largest > 0 {
+				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
 			}
 		case *mcp.ListToolsResult:
 			if client := req.(*mcp.ListToolsRequest).ClientCapabilities(); client != nil {
@@ -128,8 +161,9 @@ func (a *App) offerFiles(next mcp.MethodHandler) mcp.MethodHandler {
 				}
 			}
 			r.Tools = slices.DeleteFunc(r.Tools, func(tool *mcp.Tool) bool {
-				takesFiles, _ := a.functions.Load(tool.Name)
-				return takesFiles == true
+				declared, _ := a.functions.Load(tool.Name)
+				inline, _ := declared.(int64)
+				return inline > 0
 			})
 		}
 		return result, nil
@@ -137,27 +171,24 @@ func (a *App) offerFiles(next mcp.MethodHandler) mcp.MethodHandler {
 }
 
 func fileUnmarshalers(schema *jsonschema.Schema, readable *bool) *jsonv2.Unmarshalers {
-	seen, total := map[string]bool{}, 0
+	seen := map[string]bool{}
 	return jsonv2.JoinUnmarshalers(jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst *file.File) error {
 		var sent file.Input
 		if err := jsonv2.UnmarshalDecode(d, &sent, json.ParseBytesWithLooseRFC4648(false)); err != nil {
 			return err
 		}
-		total += len(sent.Data)
 		rules := fileRulesAt(schema, d.StackPointer())
 		switch {
 		case seen[sent.ID]:
 			return fmt.Errorf("another file has the id %q", sent.ID)
-		case rules.MaxSize > 0 && sent.Size > rules.MaxSize:
+		case sent.Size > rules.MaxSize:
 			return fmt.Errorf("%d bytes is over the maximum of %d", sent.Size, rules.MaxSize)
 		case !rules.accepts(sent.MIMEType, sent.Name):
 			return fmt.Errorf("%s is not one of %s", sent.MIMEType, strings.Join(rules.Accept, ", "))
 		case sent.Data == nil && sent.Size > 0:
-			return fmt.Errorf("files are taken only inline, up to %d bytes in total", maxFileBytes)
+			return errors.New("the file has no data, and files are taken only inline")
 		case int64(len(sent.Data)) != sent.Size:
 			return fmt.Errorf("data holds %d bytes, and size says %d", len(sent.Data), sent.Size)
-		case total > maxFileBytes:
-			return fmt.Errorf("files are over %d bytes in total", maxFileBytes)
 		}
 		seen[sent.ID] = true
 		*dst = file.New(sent.Name, sent.MIMEType, sent.Size, func(context.Context) (io.ReadCloser, error) {
@@ -170,16 +201,8 @@ func fileUnmarshalers(schema *jsonschema.Schema, readable *bool) *jsonv2.Unmarsh
 	}), inputUnmarshalers)
 }
 
-func embedFile(ctx context.Context, tool string, returned file.File, format func(any) string) (*mcp.CallToolResult, error) {
-	body, err := returned.Open(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer body.Close()
-	if returned.Size > maxFileBytes {
-		return nil, &ToolError{Message: fmt.Sprintf("%s ran, but the file it returned is %d bytes, over the %d a result can hold.", tool, returned.Size, maxFileBytes)}
-	}
-	data, err := file.ReadExactly(body, returned.Size)
+func embedFile(ctx context.Context, returned file.File, format func(any) string) (*mcp.CallToolResult, error) {
+	data, err := file.Read(ctx, returned)
 	if err != nil {
 		return nil, err
 	}

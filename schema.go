@@ -94,7 +94,7 @@ func outputSchema[Out any](toolName string) (string, any, func(json.RawMessage) 
 
 func buildStructSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error) {
 	rt := reflect.TypeFor[T]()
-	if rt.Kind() != reflect.Struct || rt == reflect.TypeFor[file.File]() {
+	if rt.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
 	}
 	schema, err := buildSchema[T](where, isOutput)

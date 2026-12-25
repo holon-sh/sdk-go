@@ -38,10 +38,15 @@ func (f File) Open(ctx context.Context) (io.ReadCloser, error) {
 	return f.open(ctx)
 }
 
-func ReadExactly(r io.Reader, size int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, size+1))
-	if err == nil && int64(len(data)) != size {
-		err = fmt.Errorf("files: the content is not the %d bytes its size says", size)
+func Read(ctx context.Context, f File) ([]byte, error) {
+	body, err := f.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, f.Size+1))
+	if err == nil && int64(len(data)) != f.Size {
+		err = fmt.Errorf("files: the content is not the %d bytes its size says", f.Size)
 	}
 	return data, err
 }
@@ -90,12 +95,7 @@ func Inline(ctx context.Context, arguments any, discover func() (*mcp.ServerCapa
 			if total += f.Size; total > server.MaxInlineBytes {
 				return fmt.Errorf("files: %d bytes of files are over the %d the server takes in one call", total, server.MaxInlineBytes)
 			}
-			body, err := f.Open(ctx)
-			if err != nil {
-				return err
-			}
-			defer body.Close()
-			data, err := ReadExactly(body, f.Size)
+			data, err := Read(ctx, f)
 			if err != nil {
 				return err
 			}

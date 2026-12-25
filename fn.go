@@ -295,15 +295,18 @@ func offer[In, Out any](
 		meta["ui"] = ui
 	}
 	inputs, _ := inSchema.(*jsonschema.Schema)
-	takesFiles := takesFile(inputs)
-	if takesFiles || outputKind == "file" {
-		fileServers.Store(app.server, true)
+	inline, err := inlineBytes(inputs, name+" input")
+	if err != nil {
+		panic(err)
+	}
+	if inline > 0 {
+		fileApps.Store(app.server, app)
 	}
 	hints := &mcp.ToolAnnotations{ReadOnlyHint: does == effectRead, IdempotentHint: cfg.idempotent}
 	if does != effectRead {
 		hints.DestructiveHint = new(does == effectDestructive)
 	}
-	if _, taken := app.functions.LoadOrStore(name, takesFiles); taken {
+	if _, taken := app.functions.LoadOrStore(name, int64(inline)); taken {
 		fail("duplicate function name %q", name)
 	}
 	app.server.AddTool(&mcp.Tool{
@@ -316,7 +319,7 @@ func offer[In, Out any](
 		OutputSchema: outSchema,
 	}, handler(name, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		readable, unmarshalers := false, inputUnmarshalers
-		if takesFiles {
+		if inline > 0 {
 			unmarshalers = fileUnmarshalers(inputs, &readable)
 		}
 		in, err := decodeAndValidate[In](validateRaw, req.Params.Arguments, unmarshalers)
@@ -341,7 +344,7 @@ func offer[In, Out any](
 			return nil, err
 		}
 		if returned, ok := any(out).(file.File); ok {
-			return embedFile(ctx, name, returned, cfg.contentFn)
+			return embedFile(ctx, returned, cfg.contentFn)
 		}
 		return packSuccess(out, outputKind, validateOut, cfg.contentFn)
 	}))
