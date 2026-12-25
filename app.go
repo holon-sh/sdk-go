@@ -412,15 +412,10 @@ func (a *App) confirmSeal(ctx context.Context, until int64, tool string, questio
 }
 
 func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Question) (*mcp.CallToolResult, error) {
-	tool := req.Params.Name
-	refusal := tool + " was not confirmed, so it did nothing."
-	answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult)
 	if question == (Question{}) {
-		if answer != nil && answer.Action != "accept" {
-			return nil, &ToolError{Message: refusal}
-		}
 		return nil, nil
 	}
+	tool := req.Params.Name
 	question.text = strings.TrimSpace(question.text)
 	if question.text == "" {
 		return nil, fmt.Errorf("holon: %s confirm returned empty question", tool)
@@ -441,16 +436,13 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Qu
 	if err != nil {
 		return nil, err
 	}
-	if answer != nil {
+	if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil {
 		var until int64
 		fmt.Sscanf(req.Params.RequestState, "%d.", &until)
 		asked, _ := a.confirmSeal(ctx, until, tool, question, req.Params.Arguments)
 		if until >= now.UnixMilli() && hmac.Equal([]byte(req.Params.RequestState), []byte(asked)) {
-			switch {
-			case answer.Action != "accept":
-				return nil, &ToolError{Message: refusal}
-			case question.typing && answer.Content["confirmation"] != question.typed:
-				return nil, &ToolError{Message: refusal + " Type " + question.typed + " to confirm."}
+			if question.typing && answer.Content["confirmation"] != question.typed {
+				return nil, &ToolError{Message: tool + " was not confirmed, so it did nothing. Type " + question.typed + " to confirm."}
 			}
 			return nil, ctx.Err()
 		}

@@ -427,6 +427,9 @@ func TestConfirmationIsBound(t *testing.T) {
 	if !raw(t, ada, answer("purge", arguments, state, "accept")).NeedsInput() {
 		t.Error("another question: ran on the old confirmation")
 	}
+	if !raw(t, ada, answer("purge", arguments, state, "decline")).IsError {
+		t.Error("another question: asked again after a refusal")
+	}
 	question = holon.Ask("Purge it?").Typed("7")
 	typed := answer("purge", arguments, raw(t, ada, &mcp.CallToolParams{Name: "purge", Arguments: json.RawMessage(arguments)}).RequestState, "accept")
 	typed.InputResponses["confirm"] = &mcp.ElicitResult{Action: "accept", Content: map[string]any{"confirmation": "8"}}

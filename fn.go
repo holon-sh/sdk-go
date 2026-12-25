@@ -218,6 +218,9 @@ func declareConfirmed[In, Out any](
 	run := runner[In, Out](nil)
 	if confirm != nil {
 		run = func(ctx context.Context, req *mcp.CallToolRequest, in In) (out Out, asked *mcp.CallToolResult, err error) {
+			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
+				return out, nil, &ToolError{Message: req.Params.Name + " was not confirmed, so it did nothing."}
+			}
 			asking := context.WithValue(ctx, runningKey{}, running{req.Params.Name + "'s confirm", effectRead})
 			question, err := confirm(asking, in)
 			if err != nil {
