@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -26,6 +27,15 @@ type File struct {
 
 func New(name, mimeType string, size int64, open func(context.Context) (io.ReadCloser, error)) File {
 	return File{Name: name, MIMEType: cmp.Or(mimeType, "application/octet-stream"), Size: size, open: open}
+}
+
+// Base returns the last element of a name, split at both separators so that it is safe to save under on any system.
+func Base(name string) string {
+	name = name[strings.LastIndexAny(name, `/\`)+1:]
+	if name == "." || name == ".." {
+		return ""
+	}
+	return name
 }
 
 func (f File) Open(ctx context.Context) (io.ReadCloser, error) {

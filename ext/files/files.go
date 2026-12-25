@@ -10,14 +10,14 @@ import (
 	"mime"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 
 	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// File has the Name, MIMEType and Size in bytes its sender gave, and Open(ctx) returns its bytes for the caller to close.
+// File has the Name, MIMEType and Size in bytes its sender gave. A received file's Name has no folder in it.
+// Open(ctx) returns its bytes for the caller to close.
 type File = file.File
 
 // Path returns the file at a path, with the base name and the media type of its extension.
@@ -53,8 +53,8 @@ func Downloads(result *mcp.CallToolResult) []File {
 			continue
 		}
 		blob, name := embedded.Resource.Blob, ""
-		if uri, err := url.Parse(embedded.Resource.URI); err == nil && uri.Path != "" {
-			name = path.Base(uri.Path)
+		if uri, err := url.Parse(embedded.Resource.URI); err == nil {
+			name = file.Base(uri.Path)
 		}
 		files = append(files, file.New(name, embedded.Resource.MIMEType, int64(len(blob)), func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(blob)), nil

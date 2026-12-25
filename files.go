@@ -191,7 +191,7 @@ func fileUnmarshalers(schema *jsonschema.Schema, readable *bool) *jsonv2.Unmarsh
 			return fmt.Errorf("data holds %d bytes, and size says %d", len(sent.Data), sent.Size)
 		}
 		seen[sent.ID] = true
-		*dst = file.New(sent.Name, sent.MIMEType, sent.Size, func(context.Context) (io.ReadCloser, error) {
+		*dst = file.New(file.Base(sent.Name), sent.MIMEType, sent.Size, func(context.Context) (io.ReadCloser, error) {
 			if !*readable {
 				return nil, errors.New("holon: a file can be read only while its function runs")
 			}
