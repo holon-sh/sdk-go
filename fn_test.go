@@ -233,6 +233,7 @@ func TestInvalidFunctions(t *testing.T) {
 			fn.WriteConfirmed("T.", func(holon.WriteContext, sample) (sample, error) { return sample{}, nil }, nil, holon.WithName("f"))
 		}, "given a nil function"},
 		{reading[sample](holon.WithName("then")), "reserved"},
+		{reading[sample](holon.WithName("tools")), "reserved"},
 		{reading[sample](holon.WithName("get sample")), "invalid function name"},
 		{reading[sample](holon.WithContent(func(string) string { return "" })), "WithContent expects"},
 		{reading[sample](holon.WithMeta(map[string]any{"sh.holon/fn": "forged"})), `reserved key "sh.holon/fn"`},
