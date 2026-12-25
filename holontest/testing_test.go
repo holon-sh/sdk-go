@@ -185,6 +185,38 @@ func TestResults(t *testing.T) {
 			t.Errorf("%s = %s, want %s", tool, got, want)
 		}
 	}
+
+	type invoice struct {
+		Cents int      `json:"cents" min:"1"`
+		Email string   `json:"email" format:"email"`
+		Code  string   `json:"code" pattern:"^[a-z]{3}$"`
+		Items []string `json:"items" minItems:"1"`
+	}
+	var next invoice
+	app.Fn.Read("Invoice.", func(context.Context, holon.NoInput) (invoice, error) { return next, nil }, holon.WithName("invoice"))
+	next = invoice{Cents: 100, Email: "ada@example.com", Code: "abc", Items: []string{"x"}}
+	if res := raw(t, client, &mcp.CallToolParams{Name: "invoice"}); res.IsError {
+		t.Errorf("valid output = %+v", res)
+	}
+	logs := capture(t)
+	for name, bad := range map[string]invoice{
+		"min":      {Cents: -50, Email: "ada@example.com", Code: "abc", Items: []string{"x"}},
+		"format":   {Cents: 100, Email: "bad", Code: "abc", Items: []string{"x"}},
+		"pattern":  {Cents: 100, Email: "ada@example.com", Code: "SECRET_123", Items: []string{"x"}},
+		"minItems": {Cents: 100, Email: "ada@example.com", Code: "abc", Items: []string{}},
+		"nilItems": {Cents: 100, Email: "ada@example.com", Code: "abc", Items: nil},
+	} {
+		logs.Reset()
+		next = bad
+		res := raw(t, client, &mcp.CallToolParams{Name: "invoice"})
+		text := res.Content[0].(*mcp.TextContent).Text
+		if !res.IsError || res.StructuredContent != nil || !strings.Contains(text, "failed. The app's logs have the cause, under ") || strings.Contains(text, "SECRET_123") {
+			t.Errorf("invalid output (%s) = isError:%v structured:%v text:%q", name, res.IsError, res.StructuredContent, text)
+		}
+		if !strings.Contains(logs.String(), "output validation error") {
+			t.Errorf("invalid output (%s) logs = %q", name, logs)
+		}
+	}
 }
 
 type window struct {

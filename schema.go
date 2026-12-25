@@ -37,20 +37,16 @@ func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, err
 	where := toolName + " input"
 	var schema any = noInputSchemaJSON
 	if reflect.TypeFor[In]() != reflect.TypeFor[NoInput]() {
-		derived, err := buildStructSchema[In](where)
-		if err != nil {
+		var err error
+		if schema, err = buildStructSchema[In](where); err != nil {
 			return nil, nil, err
 		}
-		schema = derived
 	}
 	validate, err := compileSchema(schema, where, "holon://"+toolName+"/in.json")
-	if err != nil {
-		return nil, nil, err
-	}
-	return schema, validate, nil
+	return schema, validate, err
 }
 
-func outputSchema[Out any](toolName string) (kind string, schema any, validate func(json.RawMessage) error, err error) {
+func outputSchema[Out any](toolName string) (string, any, func(json.RawMessage) error, error) {
 	switch reflect.TypeFor[Out]() {
 	case reflect.TypeFor[NoOutput]():
 		return "void", nil, nil, nil
@@ -58,27 +54,12 @@ func outputSchema[Out any](toolName string) (kind string, schema any, validate f
 		return "text", nil, nil, nil
 	}
 	where := toolName + " output"
-	derived, err := buildStructSchema[Out](where)
+	schema, err := buildStructSchema[Out](where)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	validate, err = compileSchema(derived, where, "holon://"+toolName+"/out.json")
-	if err != nil {
-		return "", nil, nil, err
-	}
-	return "object", derived, validate, nil
-}
-
-func compileSchema(schema any, where, uri string) (func(json.RawMessage) error, error) {
-	raw, err := json.Marshal(schema)
-	if err != nil {
-		return nil, fmt.Errorf("holon: %s marshal schema: %w", where, err)
-	}
-	validate, err := compileStrictValidator(raw, uri)
-	if err != nil {
-		return nil, fmt.Errorf("holon: %s compile schema: %w", where, err)
-	}
-	return validate, nil
+	validate, err := compileSchema(schema, where, "holon://"+toolName+"/out.json")
+	return "object", schema, validate, err
 }
 
 func buildStructSchema[T any](where string) (*jsonschema.Schema, error) {
@@ -259,19 +240,23 @@ func applyIntBounds(sf reflect.StructField, minKey, maxKey, kind, where string, 
 	return nil
 }
 
-func compileStrictValidator(schemaJSON []byte, uri string) (func(json.RawMessage) error, error) {
-	doc, err := strictschema.UnmarshalJSON(bytes.NewReader(schemaJSON))
+func compileSchema(schema any, where, uri string) (func(json.RawMessage) error, error) {
+	raw, err := json.Marshal(schema)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("holon: %s marshal schema: %w", where, err)
+	}
+	doc, err := strictschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("holon: %s compile schema: %w", where, err)
 	}
 	c := strictschema.NewCompiler()
 	c.AssertFormat()
 	if err := c.AddResource(uri, doc); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("holon: %s compile schema: %w", where, err)
 	}
 	compiled, err := c.Compile(uri)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("holon: %s compile schema: %w", where, err)
 	}
 	return func(raw json.RawMessage) error {
 		val, err := strictschema.UnmarshalJSON(bytes.NewReader(raw))
