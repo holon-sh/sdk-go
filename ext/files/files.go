@@ -4,6 +4,7 @@ package files
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -29,7 +31,9 @@ func Path(name string) (File, error) {
 	if !info.Mode().IsRegular() {
 		return File{}, errors.New("files: " + name + " is not a regular file")
 	}
-	return file.New(name, mime.TypeByExtension(filepath.Ext(name)), info.Size(), func(context.Context) (io.ReadCloser, error) {
+	// Without the charset it adds to text, which nothing here has checked.
+	mimeType, _, _ := strings.Cut(mime.TypeByExtension(filepath.Ext(name)), ";")
+	return file.New(name, mimeType, info.Size(), func(context.Context) (io.ReadCloser, error) {
 		return os.Open(name)
 	}), nil
 }
@@ -44,20 +48,22 @@ func Reader(name, mimeType string, size int64, r io.Reader) File {
 	})
 }
 
-// Downloads returns the files in a tool's result.
+// Downloads returns the files in a tool's result: its embedded resources.
 func Downloads(result *mcp.CallToolResult) []File {
 	var files []File
 	for _, content := range result.Content {
 		embedded, ok := content.(*mcp.EmbeddedResource)
-		if !ok || embedded.Resource == nil || embedded.Resource.Blob == nil {
+		if !ok || embedded.Resource == nil {
 			continue
 		}
-		blob, name := embedded.Resource.Blob, ""
-		if uri, err := url.Parse(embedded.Resource.URI); err == nil {
-			name = uri.Path
+		held := embedded.Resource
+		data, mimeType := held.Blob, held.MIMEType
+		if data == nil {
+			data, mimeType = []byte(held.Text), cmp.Or(mimeType, "text/plain")
 		}
-		files = append(files, file.New(name, embedded.Resource.MIMEType, int64(len(blob)), func(context.Context) (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(blob)), nil
+		name, _ := url.PathUnescape(held.URI[:strings.IndexAny(held.URI+"?", "?#")])
+		files = append(files, file.New(name, mimeType, int64(len(data)), func(context.Context) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(data)), nil
 		}))
 	}
 	return files
