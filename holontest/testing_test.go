@@ -272,6 +272,66 @@ func TestInputIsValidated(t *testing.T) {
 	}
 }
 
+func TestEnumTag(t *testing.T) {
+	type status string
+	type filter struct {
+		Status   status  `json:"status,omitempty" enum:"open,closed"`
+		Kind     *string `json:"kind,omitempty" enum:"bug,task"`
+		Priority int     `json:"priority,omitempty" enum:"1,2,3"`
+		Code     uint8   `json:"code,omitempty" enum:"0,255"`
+		Big      int64   `json:"big,omitempty" enum:"9007199254740993"`
+	}
+	app := newApp()
+	app.Fn.Read("Filter.", func(_ context.Context, in filter) (filter, error) { return in, nil }, holon.WithName("filter"))
+	client := holontest.New(t, app)
+
+	session, err := client.RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	listed, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties map[string]struct {
+			Enum []any `json:"enum"`
+		} `json:"properties"`
+	}
+	rawSchema, _ := json.Marshal(listed.Tools[0].InputSchema)
+	if err := json.Unmarshal(rawSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(schema.Properties["status"].Enum, []any{"open", "closed"}) {
+		t.Errorf("status enum = %#v", schema.Properties["status"].Enum)
+	}
+	if !reflect.DeepEqual(schema.Properties["priority"].Enum, []any{float64(1), float64(2), float64(3)}) {
+		t.Errorf("priority enum = %#v", schema.Properties["priority"].Enum)
+	}
+	if !reflect.DeepEqual(schema.Properties["code"].Enum, []any{float64(0), float64(255)}) {
+		t.Errorf("code enum = %#v", schema.Properties["code"].Enum)
+	}
+
+	const accepted = `{"status":"open","kind":"bug","priority":2,"code":255,"big":9007199254740993}`
+	if res := raw(t, client, &mcp.CallToolParams{Name: "filter", Arguments: json.RawMessage(accepted)}); res.IsError {
+		t.Errorf("valid enum input failed: %+v", res)
+	}
+	for _, bad := range []string{
+		`{"status":"pending"}`,
+		`{"kind":"feature"}`,
+		`{"kind":null}`,
+		`{"priority":4}`,
+		`{"priority":"2"}`,
+		`{"code":1}`,
+		`{"big":9007199254740992}`,
+	} {
+		if res := raw(t, client, &mcp.CallToolParams{Name: "filter", Arguments: json.RawMessage(bad)}); !res.IsError {
+			t.Errorf("invalid enum input %s was accepted", bad)
+		}
+	}
+}
+
 const secret = "password=hunter2"
 
 type unreadable struct{ error }
