@@ -2,6 +2,8 @@ package holon_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/url"
@@ -14,7 +16,6 @@ import (
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/ext/files"
 	"github.com/holon-sh/sdk-go/holontest"
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -287,6 +288,16 @@ func TestReturnedFile(t *testing.T) {
 func TestFilesBetweenApps(t *testing.T) {
 	app := orders("")
 	app.Fn.Read("Export orders.", exportOrders)
+	sum := sha256.Sum256([]byte(content(1 << 20)))
+	digest := `"digest":{"algorithm":"sha-256","value":"` + base64.RawURLEncoding.EncodeToString(sum[:]) + `"}`
+	app.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if call, ok := request.GetParams().(*mcp.CallToolParamsRaw); ok && call.Name == "file" && !strings.Contains(string(call.Arguments), digest) {
+				t.Error("sent a file without its digest")
+			}
+			return next(ctx, method, request)
+		}
+	})
 	reports := connectApp(t, app, holon.WithElicitation(func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "accept"}, nil
 	}))
@@ -335,42 +346,5 @@ func TestFilesBetweenApps(t *testing.T) {
 	other.Fn.Read("Health.", health)
 	if _, err := connectApp(t, other).CallTool(t.Context(), &mcp.CallToolParams{Name: "health", Arguments: map[string]any{"file": files.File{}}}); err == nil || !strings.Contains(err.Error(), "does not take files") {
 		t.Errorf("a file for an app that takes none = %v", err)
-	}
-}
-
-func TestFileWaitsForTheApprovalThatDiscoveryAsksFor(t *testing.T) {
-	const digest = "MV1Cm3cUzttq0ErDEkAUUldpJjBFfzyIJTxb7OrHYCc"
-	var approved atomic.Bool
-	app := orders("")
-	app.Fn.Read("File a report.", fileReport, holon.WithName("file"))
-	app.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-			if method == "server/discover" && !approved.Load() {
-				if tool := request.GetParams().GetMeta()["sh.holon/tool"]; tool != "file" {
-					t.Errorf("discovery for %v", tool)
-				}
-				return nil, &jsonrpc.Error{Code: 1002, Message: "Let orders act as you.", Data: json.RawMessage(
-					`{"resultType":"input_required","inputRequests":{"allow":{"method":"elicitation/create","params":{"mode":"url","message":"Allow it?","url":"https://console.example/allow"}}}}`)}
-			}
-			if call, ok := request.GetParams().(*mcp.CallToolParamsRaw); ok && !strings.Contains(string(call.Arguments), `"digest":{"algorithm":"sha-256","value":"`+digest+`"}`) {
-				t.Errorf("sent %s", call.Arguments)
-			}
-			return next(ctx, method, request)
-		}
-	})
-	call := &mcp.CallToolParams{Name: "file", Arguments: filing{Report: files.Reader("q3.pdf", "application/pdf", 4, strings.NewReader("%PDF"))}}
-	asked, err := connectApp(t, app).CallTool(t.Context(), call)
-	if err != nil || !asked.NeedsInput() || asked.InputRequests["allow"].(*mcp.ElicitParams).URL != "https://console.example/allow" {
-		t.Errorf("without a handler = %+v, %v", asked, err)
-	}
-	for _, approves := range []bool{false, true} {
-		session := connectApp(t, app, holon.WithElicitation(func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-			approved.Store(approves)
-			return &mcp.ElicitResult{Action: "accept"}, nil
-		}))
-		result, err := session.CallTool(t.Context(), call)
-		if approves != (err == nil && !result.IsError) || !approves && !strings.Contains(err.Error(), "Let orders act as you.") {
-			t.Errorf("approved %t = %+v, %v", approves, result, err)
-		}
 	}
 }

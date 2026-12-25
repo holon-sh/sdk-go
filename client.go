@@ -2,7 +2,6 @@ package holon
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -90,7 +89,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	}
 	clientOpts.Capabilities.AddExtension(file.Extension, map[string]any{})
 	client := mcp.NewClient(&mcp.Implementation{Name: "holon-go", Version: "0.1.0"}, clientOpts)
-	client.AddSendingMiddleware((&peer{name: name, effects: map[string]effect{}, elicit: options.elicit}).middleware)
+	client.AddSendingMiddleware((&peer{name: name, effects: map[string]effect{}}).middleware)
 	return client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
 		Endpoint:     endpoint,
 		HTTPClient:   httpClient,
@@ -105,7 +104,6 @@ type peer struct {
 	name    string
 	mu      sync.Mutex
 	effects map[string]effect // by tool name, guarded by mu
-	elicit  func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 }
 
 func (p *peer) effect(tool string) (does effect, listed bool) {
@@ -187,12 +185,15 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if err := p.check(ctx, session, params.Name); err != nil {
 				return nil, err
 			}
-			arguments, question, err := p.inline(ctx, session, params)
+			arguments, err := file.Inline(ctx, params.Arguments, func() (*mcp.ServerCapabilities, error) {
+				server, err := session.Discover(ctx, nil)
+				if err != nil {
+					return nil, err
+				}
+				return server.Capabilities, nil
+			})
 			if err != nil {
 				return nil, err
-			}
-			if question != nil {
-				return question, nil
 			}
 			sent := *params
 			sent.Arguments = arguments
@@ -218,42 +219,6 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			r.TTLMs = 0
 		}
 		return result, nil
-	}
-}
-
-// inline returns the arguments of params with the content of their files, or what the server asks before it says which
-// files it takes, such as an approval, when nothing here answers it.
-func (p *peer) inline(ctx context.Context, session *mcp.ClientSession, params *mcp.CallToolParams) (any, *mcp.CallToolResult, error) {
-	for answered := params.InputResponses; ; {
-		arguments, err := file.Inline(ctx, params.Arguments, func() (*mcp.ServerCapabilities, error) {
-			// A gateway that reads the tool's name asks here for the approvals its call needs.
-			server, err := session.Discover(ctx, &mcp.DiscoverParams{Meta: mcp.Meta{"sh.holon/tool": params.Name}})
-			if err != nil {
-				return nil, err
-			}
-			return server.Capabilities, nil
-		})
-		failed, ok := errors.AsType[*jsonrpc.Error](err)
-		question := &mcp.CallToolResult{}
-		if !ok || json.Unmarshal(failed.Data, question) != nil || !question.NeedsInput() || len(question.InputRequests) == 0 {
-			return arguments, nil, err
-		}
-		answers := mcp.InputResponseMap{}
-		for id, request := range question.InputRequests {
-			asked, ok := request.(*mcp.ElicitParams)
-			if _, again := answered[id]; again || !ok {
-				return nil, nil, err
-			}
-			if p.elicit == nil {
-				return nil, question, nil
-			}
-			answer, err := p.elicit(ctx, &mcp.ElicitRequest{Session: session, Params: asked})
-			if err != nil {
-				return nil, nil, err
-			}
-			answers[id] = answer
-		}
-		answered = answers
 	}
 }
 
