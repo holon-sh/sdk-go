@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	holon "github.com/holon-sh/sdk-go"
 )
@@ -164,8 +165,29 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[embedded](), "invalid `pattern`"},
 		{reading[unexported](), "no exported JSON fields"},
 		{func(fn holon.Fn) {
-			fn.Read("T.", func(context.Context, sample) (int, error) { return 1, nil }, holon.WithName("f"))
+			fn.Read("T.", func(context.Context, int) (sample, error) { return sample{}, nil }, holon.WithName("f"))
 		}, "concrete struct"},
+		{func(fn holon.Fn) {
+			fn.Read("T.", func(context.Context, time.Time) (sample, error) { return sample{}, nil }, holon.WithName("f"))
+		}, "concrete struct"},
+		{func(fn holon.Fn) {
+			fn.Read("T.", func(context.Context, holon.NoInput) (unexported, error) { return unexported{}, nil }, holon.WithName("f"))
+		}, "no exported JSON fields"},
+		{func(fn holon.Fn) {
+			fn.Read("T.", func(context.Context, holon.NoInput) (*unexported, error) { return nil, nil }, holon.WithName("f"))
+		}, "no exported JSON fields"},
+		{func(fn holon.Fn) {
+			fn.Read("T.", func(context.Context, holon.NoInput) (any, error) { return nil, nil }, holon.WithName("f"))
+		}, "untyped interface"},
+		{func(fn holon.Fn) {
+			fn.Read("T.", func(context.Context, holon.NoInput) ([]any, error) { return nil, nil }, holon.WithName("f"))
+		}, "untyped interface"},
+		{func(fn holon.Fn) {
+			fn.Read("T.", func(context.Context, holon.NoInput) (*big.Int, error) { return nil, nil }, holon.WithName("f"))
+		}, "writes its own JSON"},
+		{func(fn holon.Fn) {
+			fn.Read("T.", func(context.Context, holon.NoInput) (map[int]string, error) { return nil, nil }, holon.WithName("f"))
+		}, "unsupported map key type"},
 		{func(fn holon.Fn) { fn.Read(" ", ID) }, "non-empty description"},
 		{func(fn holon.Fn) { fn.Read("T.", ID); fn.Read("T.", ID) }, "duplicate"},
 		{func(fn holon.Fn) {

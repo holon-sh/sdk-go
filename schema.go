@@ -76,8 +76,19 @@ func outputSchema[Out any](toolName string) (kind string, schema any, err error)
 	case reflect.TypeFor[string]():
 		return "text", nil, nil
 	}
-	derived, err := buildStructSchema[Out](toolName+" output", true)
-	return "object", derived, err
+	derived, err := buildSchema[Out](toolName+" output", true)
+	if err != nil {
+		return "", nil, err
+	}
+	if derived.Type == "object" {
+		return "object", derived, nil
+	}
+	return "value", &jsonschema.Schema{
+		Type:                 "object",
+		Properties:           map[string]*jsonschema.Schema{"result": derived},
+		Required:             []string{"result"},
+		AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
+	}, nil
 }
 
 func buildStructSchema[T any](where string, nonNullSlices bool) (*jsonschema.Schema, error) {
@@ -85,15 +96,31 @@ func buildStructSchema[T any](where string, nonNullSlices bool) (*jsonschema.Sch
 	if rt.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
 	}
+	schema, err := buildSchema[T](where, nonNullSlices)
+	if err != nil {
+		return nil, err
+	}
+	if schema.Type != "object" {
+		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
+	}
+	return schema, nil
+}
+
+func buildSchema[T any](where string, nonNullSlices bool) (*jsonschema.Schema, error) {
+	rt := reflect.TypeFor[T]()
 	schema, err := jsonschema.For[T](defaultForOptions)
 	if err != nil {
 		return nil, fmt.Errorf("holon: %s schema error: %w", where, err)
 	}
-	if len(schema.Properties) == 0 {
-		return nil, fmt.Errorf("holon: %s struct %v has no exported JSON fields; use holon.NoInput or holon.NoOutput for empty shapes", where, rt)
-	}
 	if err := enrichType(rt, schema, where, nonNullSlices); err != nil {
 		return nil, err
+	}
+	elem := rt
+	for elem.Kind() == reflect.Pointer {
+		elem = elem.Elem()
+	}
+	if elem.Kind() == reflect.Struct && (schema.Type == "object" || slices.Contains(schema.Types, "object")) && len(schema.Properties) == 0 {
+		return nil, fmt.Errorf("holon: %s struct %v has no exported JSON fields; use holon.NoInput or holon.NoOutput for empty shapes", where, rt)
 	}
 	return schema, nil
 }
