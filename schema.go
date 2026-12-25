@@ -20,8 +20,22 @@ import (
 )
 
 var (
-	misspelledTags = []string{"minimum", "maximum", "minlength", "maxlength", "regex", "regexp", "minitems", "maxitems"}
-	validFormats   = []string{
+	supportedConstraintTags   = []string{"min", "max", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems", "enum"}
+	unsupportedConstraintTags = map[string]bool{
+		"minimum":          true,
+		"maximum":          true,
+		"exclusiveminimum": true,
+		"exclusivemaximum": true,
+		"multipleof":       true,
+		"regex":            true,
+		"regexp":           true,
+		"uniqueitems":      true,
+		"minproperties":    true,
+		"maxproperties":    true,
+		"default":          true,
+		"const":            true,
+	}
+	validFormats = []string{
 		"date-time", "date", "time", "duration", "email",
 		"hostname", "ipv4", "ipv6", "uri", "uri-reference", "uuid",
 	}
@@ -138,9 +152,9 @@ func isText(rt reflect.Type) bool {
 }
 
 func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where string) error {
-	for _, bad := range misspelledTags {
-		if _, ok := sf.Tag.Lookup(bad); ok {
-			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: min, max, minLength, maxLength, pattern, format, minItems, maxItems, enum)", where, bad)
+	for _, key := range structTagKeys(sf.Tag) {
+		if isUnsupportedConstraintTag(key) {
+			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: %s)", where, key, strings.Join(supportedConstraintTags, ", "))
 		}
 	}
 	ft := sf.Type
@@ -336,4 +350,52 @@ func applyEnumTag(sf reflect.StructField, ft reflect.Type, prop *jsonschema.Sche
 	}
 	prop.Enum = values
 	return nil
+}
+
+func isUnsupportedConstraintTag(key string) bool {
+	if slices.Contains(supportedConstraintTags, key) {
+		return false
+	}
+	if unsupportedConstraintTags[strings.ToLower(key)] {
+		return true
+	}
+	return slices.ContainsFunc(supportedConstraintTags, func(s string) bool {
+		return strings.EqualFold(s, key)
+	})
+}
+
+func structTagKeys(tag reflect.StructTag) []string {
+	var keys []string
+	for tag != "" {
+		i := 0
+		for i < len(tag) && tag[i] == ' ' {
+			i++
+		}
+		tag = tag[i:]
+		if tag == "" {
+			break
+		}
+		i = 0
+		for i < len(tag) && tag[i] > ' ' && tag[i] != ':' && tag[i] != '"' && tag[i] != 0x7f {
+			i++
+		}
+		if i == 0 || i+1 >= len(tag) || tag[i] != ':' || tag[i+1] != '"' {
+			break
+		}
+		name := string(tag[:i])
+		tag = tag[i+1:]
+		i = 1
+		for i < len(tag) && tag[i] != '"' {
+			if tag[i] == '\\' {
+				i++
+			}
+			i++
+		}
+		if i >= len(tag) {
+			break
+		}
+		keys = append(keys, name)
+		tag = tag[i+1:]
+	}
+	return keys
 }
