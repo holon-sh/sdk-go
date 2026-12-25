@@ -307,6 +307,7 @@ func TestRequestContext(t *testing.T) {
 		{"signed-out person", platformOrigin, "/mcp", token(`{"exp":4102444800,"aud":"https://holon.example"}`), "", anonymous},
 		{"app outside a request", platformOrigin, "/mcp", "", reporter, `{"principal":null,"caller":` + reporting + `}`},
 		{"16 KiB context", platformOrigin, "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`},
+		{"actor that is null", platformOrigin, "/mcp", token(strings.Replace(person, `{"sub":"agent"}`, "null", 1)), "", `{"principal":` + strings.Replace(user, `,"actor":{"sub":"agent"}`, "", 1) + `,"caller":null}`},
 		{"outside Holon", localOrigin, "/mcp", token(person), reporter, anonymous},
 		{"behind middleware that sets lowercase keys", wrapped.URL, "/mcp", token(person), reporter, anonymous},
 	} {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"io"
 	"io/fs"
@@ -133,7 +134,7 @@ func admit(r *http.Request) (*requestScope, bool) {
 			ClientID string                     `json:"client_id"`
 			Scope    string                     `json:"scope"`
 			Claims   map[string]json.RawMessage `json:"claims"`
-			Actor    map[string]json.RawMessage `json:"act"`
+			Actor    jsontext.Value             `json:"act"`
 		} `json:"principal"`
 	}
 	scope := &requestScope{}
@@ -167,8 +168,12 @@ func admit(r *http.Request) (*requestScope, bool) {
 			Issuer: p.Issuer, Subject: p.Subject, ClientID: p.ClientID, Claims: p.Claims,
 			Scopes: strings.FieldsFunc(p.Scope, func(char rune) bool { return char == ' ' }),
 		}
-		if p.Actor != nil {
-			scope.identity.Principal.Actor, _ = json.Marshal(p.Actor)
+		switch p.Actor.Kind() {
+		case jsontext.KindBeginObject:
+			scope.identity.Principal.Actor = p.Actor
+		case jsontext.KindInvalid, jsontext.KindNull: // An absent claim has no kind.
+		default:
+			return nil, false
 		}
 	}
 	return scope, true
