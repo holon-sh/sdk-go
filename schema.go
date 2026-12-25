@@ -158,16 +158,10 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutp
 		return fmt.Errorf("holon: %s: %v writes its own JSON, which its schema can't describe; use a plain type or json.RawMessage", where, rt)
 	}
 	switch rt.Kind() {
-	case reflect.Int:
-		schema.Minimum, schema.Maximum = new(float64(math.MinInt)), new(float64(math.MaxInt))
-	case reflect.Int64:
+	case reflect.Int, reflect.Int64:
 		schema.Minimum, schema.Maximum = new(float64(math.MinInt64)), new(float64(math.MaxInt64))
-	case reflect.Uint:
-		schema.Maximum = new(float64(math.MaxUint))
-	case reflect.Uint64:
+	case reflect.Uint, reflect.Uint64, reflect.Uintptr:
 		schema.Maximum = new(float64(math.MaxUint64))
-	case reflect.Uintptr:
-		schema.Maximum = new(float64(^uintptr(0)))
 	case reflect.Interface:
 		return fmt.Errorf("holon: %s uses untyped interface %v; name a concrete type or json.RawMessage", where, rt)
 	case reflect.Map:
@@ -282,10 +276,7 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 		}
 		prop.Format = v
 	}
-	if err := applyEnumTag(sf, ft, prop, where); err != nil {
-		return err
-	}
-	return nil
+	return applyEnumTag(sf, ft, isInt, prop, where)
 }
 
 const maxExactJSONInt = 1 << 53
@@ -309,18 +300,11 @@ func parseFloatTag(sf reflect.StructField, key, where string, allowed, isInt boo
 }
 
 func withinExactIntRange(raw string, parsed float64) bool {
-	abs := math.Abs(parsed)
-	if abs < maxExactJSONInt {
-		return true
-	}
-	if abs > maxExactJSONInt {
-		return false
+	if abs := math.Abs(parsed); abs != maxExactJSONInt {
+		return abs < maxExactJSONInt
 	}
 	r, ok := new(big.Rat).SetString(raw)
-	if !ok {
-		return false
-	}
-	return r.Cmp(big.NewRat(-maxExactJSONInt, 1)) >= 0 && r.Cmp(big.NewRat(maxExactJSONInt, 1)) <= 0
+	return ok && r.Abs(r).Cmp(big.NewRat(maxExactJSONInt, 1)) <= 0
 }
 
 func applyIntBounds(sf reflect.StructField, minKey, maxKey, kind, where string, allowed bool, minDst, maxDst **int) error {
@@ -374,47 +358,38 @@ func compileSchema(schema any, where, uri string) (func(json.RawMessage) error, 
 	}, nil
 }
 
-func applyEnumTag(sf reflect.StructField, ft reflect.Type, prop *jsonschema.Schema, where string) error {
+func applyEnumTag(sf reflect.StructField, ft reflect.Type, isInt bool, prop *jsonschema.Schema, where string) error {
 	v, ok := sf.Tag.Lookup("enum")
 	if !ok {
 		return nil
 	}
-	isString := ft.Kind() == reflect.String && ft != reflect.TypeFor[json.Number]()
-	isInt := !isText(ft) && ft.Kind() >= reflect.Int && ft.Kind() <= reflect.Uint64
+	isString := ft.Kind() == reflect.String
 	if !isString && !isInt {
 		return fmt.Errorf("holon: %s tag `enum` applies only to strings and integers", where)
 	}
 	if v == "" {
 		return fmt.Errorf("holon: %s empty `enum`", where)
 	}
-	parts := strings.Split(v, ",")
-	values := make([]any, 0, len(parts))
-	seen := make(map[any]bool, len(parts))
-	for _, part := range parts {
+	var values []any
+	for part := range strings.SplitSeq(v, ",") {
 		if part == "" {
 			return fmt.Errorf("holon: %s empty value in `enum` %q", where, v)
 		}
-		var val any
+		var val any = part
+		var err error
 		switch {
 		case isString:
-			val = part
 		case ft.Kind() <= reflect.Int64:
-			n, err := strconv.ParseInt(part, 10, ft.Bits())
-			if err != nil {
-				return fmt.Errorf("holon: %s invalid `enum` value %q", where, part)
-			}
-			val = n
+			val, err = strconv.ParseInt(part, 10, ft.Bits())
 		default:
-			n, err := strconv.ParseUint(part, 10, ft.Bits())
-			if err != nil {
-				return fmt.Errorf("holon: %s invalid `enum` value %q", where, part)
-			}
-			val = n
+			val, err = strconv.ParseUint(part, 10, ft.Bits())
 		}
-		if seen[val] {
+		if err != nil {
+			return fmt.Errorf("holon: %s invalid `enum` value %q", where, part)
+		}
+		if slices.Contains(values, val) {
 			return fmt.Errorf("holon: %s duplicate `enum` value %q", where, part)
 		}
-		seen[val] = true
 		values = append(values, val)
 	}
 	prop.Enum = values
