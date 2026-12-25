@@ -121,11 +121,11 @@ for orders, err := range (shop.Watches{Caller: session}).Orders(ctx, shop.Orders
 	if err != nil {
 		return err
 	}
-	render(orders)
+	render(orders.Result)
 }
 
 // Get every event once, from now or from a saved cursor.
-placed, err := shop.Events{Caller: session}.OrderPlaced(ctx, shop.OrderPlacedInput{Store: "sf", Since: saved})
+placed, err := shop.Events{Caller: session}.OrderPlaced(ctx, shop.OrderPlacedInput{Store: "sf", Since: new(string(saved))})
 if err != nil {
 	return err
 }
