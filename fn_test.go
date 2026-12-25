@@ -46,6 +46,57 @@ func TestReadIsNotIdempotent(t *testing.T) {
 	}
 }
 
+func TestIntegerBoundPrecision(t *testing.T) {
+	type (
+		exactMax struct {
+			N int64 `json:"n" min:"-9007199254740992" max:"9007199254740992"`
+		}
+		floatLarge struct {
+			F float64 `json:"f" min:"-1e20" max:"1e20"`
+		}
+		aboveExact struct {
+			N int64 `json:"n" max:"9007199254740993"`
+		}
+		belowExact struct {
+			N int64 `json:"n" min:"-9007199254740993"`
+		}
+		evenAboveExact struct {
+			N int64 `json:"n" max:"9007199254740994"`
+		}
+		maxInt64 struct {
+			N int64 `json:"n" max:"9223372036854775807"`
+		}
+		maxUint64 struct {
+			N uint64 `json:"n" max:"18446744073709551615"`
+		}
+		sciAboveExact struct {
+			N int64 `json:"n" max:"1e16"`
+		}
+	)
+	reading[exactMax]()(orders("web").Fn)
+	reading[floatLarge]()(orders("web").Fn)
+	for _, tc := range []struct {
+		name    string
+		declare func(holon.Fn)
+	}{
+		{"2^53+1", reading[aboveExact]()},
+		{"-(2^53+1)", reading[belowExact]()},
+		{"2^53+2", reading[evenAboveExact]()},
+		{"MaxInt64", reading[maxInt64]()},
+		{"MaxUint64", reading[maxUint64]()},
+		{"1e16", reading[sciAboveExact]()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if err, _ := recover().(error); err == nil || !strings.Contains(err.Error(), "exceeds exact integer range") {
+					t.Errorf("error = %v, want exact integer range error", err)
+				}
+			}()
+			tc.declare(orders("web").Fn)
+		})
+	}
+}
+
 func reading[In any](opts ...holon.FnOption) func(holon.Fn) {
 	return func(fn holon.Fn) {
 		fn.Read("T.", func(context.Context, In) (sample, error) { return sample{}, nil }, append([]holon.FnOption{holon.WithName("f")}, opts...)...)
