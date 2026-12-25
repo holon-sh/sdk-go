@@ -37,7 +37,7 @@ func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, err
 	where := toolName + " input"
 	var schema any = noInputSchemaJSON
 	if reflect.TypeFor[In]() != reflect.TypeFor[NoInput]() {
-		derived, err := buildStructSchema[In](where)
+		derived, err := buildStructSchema[In](where, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -61,11 +61,11 @@ func outputSchema[Out any](toolName string) (kind string, schema any, err error)
 	case reflect.TypeFor[string]():
 		return "text", nil, nil
 	}
-	derived, err := buildStructSchema[Out](toolName + " output")
+	derived, err := buildStructSchema[Out](toolName+" output", true)
 	return "object", derived, err
 }
 
-func buildStructSchema[T any](where string) (*jsonschema.Schema, error) {
+func buildStructSchema[T any](where string, nonNullSlices bool) (*jsonschema.Schema, error) {
 	rt := reflect.TypeFor[T]()
 	if rt.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
@@ -77,13 +77,14 @@ func buildStructSchema[T any](where string) (*jsonschema.Schema, error) {
 	if len(schema.Properties) == 0 {
 		return nil, fmt.Errorf("holon: %s struct %v has no exported JSON fields; use holon.NoInput or holon.NoOutput for empty shapes", where, rt)
 	}
-	if err := enrichType(rt, schema, where); err != nil {
+	if err := enrichType(rt, schema, where, nonNullSlices); err != nil {
 		return nil, err
 	}
 	return schema, nil
 }
 
-func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error {
+func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, nonNullSlices bool) error {
+	pointer := rt.Kind() == reflect.Pointer
 	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()
 	}
@@ -95,7 +96,7 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 		return nil
 	case isText(rt):
 		text := jsonschema.Schema{Type: "string", Description: schema.Description}
-		if schema.Type == "" {
+		if pointer || !nonNullSlices && schema.Type == "" {
 			text.Type, text.Types = "", []string{"null", "string"}
 		}
 		*schema = text
@@ -107,9 +108,12 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 	case reflect.Interface:
 		return fmt.Errorf("holon: %s uses untyped interface %v; name a concrete type or json.RawMessage", where, rt)
 	case reflect.Map:
-		return enrichType(rt.Elem(), schema.AdditionalProperties, where+"[*]")
+		return enrichType(rt.Elem(), schema.AdditionalProperties, where+"[*]", nonNullSlices)
 	case reflect.Slice, reflect.Array:
-		return enrichType(rt.Elem(), schema.Items, where+"[]")
+		if nonNullSlices && !pointer && rt.Kind() == reflect.Slice {
+			schema.Type, schema.Types = "array", nil
+		}
+		return enrichType(rt.Elem(), schema.Items, where+"[]", nonNullSlices)
 	case reflect.Struct:
 		for _, sf := range reflect.VisibleFields(rt) {
 			name, _, _ := strings.Cut(sf.Tag.Get("json"), ",")
@@ -118,7 +122,7 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 			if prop == nil || !sf.IsExported() {
 				continue
 			}
-			if err := enrichType(sf.Type, prop, where+"."+name); err != nil {
+			if err := enrichType(sf.Type, prop, where+"."+name, nonNullSlices); err != nil {
 				return err
 			}
 			if err := applyFieldTags(sf, prop, where+"."+name); err != nil {
