@@ -218,3 +218,91 @@ func TestInvalidEnumTags(t *testing.T) {
 		})
 	}
 }
+
+func TestUnsupportedConstraintTags(t *testing.T) {
+	type (
+		thirdParty struct {
+			ID   string `json:"id" db:"id" sql:"not null" yaml:"id" jsonschema:"The default minimum value."`
+			Code string `json:"code" pattern:"^\"default\"$" enum:"\"default\""`
+		}
+		exclusiveMin struct {
+			N int `json:"n" exclusiveMinimum:"0"`
+		}
+		exclusiveMax struct {
+			N int `json:"n" exclusiveMaximum:"10"`
+		}
+		multipleOf struct {
+			N int `json:"n" multipleOf:"2"`
+		}
+		uniqueItems struct {
+			Items []string `json:"items" uniqueItems:"true"`
+		}
+		minProps struct {
+			M map[string]int `json:"m" minProperties:"1"`
+		}
+		maxProps struct {
+			M map[string]int `json:"m" maxProperties:"5"`
+		}
+		withDefault struct {
+			S string `json:"s" default:"open"`
+		}
+		withConst struct {
+			S string `json:"s" const:"v1"`
+		}
+		wrongCaseMin struct {
+			N int `json:"n" Min:"1"`
+		}
+		wrongCaseMax struct {
+			N int `json:"n" MAX:"9"`
+		}
+		wrongCaseMinLen struct {
+			S string `json:"s" MinLength:"2"`
+		}
+		wrongCasePattern struct {
+			S string `json:"s" Pattern:"^[a-z]+$"`
+		}
+		wrongCaseFormat struct {
+			S string `json:"s" Format:"email"`
+		}
+		wrongCaseMinItems struct {
+			Items []string `json:"items" MinItems:"1"`
+		}
+		wrongCaseEnum struct {
+			S string `json:"s" Enum:"a,b"`
+		}
+		wrongCaseDefault struct {
+			S string `json:"s" Default:"open"`
+		}
+	)
+	reading[thirdParty]()(orders("web").Fn)
+	for _, tc := range []struct {
+		declare func(holon.Fn)
+		want    string
+	}{
+		{reading[exclusiveMin](), `unknown constraint tag "exclusiveMinimum"`},
+		{reading[exclusiveMax](), `unknown constraint tag "exclusiveMaximum"`},
+		{reading[multipleOf](), `unknown constraint tag "multipleOf"`},
+		{reading[uniqueItems](), `unknown constraint tag "uniqueItems"`},
+		{reading[minProps](), `unknown constraint tag "minProperties"`},
+		{reading[maxProps](), `unknown constraint tag "maxProperties"`},
+		{reading[withDefault](), `unknown constraint tag "default"`},
+		{reading[withConst](), `unknown constraint tag "const"`},
+		{reading[wrongCaseMin](), `unknown constraint tag "Min"`},
+		{reading[wrongCaseMax](), `unknown constraint tag "MAX"`},
+		{reading[wrongCaseMinLen](), `unknown constraint tag "MinLength"`},
+		{reading[wrongCasePattern](), `unknown constraint tag "Pattern"`},
+		{reading[wrongCaseFormat](), `unknown constraint tag "Format"`},
+		{reading[wrongCaseMinItems](), `unknown constraint tag "MinItems"`},
+		{reading[wrongCaseEnum](), `unknown constraint tag "Enum"`},
+		{reading[wrongCaseDefault](), `unknown constraint tag "Default"`},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			defer func() {
+				if err, _ := recover().(error); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("error = %v, want %q", err, tc.want)
+				}
+			}()
+			tc.declare(orders("web").Fn)
+		})
+	}
+}
