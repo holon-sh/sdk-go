@@ -122,7 +122,7 @@ func TestInvalidFunctions(t *testing.T) {
 		}, "requires holon.WithName"},
 		{func(fn holon.Fn) { fn.Read[sample, sample]("T.", nil, holon.WithName("f")) }, "nil function"},
 		{func(fn holon.Fn) {
-			fn.WriteConfirmed("T.", func(*holon.Confirmed[string], sample) (sample, error) { return sample{}, nil }, nil, holon.WithName("f"))
+			fn.WriteConfirmed("T.", func(holon.WriteContext, sample) (sample, error) { return sample{}, nil }, nil, holon.WithName("f"))
 		}, "given a nil function"},
 		{reading[sample](holon.WithName("then")), "reserved"},
 		{reading[sample](holon.WithName("get sample")), "invalid function name"},

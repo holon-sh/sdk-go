@@ -84,10 +84,10 @@ func (f Fn) Write[In, Out any](description string, function func(WriteContext, I
 }
 
 // WriteConfirmed declares a function that changes something once the caller accepts the question confirm asks.
-func (f Fn) WriteConfirmed[In, Loaded, Out any](
+func (f Fn) WriteConfirmed[In, Out any](
 	description string,
-	function func(*Confirmed[Loaded], In) (Out, error),
-	confirm func(context.Context, In) (Prompt[Loaded], error),
+	function func(WriteContext, In) (Out, error),
+	confirm func(context.Context, In) (Question, error),
 	opts ...MutatingOption,
 ) Func[In, Out] {
 	return declareConfirmed(f.app, description, function, confirm, configured(opts))
@@ -181,32 +181,23 @@ type writing struct{ callContext }
 
 func (writing) declaredWrite() {}
 
-// Confirmed is the WriteContext of a function whose caller confirmed it. It carries what the confirmation callback
-// loaded.
-type Confirmed[T any] struct {
-	writing
-	data T
+// Question is what a confirmation callback asks the caller before a function runs. The zero Question asks nothing, and
+// the function runs at once.
+type Question struct {
+	asked, typing bool
+	text, typed   string
 }
 
-// Data returns the value loaded and authorized by the confirmation callback.
-func (c *Confirmed[T]) Data() T {
-	if c.callContext == nil {
-		panic("holon: unsealed Confirmed token")
-	}
-	return c.data
+// Ask returns a question the caller accepts or declines. The callback runs again when the caller answers, so name in the
+// question whatever must not change in between.
+func Ask(question string) Question {
+	return Question{asked: true, text: question}
 }
 
-// Prompt pairs a confirmation question with the value loaded during confirmation.
-type Prompt[T any] struct {
-	question string
-	data     T
-}
-
-// Ask returns the question to put to the caller, and the data the function receives once it is accepted. The callback
-// runs again then, and the function receives the latest data, so name in the question whatever must not change in
-// between.
-func Ask[T any](question string, data T) Prompt[T] {
-	return Prompt[T]{question: question, data: data}
+// Typed returns the question that the caller accepts only by typing text exactly.
+func (q Question) Typed(text string) Question {
+	q.typing, q.typed = true, text
+	return q
 }
 
 type runner[In, Out any] func(context.Context, *mcp.CallToolRequest, In) (Out, *mcp.CallToolResult, error)
@@ -218,26 +209,29 @@ func declare[In, Out any](app *App, does effect, description string, named any, 
 	})
 }
 
-func declareConfirmed[In, Loaded, Out any](
+func declareConfirmed[In, Out any](
 	app *App,
 	description string,
-	function func(*Confirmed[Loaded], In) (Out, error),
-	confirm func(context.Context, In) (Prompt[Loaded], error),
+	function func(WriteContext, In) (Out, error),
+	confirm func(context.Context, In) (Question, error),
 	cfg config,
 ) Func[In, Out] {
 	cfg.confirms = true
 	run := runner[In, Out](nil)
 	if confirm != nil {
 		run = func(ctx context.Context, req *mcp.CallToolRequest, in In) (out Out, asked *mcp.CallToolResult, err error) {
+			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
+				return out, nil, &ToolError{Message: req.Params.Name + " was not confirmed, so it did nothing."}
+			}
 			asking := context.WithValue(ctx, runningKey{}, running{req.Params.Name + "'s confirm", effectRead})
-			prompt, err := confirm(asking, in)
+			question, err := confirm(asking, in)
 			if err != nil {
 				return out, nil, err
 			}
-			if asked, err = app.confirm(ctx, req, prompt.question); asked != nil || err != nil {
+			if asked, err = app.confirm(ctx, req, question); asked != nil || err != nil {
 				return out, asked, err
 			}
-			out, err = function(&Confirmed[Loaded]{writing{ctx}, prompt.data}, in)
+			out, err = function(writing{ctx}, in)
 			return out, nil, err
 		}
 	}
