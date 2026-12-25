@@ -685,6 +685,7 @@ func TestFrontendWebSubdir(t *testing.T) {
 func TestFrontendFallback(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFiles(t, ".", map[string]string{
+		"web/index.html":                  "<main><h1>Home</h1></main>",
 		"web/reports/index.html":          "<main><h1>Live</h1></main>",
 		"web/reports/printful/index.html": "<main><h1>Printful</h1></main>",
 		"web/handwritten/index.html":      "<main><h1>Generated</h1></main>",
@@ -701,6 +702,12 @@ func TestFrontendFallback(t *testing.T) {
 			return holon.ServeFile("/reports/index.html")
 		case "/reports/handwritten/":
 			return holon.ServeFile("/handwritten/")
+		case "/guide/":
+			return holon.ServeFile("/handwritten/index.html")
+		case "/moved":
+			return holon.Redirect("/handwritten/index.html")
+		case "/nowhere":
+			return holon.Redirect("")
 		case "/reports/acme.com":
 			return holon.PermanentRedirect("/reports/acme.com/")
 		case "/old":
@@ -729,6 +736,7 @@ func TestFrontendFallback(t *testing.T) {
 	for path, header := range map[string]http.Header{
 		"/reports/handwritten/":         {"Accept": {"text/markdown"}},
 		"/reports/handwritten/index.md": nil,
+		"/guide/index.md":               nil,
 	} {
 		if resp, body := fetch(t, http.MethodGet, origin+path, header); resp.StatusCode != http.StatusOK ||
 			resp.Header.Get("Content-Type") != md || body != "# Handwritten\n" {
@@ -757,6 +765,8 @@ func TestFrontendFallback(t *testing.T) {
 		{http.MethodGet, "/escape"},
 		{http.MethodGet, "/hidden-target"},
 		{http.MethodGet, "/missing-target"},
+		{http.MethodGet, "/moved.md"},
+		{http.MethodGet, "/nowhere"},
 		{http.MethodPost, "/reports/acme.com/"},
 	} {
 		if resp, _ := fetch(t, tc.method, origin+tc.path, nil); resp.StatusCode != http.StatusNotFound {
