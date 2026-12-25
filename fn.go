@@ -319,11 +319,7 @@ func offer[In, Out any](app *App, does effect, description string, named any, cf
 }
 
 func inferFuncName(f any) string {
-	value := reflect.ValueOf(f)
-	if value.IsNil() {
-		return ""
-	}
-	name := strings.ReplaceAll(strings.TrimSuffix(runtime.FuncForPC(value.Pointer()).Name(), "-fm"), "[...]", "")
+	name := strings.ReplaceAll(strings.TrimSuffix(runtime.FuncForPC(reflect.ValueOf(f).Pointer()).Name(), "-fm"), "[...]", "")
 	if anonFuncRe.MatchString(name) {
 		return ""
 	}

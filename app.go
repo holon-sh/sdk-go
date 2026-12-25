@@ -219,10 +219,7 @@ func MustNewApp(cfg AppConfig) *App {
 	return app
 }
 
-var appSourceFile = func() string {
-	_, file, _, _ := runtime.Caller(0)
-	return file
-}()
+var _, appSourceFile, _, _ = runtime.Caller(0)
 
 func callerSourceFile() string {
 	var pcs [16]uintptr
