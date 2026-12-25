@@ -89,7 +89,7 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 	}
 	switch {
 	case defaultForOptions.TypeSchemas[rt] != nil:
-		if schema != nil && slices.Equal(schema.Types, []string{"null"}) {
+		if slices.Equal(schema.Types, []string{"null"}) {
 			schema.Types = nil
 		}
 		return nil
