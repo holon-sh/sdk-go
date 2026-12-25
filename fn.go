@@ -73,14 +73,12 @@ func (f Func[In, Out]) Name() string { return f.name }
 
 // Read declares a function that changes nothing.
 func (f Fn) Read[In, Out any](description string, function func(context.Context, In) (Out, error), opts ...FnOption) Func[In, Out] {
-	return declare(f.app, effectRead, description, function, function, configured(opts))
+	return offer(f.app, effectRead, description, function, nil, function, configured(opts))
 }
 
 // Write declares a function that changes something.
 func (f Fn) Write[In, Out any](description string, function func(WriteContext, In) (Out, error), opts ...MutatingOption) Func[In, Out] {
-	return declare(f.app, effectDestructive, description, function, func(ctx context.Context, in In) (Out, error) {
-		return function(writing{ctx}, in)
-	}, configured(opts))
+	return offer(f.app, effectDestructive, description, function, nil, writes(function), configured(opts))
 }
 
 // WriteConfirmed declares a function that changes something once the caller accepts the question confirm asks.
@@ -90,7 +88,9 @@ func (f Fn) WriteConfirmed[In, Out any](
 	confirm func(context.Context, In) (Question, error),
 	opts ...MutatingOption,
 ) Func[In, Out] {
-	return declareConfirmed(f.app, description, function, confirm, configured(opts))
+	cfg := configured(opts)
+	cfg.confirms = true
+	return offer(f.app, effectDestructive, description, function, confirm, writes(function), cfg)
 }
 
 type config struct {
@@ -200,45 +200,19 @@ func (q Question) Typed(text string) Question {
 	return q
 }
 
-type runner[In, Out any] func(context.Context, *mcp.CallToolRequest, In) (Out, *mcp.CallToolResult, error)
-
-func declare[In, Out any](app *App, does effect, description string, named any, function func(context.Context, In) (Out, error), cfg config) Func[In, Out] {
-	return offer(app, does, description, named, cfg, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (Out, *mcp.CallToolResult, error) {
-		out, err := function(ctx, in)
-		return out, nil, err
-	})
+func writes[In, Out any](function func(WriteContext, In) (Out, error)) func(context.Context, In) (Out, error) {
+	return func(ctx context.Context, in In) (Out, error) { return function(writing{ctx}, in) }
 }
 
-func declareConfirmed[In, Out any](
+func offer[In, Out any](
 	app *App,
+	does effect,
 	description string,
-	function func(WriteContext, In) (Out, error),
+	named any,
 	confirm func(context.Context, In) (Question, error),
+	run func(context.Context, In) (Out, error),
 	cfg config,
 ) Func[In, Out] {
-	cfg.confirms = true
-	run := runner[In, Out](nil)
-	if confirm != nil {
-		run = func(ctx context.Context, req *mcp.CallToolRequest, in In) (out Out, asked *mcp.CallToolResult, err error) {
-			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
-				return out, nil, &ToolError{Message: req.Params.Name + " was not confirmed, so it did nothing."}
-			}
-			asking := context.WithValue(ctx, runningKey{}, running{req.Params.Name + "'s confirm", effectRead})
-			question, err := confirm(asking, in)
-			if err != nil {
-				return out, nil, err
-			}
-			if asked, err = app.confirm(ctx, req, question); asked != nil || err != nil {
-				return out, asked, err
-			}
-			out, err = function(writing{ctx}, in)
-			return out, nil, err
-		}
-	}
-	return offer(app, effectDestructive, description, function, cfg, run)
-}
-
-func offer[In, Out any](app *App, does effect, description string, named any, cfg config, run runner[In, Out]) Func[In, Out] {
 	name := cmp.Or(cfg.name, inferFuncName(named))
 	if cfg.additive && does != effectRead {
 		does = effectWrite
@@ -251,7 +225,7 @@ func offer[In, Out any](app *App, does effect, description string, named any, cf
 		fail("invalid function name %q", name)
 	case reservedNames[name]:
 		fail("function name %q is reserved", name)
-	case reflect.ValueOf(named).IsNil() || run == nil:
+	case reflect.ValueOf(named).IsNil() || cfg.confirms && confirm == nil:
 		fail("%s was given a nil function", name)
 	case strings.TrimSpace(description) == "":
 		fail("%s requires a non-empty description", name)
@@ -309,9 +283,21 @@ func offer[In, Out any](app *App, does effect, description string, named any, cf
 		if err != nil {
 			return nil, err
 		}
-		out, asked, err := run(context.WithValue(ctx, runningKey{}, running{name, does}), req, in)
-		if err != nil || asked != nil {
-			return asked, err
+		if cfg.confirms {
+			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
+				return nil, &ToolError{Message: name + " was not confirmed, so it did nothing."}
+			}
+			question, err := confirm(context.WithValue(ctx, runningKey{}, running{name + "'s confirm", effectRead}), in)
+			if err != nil {
+				return nil, err
+			}
+			if asked, err := app.confirm(ctx, req, question); asked != nil || err != nil {
+				return asked, err
+			}
+		}
+		out, err := run(context.WithValue(ctx, runningKey{}, running{name, does}), in)
+		if err != nil {
+			return nil, err
 		}
 		return packSuccess(out, outputKind, cfg.contentFn)
 	}))
@@ -319,11 +305,7 @@ func offer[In, Out any](app *App, does effect, description string, named any, cf
 }
 
 func inferFuncName(f any) string {
-	value := reflect.ValueOf(f)
-	if value.IsNil() {
-		return ""
-	}
-	name := strings.ReplaceAll(strings.TrimSuffix(runtime.FuncForPC(value.Pointer()).Name(), "-fm"), "[...]", "")
+	name := strings.ReplaceAll(strings.TrimSuffix(runtime.FuncForPC(reflect.ValueOf(f).Pointer()).Name(), "-fm"), "[...]", "")
 	if anonFuncRe.MatchString(name) {
 		return ""
 	}

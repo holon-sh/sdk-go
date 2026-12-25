@@ -234,43 +234,30 @@ func webRoot(root fs.FS) fs.FS {
 	return root
 }
 
-type fallbackKind uint8
-
-const (
-	fallbackNone fallbackKind = iota
-	fallbackFile
-	fallbackRedirect
-)
-
 // Fallback is how a frontend answers a GET or HEAD request that matches no file on disk. The zero value answers 404.
 type Fallback struct {
-	kind   fallbackKind
-	target string
-	status int
+	target   string // A file or location. Empty answers 404.
+	redirect int    // The status to redirect with, or 0 to serve target as a file.
 }
 
 // ServeFile answers a missing request with path inside the frontend directory.
-func ServeFile(path string) Fallback {
-	if path == "" {
-		return Fallback{}
-	}
-	return Fallback{kind: fallbackFile, target: path}
-}
+func ServeFile(path string) Fallback { return Fallback{target: path} }
 
 // Redirect answers a missing request with a 302 redirect to location.
-func Redirect(location string) Fallback {
-	if location == "" {
-		return Fallback{}
-	}
-	return Fallback{kind: fallbackRedirect, target: location, status: http.StatusFound}
-}
+func Redirect(location string) Fallback { return Fallback{location, http.StatusFound} }
 
 // PermanentRedirect answers a missing request with a 301 redirect to location.
 func PermanentRedirect(location string) Fallback {
-	if location == "" {
-		return Fallback{}
+	return Fallback{location, http.StatusMovedPermanently}
+}
+
+func (f Fallback) open(root fs.FS, urlPath string) (pageFile, bool) {
+	if f.target == "" || f.redirect != 0 {
+		return pageFile{}, false
 	}
-	return Fallback{kind: fallbackRedirect, target: location, status: http.StatusMovedPermanently}
+	file, found := page(root, f.target)
+	file.index = file.index || strings.HasSuffix(urlPath, "/")
+	return file, found
 }
 
 // WithFallback resolves GET and HEAD requests that match no file in the frontend directory.
@@ -403,16 +390,11 @@ func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
 		}
 	case cfg.fallback != nil && !hiddenPath(r.URL.Path):
 		fb := cfg.fallback(*r.URL)
-		switch fb.kind {
-		case fallbackRedirect:
-			http.Redirect(w, r, fb.target, fb.status)
+		if fb.target != "" && fb.redirect != 0 {
+			http.Redirect(w, r, fb.target, fb.redirect)
 			return
-		case fallbackFile:
-			file, found = page(root, fb.target)
-			if found && strings.HasSuffix(r.URL.Path, "/") {
-				file.index = true
-			}
 		}
+		file, found = fb.open(root, r.URL.Path)
 	}
 	if !found {
 		missing(w, r, root)
@@ -503,12 +485,7 @@ func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (page
 	if !found && fallback != nil {
 		candidate := *reqURL
 		candidate.Path = base
-		if fb := fallback(candidate); fb.kind == fallbackFile {
-			source, found = page(root, fb.target)
-			if found && strings.HasSuffix(base, "/") {
-				source.index = true
-			}
-		}
+		source, found = fallback(candidate).open(root, base)
 	}
 	if found && (source.index != index || !hypertext(fileType(source.name))) {
 		source.file.Close()

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"regexp"
 	"slices"
@@ -103,7 +104,7 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 	}
 	switch {
 	case defaultForOptions.TypeSchemas[rt] != nil:
-		if schema != nil && slices.Equal(schema.Types, []string{"null"}) {
+		if slices.Equal(schema.Types, []string{"null"}) {
 			schema.Types = nil
 		}
 		return nil
@@ -161,10 +162,11 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 		ft = ft.Elem()
 	}
 	isStr := isText(ft) || ft == reflect.TypeFor[time.Time]()
-	isNum := !isStr && ((ft.Kind() >= reflect.Int && ft.Kind() <= reflect.Uint64) || ft.Kind() == reflect.Float32 || ft.Kind() == reflect.Float64)
+	isInt := !isStr && ft.Kind() >= reflect.Int && ft.Kind() <= reflect.Uint64
+	isNum := isInt || !isStr && (ft.Kind() == reflect.Float32 || ft.Kind() == reflect.Float64)
 	isSlice := !isStr && (ft.Kind() == reflect.Slice || ft.Kind() == reflect.Array) && ft != reflect.TypeFor[json.RawMessage]()
 
-	if n, ok, err := parseFloatTag(sf, "min", where, isNum); err != nil {
+	if n, ok, err := parseFloatTag(sf, "min", where, isNum, isInt); err != nil {
 		return err
 	} else if ok {
 		if prop.Minimum != nil && n < *prop.Minimum {
@@ -172,7 +174,7 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 		}
 		prop.Minimum = &n
 	}
-	if n, ok, err := parseFloatTag(sf, "max", where, isNum); err != nil {
+	if n, ok, err := parseFloatTag(sf, "max", where, isNum, isInt); err != nil {
 		return err
 	} else if ok {
 		if prop.Maximum != nil && n > *prop.Maximum {
@@ -221,7 +223,9 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 	return nil
 }
 
-func parseFloatTag(sf reflect.StructField, key, where string, allowed bool) (float64, bool, error) {
+const maxExactJSONInt = 1 << 53
+
+func parseFloatTag(sf reflect.StructField, key, where string, allowed, isInt bool) (float64, bool, error) {
 	v, ok := sf.Tag.Lookup(key)
 	if !ok {
 		return 0, false, nil
@@ -233,7 +237,25 @@ func parseFloatTag(sf reflect.StructField, key, where string, allowed bool) (flo
 	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
 		return 0, false, fmt.Errorf("holon: %s invalid `%s` %q", where, key, v)
 	}
+	if isInt && !withinExactIntRange(v, n) {
+		return 0, false, fmt.Errorf("holon: %s `%s` %q exceeds exact integer range [-%d, %d]", where, key, v, maxExactJSONInt, maxExactJSONInt)
+	}
 	return n, true, nil
+}
+
+func withinExactIntRange(raw string, parsed float64) bool {
+	abs := math.Abs(parsed)
+	if abs < maxExactJSONInt {
+		return true
+	}
+	if abs > maxExactJSONInt {
+		return false
+	}
+	r, ok := new(big.Rat).SetString(raw)
+	if !ok {
+		return false
+	}
+	return r.Cmp(big.NewRat(-maxExactJSONInt, 1)) >= 0 && r.Cmp(big.NewRat(maxExactJSONInt, 1)) <= 0
 }
 
 func applyIntBounds(sf reflect.StructField, minKey, maxKey, kind, where string, allowed bool, minDst, maxDst **int) error {

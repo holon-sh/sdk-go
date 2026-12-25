@@ -82,7 +82,7 @@ func TestListedTools(t *testing.T) {
 	app.Fn.Write("Touch.", touch, holon.WithNonDestructive())
 	app.Fn.WriteConfirmed("Send.", save, ask, holon.WithName("send"), holon.WithNonDestructive())
 	app.Fn.WriteConfirmed("Remove.", save, ask, holon.WithName("remove"))
-	app.Fn.Write("Purge.", func(_ holon.WriteContext, in order) (order, error) { return in, nil }, holon.WithName("purge"))
+	app.Fn.Write("Purge.", func(_ holon.WriteContext, in order) (order, error) { return in, nil }, holon.WithName("purge"), holon.WithIdempotent())
 	client := holontest.New(t, app)
 	session, err := client.RawSession(t.Context())
 	if err != nil {
@@ -117,6 +117,9 @@ func TestListedTools(t *testing.T) {
 		if schema, _ := json.Marshal(tool.InputSchema); tool.Name == "touch" && string(schema) != `{"additionalProperties":false,"properties":{},"type":"object"}` {
 			t.Errorf("input schema without arguments = %s", schema)
 		}
+		if schema, _ := json.Marshal(tool.OutputSchema); tool.Name == "show" && string(schema) != `{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}` {
+			t.Errorf("output schema = %s", schema)
+		}
 	}
 	want := map[string]described{
 		"show":   {"Show order", "reads, output schema", `{"example.com/x":"y","sh.holon/fn":{"confirm":false,"effect":"read","output":"object"},"ui":{"resourceUri":"ui://page","visibility":["app"]}}`},
@@ -125,7 +128,7 @@ func TestListedTools(t *testing.T) {
 		"touch":  {"", "", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"void"}}`},
 		"send":   {"", "output schema", `{"sh.holon/fn":{"confirm":true,"effect":"write","output":"object"}}`},
 		"remove": {"", "destroys, output schema", `{"sh.holon/fn":{"confirm":true,"effect":"destructive","output":"object"}}`},
-		"purge":  {"", "destroys, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"destructive","output":"object"}}`},
+		"purge":  {"", "destroys, idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"destructive","output":"object"}}`},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("listed tools =\n%v, want\n%v", got, want)
@@ -156,6 +159,9 @@ func TestCallsCarryIdentity(t *testing.T) {
 		if err := errors.Join(err, json.Unmarshal([]byte(text), &got)); err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s = %s, %v", name, text, err)
 		}
+	}
+	if text, err := holontest.Call(t.Context(), ada.With(holontest.FromCaller("", "web")), whoami, holon.NoInput{}); err == nil {
+		t.Errorf("an app without a session called as %s", text)
 	}
 }
 

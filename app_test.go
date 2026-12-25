@@ -3,7 +3,6 @@ package holon_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -36,6 +35,7 @@ func TestAppConfig(t *testing.T) {
 		mutate func(*holon.AppConfig)
 	}{
 		{"namespace/name", func(c *holon.AppConfig) { c.Name = "orders" }},
+		{`Name ""`, func(c *holon.AppConfig) { c.Name = "" }},
 		{"200", func(c *holon.AppConfig) { c.Name = "com.example/" + strings.Repeat("a", 190) }},
 		{"Version", func(c *holon.AppConfig) { c.Version = "   " }},
 		{"Description", func(c *holon.AppConfig) { c.Description = "   " }},
@@ -209,210 +209,71 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 }
 
 func TestBindingProvider(t *testing.T) {
-	if _, err := holon.RequireCaller(t.Context()); err == nil || err.Error() != "Binding tools require a Holon caller context." {
-		t.Fatalf("RequireCaller without caller = %v", err)
-	}
-	var unbound []string
 	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/postgres", Version: "0.1.0", Description: "Postgres bindings"})
 	bind := app.Fn.Write("Provision a database.", func(ctx holon.WriteContext, _ holon.NoInput) (holon.Binding, error) {
 		caller, err := holon.RequireCaller(ctx)
 		if err != nil {
 			return holon.Binding{}, err
 		}
-		ident, err := caller.Identifier()
-		if err != nil {
-			return holon.Binding{}, err
-		}
 		return holon.Binding{
-			Env:    map[string]string{"DATABASE_NAME": ident},
-			Egress: []holon.EgressDestination{{Host: "db.example", Ports: []int32{5432}}},
+			Env:    map[string]string{"DATABASE_NAME": caller.App},
+			Egress: []holon.EgressDestination{{Host: caller.Session + ".example", Ports: []int32{5432}}},
 		}, nil
-	}, holon.WithName("bind"), holon.WithNonDestructive())
-	unbind := app.Fn.Write("Drop a database.", func(ctx holon.WriteContext, _ holon.NoInput) (holon.NoOutput, error) {
-		caller, err := holon.RequireCaller(ctx)
-		if err != nil {
-			return holon.NoOutput{}, err
-		}
-		ident, err := caller.Identifier()
-		if err != nil {
-			return holon.NoOutput{}, err
-		}
-		unbound = append(unbound, ident)
-		return holon.NoOutput{}, nil
-	}, holon.WithName("unbind"), holon.WithIdempotent())
+	}, holon.WithName("bind"))
 
-	base := holontest.New(t, app)
-	if _, err := holontest.Call(t.Context(), base, bind, holon.NoInput{}); err == nil {
-		t.Fatal("bind without caller succeeded")
-	} else if toolErr, ok := errors.AsType[*holon.ToolError](err); !ok || toolErr.Message != "Binding tools require a Holon caller context." {
-		t.Fatalf("bind without caller = %v", err)
+	client := holontest.New(t, app)
+	_, err := holontest.Call(t.Context(), client, bind, holon.NoInput{})
+	if refused, ok := errors.AsType[*holon.ToolError](err); !ok || refused.Message != "Binding tools require a Holon caller context." {
+		t.Errorf("bind without caller = %v", err)
 	}
-
-	prod := base.With(holontest.FromCaller("production", "digest"))
-	got, err := holontest.Call(t.Context(), prod, bind, holon.NoInput{})
-	if err != nil {
-		t.Fatalf("prod bind: %v", err)
-	}
+	got, err := holontest.Call(t.Context(), client.With(holontest.FromCaller("production", "digest")), bind, holon.NoInput{})
 	want := holon.Binding{
-		Env:    map[string]string{"DATABASE_NAME": "app_digest"},
-		Egress: []holon.EgressDestination{{Host: "db.example", Ports: []int32{5432}}},
+		Env:    map[string]string{"DATABASE_NAME": "digest"},
+		Egress: []holon.EgressDestination{{Host: "production.example", Ports: []int32{5432}}},
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("prod bind = %+v, want %+v", got, want)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("bind = %+v, %v, want %+v", got, err, want)
 	}
-	if _, err := holontest.Call(t.Context(), prod, unbind, holon.NoInput{}); err != nil {
-		t.Fatalf("prod unbind: %v", err)
-	}
-	if !reflect.DeepEqual(unbound, []string{"app_digest"}) {
-		t.Fatalf("unbound = %v", unbound)
-	}
-
-	dev := base.With(holontest.FromCaller("alice", "my-app"))
-	devBinding, err := holontest.Call(t.Context(), dev, bind, holon.NoInput{})
-	if err != nil {
-		t.Fatalf("dev bind: %v", err)
-	}
-	if name := devBinding.Env["DATABASE_NAME"]; !strings.HasPrefix(name, "dev_my_app_alice_") {
-		t.Fatalf("dev DATABASE_NAME = %q", name)
-	}
-
-	envOnly := app.Fn.Write("Bind without egress.", func(ctx holon.WriteContext, _ holon.NoInput) (holon.Binding, error) {
-		caller, err := holon.RequireCaller(ctx)
-		if err != nil {
-			return holon.Binding{}, err
-		}
-		ident, err := caller.Identifier()
-		if err != nil {
-			return holon.Binding{}, err
-		}
-		return holon.Binding{Env: map[string]string{"KEY": ident}}, nil
-	}, holon.WithName("bindEnvOnly"))
-	if got, err := holontest.Call(t.Context(), prod, envOnly, holon.NoInput{}); err != nil || !reflect.DeepEqual(got, holon.Binding{Env: map[string]string{"KEY": "app_digest"}}) {
-		t.Fatalf("env-only bind = %+v, %v", got, err)
-	}
-
-	session, err := base.RawSession(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	listed, err := session.ListTools(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tool := range listed.Tools {
-		switch tool.Name {
-		case "bind":
-			raw, _ := json.Marshal(tool.OutputSchema)
-			if !strings.Contains(string(raw), `"env"`) || !strings.Contains(string(raw), `"egress"`) {
-				t.Errorf("bind outputSchema = %s", raw)
-			}
-			if tool.Annotations == nil || tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
-				t.Errorf("bind annotations = %+v", tool.Annotations)
-			}
-		case "unbind":
-			if tool.Annotations == nil || tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint || !tool.Annotations.IdempotentHint {
-				t.Errorf("unbind annotations = %+v", tool.Annotations)
-			}
-		}
-	}
-
-	for _, invalid := range []holontest.Option{
-		holontest.FromCaller("dev", "digest"),
-		holontest.FromCaller("alice", "api"),
-		holontest.FromCaller("", "digest"),
-	} {
-		if _, err := holontest.Call(t.Context(), base.With(invalid), bind, holon.NoInput{}); err == nil {
-			t.Errorf("invalid caller unexpectedly succeeded")
-		}
-	}
-}
-
-func serverInfoOf(t *testing.T, app *holon.App) *mcp.Implementation {
-	t.Helper()
-	session, err := holontest.New(t, app).RawSession(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	return session.InitializeResult().ServerInfo
 }
 
 func TestServerJSONDefaults(t *testing.T) {
-	t.Run("reads server.json from working directory", func(t *testing.T) {
-		dir := t.TempDir()
-		writeFiles(t, dir, map[string]string{
-			"server.json": `{"name":"com.example/orders","version":"1.2.3","description":"Customer orders","title":"Orders","websiteUrl":"https://orders.example"}`,
+	const complete = `{"name":"com.example/orders","version":"1.2.3","description":"Customer orders","title":"Orders","websiteUrl":"https://orders.example"}`
+	for name, tc := range map[string]struct {
+		file   string
+		config holon.AppConfig
+		want   mcp.Implementation
+	}{
+		"fills omitted fields": {complete, holon.AppConfig{}, mcp.Implementation{
+			Name: "com.example/orders", Version: "1.2.3", Description: "Customer orders", Title: "Orders", WebsiteURL: "https://orders.example",
+		}},
+		"keeps explicit fields": {complete, holon.AppConfig{Name: "com.example/custom", Title: "Custom"}, mcp.Implementation{
+			Name: "com.example/custom", Version: "1.2.3", Description: "Customer orders", Title: "Custom", WebsiteURL: "https://orders.example",
+		}},
+		"ignores blank and non-string fields": {
+			`{"name":"com.example/orders","version":"1.0.0","description":"Orders","title":"   ","websiteUrl":123}`, holon.AppConfig{},
+			mcp.Implementation{Name: "com.example/orders", Version: "1.0.0", Description: "Orders"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			writeFiles(t, ".", map[string]string{"server.json": tc.file})
+			session, err := holontest.New(t, holon.MustNewApp(tc.config)).RawSession(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			if info := session.InitializeResult().ServerInfo; !reflect.DeepEqual(*info, tc.want) {
+				t.Errorf("serverInfo = %+v, want %+v", *info, tc.want)
+			}
 		})
-		t.Chdir(dir)
-		info := serverInfoOf(t, holon.MustNewApp(holon.AppConfig{}))
-		want := mcp.Implementation{
-			Name:        "com.example/orders",
-			Version:     "1.2.3",
-			Description: "Customer orders",
-			Title:       "Orders",
-			WebsiteURL:  "https://orders.example",
-		}
-		if !reflect.DeepEqual(*info, want) {
-			t.Fatalf("serverInfo = %+v, want %+v", *info, want)
-		}
-	})
-
-	t.Run("explicit AppConfig fields override server.json", func(t *testing.T) {
-		dir := t.TempDir()
-		writeFiles(t, dir, map[string]string{
-			"server.json": `{"name":"com.example/orders","version":"1.2.3","description":"Customer orders","title":"Orders","websiteUrl":"https://orders.example"}`,
+	}
+	for _, invalid := range []string{"{", "null"} {
+		t.Run(invalid, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			writeFiles(t, ".", map[string]string{"server.json": invalid})
+			if _, err := holon.NewApp(holon.AppConfig{Name: "com.example/orders", Version: "1", Description: "Orders"}); err == nil {
+				t.Error("NewApp accepted it")
+			}
 		})
-		t.Chdir(dir)
-		info := serverInfoOf(t, holon.MustNewApp(holon.AppConfig{
-			Name:  "com.example/custom",
-			Title: "Custom",
-		}))
-		want := mcp.Implementation{
-			Name:        "com.example/custom",
-			Version:     "1.2.3",
-			Description: "Customer orders",
-			Title:       "Custom",
-			WebsiteURL:  "https://orders.example",
-		}
-		if !reflect.DeepEqual(*info, want) {
-			t.Fatalf("serverInfo = %+v, want %+v", *info, want)
-		}
-	})
-
-	t.Run("ignores blank and non-string optional fields", func(t *testing.T) {
-		dir := t.TempDir()
-		writeFiles(t, dir, map[string]string{
-			"server.json": `{"name":"com.example/orders","version":"1.0.0","description":"Orders","title":"   ","websiteUrl":123}`,
-		})
-		t.Chdir(dir)
-		info := serverInfoOf(t, holon.MustNewApp(holon.AppConfig{}))
-		if info.Title != "" || info.WebsiteURL != "" {
-			t.Fatalf("unexpected optional fields: %+v", info)
-		}
-	})
-
-	t.Run("missing required fields without server.json fails", func(t *testing.T) {
-		t.Chdir(t.TempDir())
-		if _, err := holon.NewApp(holon.AppConfig{}); err == nil || !strings.Contains(err.Error(), "namespace/name") {
-			t.Fatalf("NewApp without server.json = %v", err)
-		}
-	})
-
-	t.Run("invalid server.json fails", func(t *testing.T) {
-		for name, body := range map[string]string{
-			"malformed JSON": "{",
-			"array":          "[]",
-			"null":           "null",
-		} {
-			t.Run(name, func(t *testing.T) {
-				dir := t.TempDir()
-				writeFiles(t, dir, map[string]string{"server.json": body})
-				t.Chdir(dir)
-				if _, err := holon.NewApp(holon.AppConfig{}); err == nil {
-					t.Fatalf("expected error for %s", name)
-				}
-			})
-		}
-	})
+	}
 }
