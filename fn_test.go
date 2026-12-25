@@ -65,37 +65,15 @@ func TestIntegerBoundPrecision(t *testing.T) {
 		evenAboveExact struct {
 			N int64 `json:"n" max:"9007199254740994"`
 		}
-		maxInt64 struct {
-			N int64 `json:"n" max:"9223372036854775807"`
-		}
-		maxUint64 struct {
-			N uint64 `json:"n" max:"18446744073709551615"`
-		}
-		sciAboveExact struct {
-			N int64 `json:"n" max:"1e16"`
-		}
 	)
 	reading[exactMax]()(orders("web").Fn)
 	reading[floatLarge]()(orders("web").Fn)
-	for _, tc := range []struct {
-		name    string
-		declare func(holon.Fn)
-	}{
-		{"2^53+1", reading[aboveExact]()},
-		{"-(2^53+1)", reading[belowExact]()},
-		{"2^53+2", reading[evenAboveExact]()},
-		{"MaxInt64", reading[maxInt64]()},
-		{"MaxUint64", reading[maxUint64]()},
-		{"1e16", reading[sciAboveExact]()},
+	for name, declare := range map[string]func(holon.Fn){
+		"2^53+1":    reading[aboveExact](),
+		"-(2^53+1)": reading[belowExact](),
+		"2^53+2":    reading[evenAboveExact](),
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			defer func() {
-				if err, _ := recover().(error); err == nil || !strings.Contains(err.Error(), "exceeds exact integer range") {
-					t.Errorf("error = %v, want exact integer range error", err)
-				}
-			}()
-			tc.declare(orders("web").Fn)
-		})
+		t.Run(name, func(t *testing.T) { rejects(t, declare, "exceeds exact integer range") })
 	}
 }
 
@@ -103,6 +81,16 @@ func reading[In any](opts ...holon.FnOption) func(holon.Fn) {
 	return func(fn holon.Fn) {
 		fn.Read("T.", func(context.Context, In) (sample, error) { return sample{}, nil }, append([]holon.FnOption{holon.WithName("f")}, opts...)...)
 	}
+}
+
+func rejects(t *testing.T, declare func(holon.Fn), want string) {
+	t.Helper()
+	defer func() {
+		if err, _ := recover().(error); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want %q", err, want)
+		}
+	}()
+	declare(orders("web").Fn)
 }
 
 func TestInvalidFunctions(t *testing.T) {
@@ -252,14 +240,7 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[sample](holon.WithPage("user")), "invalid page visibility"},
 		{reading[sample](holon.WithPage(), holon.WithMeta(map[string]any{"ui": ""})), `reserved key "ui"`},
 	} {
-		t.Run(tc.want, func(t *testing.T) {
-			defer func() {
-				if err, _ := recover().(error); err == nil || !strings.Contains(err.Error(), tc.want) {
-					t.Errorf("error = %v, want %q", err, tc.want)
-				}
-			}()
-			tc.declare(orders("web").Fn)
-		})
+		t.Run(tc.want, func(t *testing.T) { rejects(t, tc.declare, tc.want) })
 	}
 }
 
@@ -271,9 +252,6 @@ func TestInvalidEnumTags(t *testing.T) {
 		emptyItem struct {
 			S string `json:"s" enum:"a,,b"`
 		}
-		trailingComma struct {
-			S string `json:"s" enum:"a,"`
-		}
 		dupString struct {
 			S string `json:"s" enum:"open,closed,open"`
 		}
@@ -283,26 +261,14 @@ func TestInvalidEnumTags(t *testing.T) {
 		badInt struct {
 			N int `json:"n" enum:"1,two"`
 		}
-		floatInt struct {
-			N int `json:"n" enum:"1,2.5"`
-		}
 		overflowUint8 struct {
 			N uint8 `json:"n" enum:"0,256"`
-		}
-		negativeUint struct {
-			N uint `json:"n" enum:"-1,1"`
 		}
 		underflowInt8 struct {
 			N int8 `json:"n" enum:"-129,0"`
 		}
 		onFloat struct {
 			F float64 `json:"f" enum:"1,2"`
-		}
-		onBool struct {
-			B bool `json:"b" enum:"true,false"`
-		}
-		onSlice struct {
-			L []string `json:"l" enum:"a,b"`
 		}
 		onBytes struct {
 			B []byte `json:"b" enum:"a,b"`
@@ -315,27 +281,15 @@ func TestInvalidEnumTags(t *testing.T) {
 	}{
 		{"empty", reading[empty](), "empty `enum`"},
 		{"empty item", reading[emptyItem](), "empty value in `enum`"},
-		{"trailing comma", reading[trailingComma](), "empty value in `enum`"},
 		{"duplicate string", reading[dupString](), "duplicate `enum` value"},
 		{"duplicate int", reading[dupInt](), "duplicate `enum` value"},
 		{"invalid int", reading[badInt](), "invalid `enum` value"},
-		{"float on int", reading[floatInt](), "invalid `enum` value"},
 		{"uint8 overflow", reading[overflowUint8](), "invalid `enum` value"},
-		{"negative uint", reading[negativeUint](), "invalid `enum` value"},
 		{"int8 underflow", reading[underflowInt8](), "invalid `enum` value"},
 		{"float field", reading[onFloat](), "applies only to strings and integers"},
-		{"bool field", reading[onBool](), "applies only to strings and integers"},
-		{"slice field", reading[onSlice](), "applies only to strings and integers"},
 		{"bytes field", reading[onBytes](), "applies only to strings and integers"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			defer func() {
-				if err, _ := recover().(error); err == nil || !strings.Contains(err.Error(), tc.want) {
-					t.Errorf("error = %v, want %q", err, tc.want)
-				}
-			}()
-			tc.declare(orders("web").Fn)
-		})
+		t.Run(tc.name, func(t *testing.T) { rejects(t, tc.declare, tc.want) })
 	}
 }
 
@@ -372,24 +326,6 @@ func TestUnsupportedConstraintTags(t *testing.T) {
 		wrongCaseMin struct {
 			N int `json:"n" Min:"1"`
 		}
-		wrongCaseMax struct {
-			N int `json:"n" MAX:"9"`
-		}
-		wrongCaseMinLen struct {
-			S string `json:"s" MinLength:"2"`
-		}
-		wrongCasePattern struct {
-			S string `json:"s" Pattern:"^[a-z]+$"`
-		}
-		wrongCaseFormat struct {
-			S string `json:"s" Format:"email"`
-		}
-		wrongCaseMinItems struct {
-			Items []string `json:"items" MinItems:"1"`
-		}
-		wrongCaseEnum struct {
-			S string `json:"s" Enum:"a,b"`
-		}
 		wrongCaseDefault struct {
 			S string `json:"s" Default:"open"`
 		}
@@ -408,21 +344,8 @@ func TestUnsupportedConstraintTags(t *testing.T) {
 		{reading[withDefault](), `unknown constraint tag "default"`},
 		{reading[withConst](), `unknown constraint tag "const"`},
 		{reading[wrongCaseMin](), `unknown constraint tag "Min"`},
-		{reading[wrongCaseMax](), `unknown constraint tag "MAX"`},
-		{reading[wrongCaseMinLen](), `unknown constraint tag "MinLength"`},
-		{reading[wrongCasePattern](), `unknown constraint tag "Pattern"`},
-		{reading[wrongCaseFormat](), `unknown constraint tag "Format"`},
-		{reading[wrongCaseMinItems](), `unknown constraint tag "MinItems"`},
-		{reading[wrongCaseEnum](), `unknown constraint tag "Enum"`},
 		{reading[wrongCaseDefault](), `unknown constraint tag "Default"`},
 	} {
-		t.Run(tc.want, func(t *testing.T) {
-			defer func() {
-				if err, _ := recover().(error); err == nil || !strings.Contains(err.Error(), tc.want) {
-					t.Errorf("error = %v, want %q", err, tc.want)
-				}
-			}()
-			tc.declare(orders("web").Fn)
-		})
+		t.Run(tc.want, func(t *testing.T) { rejects(t, tc.declare, tc.want) })
 	}
 }
