@@ -19,11 +19,12 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/holon-sh/sdk-go/internal/file"
 	strictschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 var (
-	supportedConstraintTags   = []string{"min", "max", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems", "enum"}
+	supportedConstraintTags   = []string{"min", "max", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems", "enum", "accept", "maxSize"}
 	unsupportedConstraintTags = map[string]bool{
 		"minimum":          true,
 		"maximum":          true,
@@ -70,6 +71,8 @@ func outputSchema[Out any](toolName string) (string, any, func(json.RawMessage) 
 		return "void", nil, nil, nil
 	case reflect.TypeFor[string]():
 		return "text", nil, nil, nil
+	case reflect.TypeFor[file.File]():
+		return "file", nil, nil, nil
 	}
 	where := toolName + " output"
 	kind := "object"
@@ -91,7 +94,7 @@ func outputSchema[Out any](toolName string) (string, any, func(json.RawMessage) 
 
 func buildStructSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error) {
 	rt := reflect.TypeFor[T]()
-	if rt.Kind() != reflect.Struct {
+	if rt.Kind() != reflect.Struct || rt == reflect.TypeFor[file.File]() {
 		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
 	}
 	schema, err := buildSchema[T](where, isOutput)
@@ -140,6 +143,14 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutp
 			text.Type, text.Types = "", []string{"null", "string"}
 		}
 		*schema = text
+		return nil
+	case rt == reflect.TypeFor[file.File]():
+		if isOutput {
+			return fmt.Errorf("holon: %s holds a file; a function returns one only as its whole result, a files.File", where)
+		}
+		description := schema.Description
+		*schema = fileSchema()
+		schema.Description = description
 		return nil
 	case reflect.PointerTo(rt).Implements(reflect.TypeFor[json.Marshaler]()), rt == reflect.TypeFor[json.Number]():
 		return fmt.Errorf("holon: %s: %v writes its own JSON, which its schema can't describe; use a plain type or json.RawMessage", where, rt)
@@ -205,6 +216,9 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 		if isUnsupportedConstraintTag(key) {
 			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: %s)", where, key, strings.Join(supportedConstraintTags, ", "))
 		}
+	}
+	if err := applyFileTags(sf, prop, where); err != nil {
+		return err
 	}
 	ft := sf.Type
 	for ft.Kind() == reflect.Pointer {
@@ -522,14 +536,14 @@ func unmarshalJSONInteger(s string, elem reflect.Value) error {
 	return nil
 }
 
-func unmarshalInput(raw json.RawMessage, dst any) error {
+func unmarshalInput(raw json.RawMessage, dst any, unmarshalers *jsonv2.Unmarshalers) error {
 	err := jsonv2.Unmarshal(
 		raw, dst,
 		json.DefaultOptionsV1(),
 		json.ReportErrorsWithLegacySemantics(false),
 		jsontext.AllowDuplicateNames(false),
 		jsontext.AllowInvalidUTF8(false),
-		jsonv2.WithUnmarshalers(inputUnmarshalers),
+		jsonv2.WithUnmarshalers(unmarshalers),
 	)
 	if err == nil {
 		return nil
