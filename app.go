@@ -123,7 +123,9 @@ type App struct {
 	// Fn declares the functions the app offers.
 	Fn            Fn
 	server        *mcp.Server
-	functions     sync.Map
+	functions     sync.Map // offered by function name
+	runs          sync.Map // context.CancelFunc by the ID of the task a call is for
+	changes       notices
 	frontend      frontendConfig
 	hmacKey       []byte
 	confirmWithin time.Duration
@@ -165,14 +167,15 @@ func NewApp(cfg AppConfig) (*App, error) {
 	}
 
 	serverOpts := &mcp.ServerOptions{
-		Instructions:       cfg.Instructions,
+		Instructions: cfg.Instructions,
+		Capabilities: &mcp.ServerCapabilities{
+			Resources: &mcp.ResourceCapabilities{ListChanged: true, Subscribe: true}, // Even without a page, for changesURI.
+		},
 		SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
 		UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
 	}
 	if site.files != nil {
-		caps := &mcp.ServerCapabilities{}
-		caps.AddExtension(uiExtension, nil)
-		serverOpts.Capabilities = caps
+		serverOpts.Capabilities.AddExtension(uiExtension, nil)
 	}
 
 	srv := mcp.NewServer(&mcp.Implementation{
@@ -190,7 +193,10 @@ func NewApp(cfg AppConfig) (*App, error) {
 		hmacKey:       key,
 		confirmWithin: within,
 	}
-	srv.AddReceivingMiddleware(app.offerFiles)
+	srv.AddReceivingMiddleware(app.offerFiles, app.holonCalls)
+	if err := mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelRun); err != nil {
+		return nil, err
+	}
 
 	app.Fn = Fn{app}
 
@@ -381,8 +387,14 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 	}
 }
 
+// failure is the result of a call that ended with err. One that is not the function's own refusal, a [ToolError], is
+// marked, so that who watches the function or serves its events tries again.
 func failure(ctx context.Context, tool string, err error) *mcp.CallToolResult {
 	shown, ok := errors.AsType[*ToolError](err)
+	var meta mcp.Meta
+	if !ok {
+		meta = mcp.Meta{failedKey: true}
+	}
 	switch {
 	case ok && shown.Cause != nil:
 		slog.WarnContext(ctx, tool+" refused", "message", shown.Message, "cause", fmt.Sprintf("%.4096v", shown.Cause))
@@ -395,6 +407,7 @@ func failure(ctx context.Context, tool string, err error) *mcp.CallToolResult {
 		shown = &ToolError{Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref)}
 	}
 	return &mcp.CallToolResult{
+		Meta:              meta,
 		IsError:           true,
 		Content:           []mcp.Content{&mcp.TextContent{Text: shown.Message}},
 		StructuredContent: shown.Data,

@@ -74,13 +74,13 @@ type Func[In, Out any] struct{ name string }
 func (f Func[In, Out]) Name() string { return f.name }
 
 // Read declares a function that changes nothing.
-func (f Fn) Read[In, Out any](description string, function func(context.Context, In) (Out, error), opts ...FnOption) Func[In, Out] {
-	return offer(f.app, effectRead, description, function, nil, function, configured(opts))
+func (f Fn) Read[In, Out any](description string, function func(context.Context, In) (Out, error), opts ...ReadOption) Func[In, Out] {
+	return offer(f.app, effectRead, description, function, nil, function, configured(opts, ReadOption.applyRead))
 }
 
 // Write declares a function that changes something.
 func (f Fn) Write[In, Out any](description string, function func(WriteContext, In) (Out, error), opts ...MutatingOption) Func[In, Out] {
-	return offer(f.app, effectDestructive, description, function, nil, writes(function), configured(opts))
+	return offer(f.app, effectDestructive, description, function, nil, writes(function), configured(opts, MutatingOption.applyWrite))
 }
 
 // WriteConfirmed declares a function that changes something once the caller accepts the question confirm asks.
@@ -90,9 +90,15 @@ func (f Fn) WriteConfirmed[In, Out any](
 	confirm func(context.Context, In) (Question, error),
 	opts ...MutatingOption,
 ) Func[In, Out] {
-	cfg := configured(opts)
+	cfg := configured(opts, MutatingOption.applyWrite)
 	cfg.confirms = true
 	return offer(f.app, effectDestructive, description, function, confirm, writes(function), cfg)
+}
+
+// offered is what an app keeps of a function it offers.
+type offered struct {
+	inline int64 // the most bytes of files a call can hold
+	now    bool  // whether it has WithNow
 }
 
 type config struct {
@@ -106,50 +112,69 @@ type config struct {
 	contentFn      func(any) string
 	meta           map[string]any
 	confirms       bool
+	task           bool
+	nowType        reflect.Type
+	now            func(context.Context, any) (Cursor, error)
 }
 
+// ReadOption configures a Read function.
+type ReadOption interface{ applyRead(*config) }
+
 // MutatingOption configures a Write function.
-type MutatingOption interface{ apply(*config) }
+type MutatingOption interface{ applyWrite(*config) }
 
 // FnOption configures any function.
 type FnOption interface {
+	ReadOption
 	MutatingOption
-	readOption()
 }
+
+type readOption func(*config)
+
+func (o readOption) applyRead(c *config) { o(c) }
 
 type mutatingOption func(*config)
 
-func (o mutatingOption) apply(c *config) { o(c) }
+func (o mutatingOption) applyWrite(c *config) { o(c) }
 
-type fnOption struct{ mutatingOption }
+type fnOption func(*config)
 
-func (fnOption) readOption() {}
+func (o fnOption) applyRead(c *config)  { o(c) }
+func (o fnOption) applyWrite(c *config) { o(c) }
 
 // WithName overrides the MCP tool name inferred from the Go function symbol.
-func WithName(name string) FnOption { return fnOption{func(c *config) { c.name = name }} }
+func WithName(name string) FnOption { return fnOption(func(c *config) { c.name = name }) }
 
 // WithTitle sets the human-readable tool title.
-func WithTitle(title string) FnOption { return fnOption{func(c *config) { c.title = title }} }
+func WithTitle(title string) FnOption { return fnOption(func(c *config) { c.title = title }) }
 
 // WithPage binds the tool to the application's ui://page MCP App view. Naming "model" or "app" limits which of them can
 // call the tool.
 func WithPage(visibility ...string) FnOption {
 	visibility = slices.Clone(visibility)
-	return fnOption{func(c *config) { c.page, c.pageVisibility = true, visibility }}
+	return fnOption(func(c *config) { c.page, c.pageVisibility = true, visibility })
 }
 
 // WithContent formats the text content returned alongside a tool's structured result.
 func WithContent[Out any](format func(Out) string) FnOption {
-	return fnOption{func(c *config) {
+	return fnOption(func(c *config) {
 		c.contentType = reflect.TypeFor[Out]()
 		c.contentFn = func(v any) string { return format(v.(Out)) }
-	}}
+	})
 }
 
 // WithMeta attaches custom key-value pairs to mcp.Tool.Meta alongside Holon metadata.
 func WithMeta(meta map[string]any) FnOption {
-	return fnOption{func(c *config) { c.meta = meta }}
+	return fnOption(func(c *config) { c.meta = meta })
 }
+
+// WithTask marks a function whose work a caller can start and collect the result of later, as an MCP [task]. The function
+// stays an ordinary one that returns its value: Holon runs it once, keeps the task and its result, and answers for it. The
+// ctx of a started function ends when a caller cancels the task or Holon cuts the run, and not when the caller leaves. A
+// function without WithTask is never a task, and a plain call of one with it still waits for the result.
+//
+// [task]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
+func WithTask() FnOption { return fnOption(func(c *config) { c.task = true }) }
 
 // WithIdempotent marks a Write function as idempotent. It cannot be passed to Read.
 func WithIdempotent() MutatingOption {
@@ -161,10 +186,10 @@ func WithNonDestructive() MutatingOption {
 	return mutatingOption(func(c *config) { c.additive = true })
 }
 
-func configured[O MutatingOption](opts []O) config {
+func configured[O any](opts []O, apply func(O, *config)) config {
 	var cfg config
 	for _, o := range opts {
-		o.apply(&cfg)
+		apply(o, &cfg)
 	}
 	return cfg
 }
@@ -248,7 +273,7 @@ func offer[In, Out any](
 	if cfg.additive && does != effectRead {
 		does = effectWrite
 	}
-	fail := func(format string, args ...any) { panic(errors.New("holon: " + fmt.Sprintf(format, args...))) }
+	fail := func(format string, args ...any) { panic(fmt.Errorf("holon: "+format, args...)) }
 	switch {
 	case name == "":
 		fail("anonymous function requires holon.WithName(...)")
@@ -278,7 +303,17 @@ func offer[In, Out any](
 		}
 		meta[k] = v
 	}
-	meta[fnMetaKey] = map[string]any{"effect": does.String(), "output": outputKind, "confirm": cfg.confirms}
+	marks := map[string]any{"effect": does.String(), "output": outputKind, "confirm": cfg.confirms}
+	if cfg.task {
+		marks["task"] = true
+	}
+	if cfg.nowType != nil {
+		if err := checkEventSource[In](cfg, inSchema, outSchema); err != nil {
+			fail("%s %w", name, err)
+		}
+		marks["now"] = true
+	}
+	meta[fnMetaKey] = marks
 	if cfg.page {
 		if app.frontend.files == nil {
 			fail("%s enables WithPage(), but AppConfig.Page and PageDir are unset", name)
@@ -306,7 +341,7 @@ func offer[In, Out any](
 	if does != effectRead {
 		hints.DestructiveHint = new(does == effectDestructive)
 	}
-	if _, taken := app.functions.LoadOrStore(name, int64(inline)); taken {
+	if _, taken := app.functions.LoadOrStore(name, offered{inline: int64(inline), now: cfg.now != nil}); taken {
 		fail("duplicate function name %q", name)
 	}
 	app.server.AddTool(&mcp.Tool{
@@ -326,6 +361,13 @@ func offer[In, Out any](
 		if err != nil {
 			return nil, err
 		}
+		if asksNow(req.Params) {
+			at, err := cfg.now(context.WithValue(ctx, runningKey{}, running{name + "'s now", effectRead}), in)
+			if err != nil {
+				return nil, err
+			}
+			return positioned[Out](at, outputKind)
+		}
 		if cfg.confirms {
 			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
 				return nil, &ToolError{Message: name + " was not confirmed, so it did nothing."}
@@ -339,6 +381,9 @@ func offer[In, Out any](
 			}
 		}
 		readable = true
+		if does != effectRead {
+			defer app.Changed(ctx)
+		}
 		out, err := run(context.WithValue(ctx, runningKey{}, running{name, does}), in)
 		if err != nil {
 			return nil, err
