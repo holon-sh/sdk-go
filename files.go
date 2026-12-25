@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/holon-sh/sdk-go/internal/file"
@@ -25,12 +26,13 @@ import (
 )
 
 const (
-	maxInlineBytes   = 2 << 20
-	maxFileBodyBytes = mcp.DefaultMaxRequestBodyBytes + maxInlineBytes/3*4
-	maxEmbeddedBytes = 512 << 10
+	maxFileBytes     = 8 << 20
+	maxFileBodyBytes = mcp.DefaultMaxRequestBodyBytes + (maxFileBytes+2)/3*4
 
 	fileKeyword = "x-mcp-file"
 )
+
+var fileServers sync.Map
 
 var acceptEntry = regexp.MustCompile(`^(\.[^\s/]+|[^\s/*]+/(\*|[^\s/*]+))$`)
 
@@ -116,8 +118,8 @@ func (a *App) offerFiles(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		switch r := result.(type) {
 		case *mcp.DiscoverResult:
-			if a.usesFiles.Load() {
-				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": maxInlineBytes})
+			if _, ok := fileServers.Load(a.server); ok {
+				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": maxFileBytes})
 			}
 		case *mcp.ListToolsResult:
 			if client := req.(*mcp.ListToolsRequest).ClientCapabilities(); client != nil {
@@ -151,11 +153,11 @@ func fileUnmarshalers(schema *jsonschema.Schema, readable *bool) *jsonv2.Unmarsh
 		case !rules.accepts(sent.MIMEType, sent.Name):
 			return fmt.Errorf("%s is not one of %s", sent.MIMEType, strings.Join(rules.Accept, ", "))
 		case sent.Data == nil && sent.Size > 0:
-			return fmt.Errorf("files are taken only inline, up to %d bytes in total", maxInlineBytes)
+			return fmt.Errorf("files are taken only inline, up to %d bytes in total", maxFileBytes)
 		case int64(len(sent.Data)) != sent.Size:
 			return fmt.Errorf("data holds %d bytes, and size says %d", len(sent.Data), sent.Size)
-		case total > maxInlineBytes:
-			return fmt.Errorf("files are over %d bytes in total", maxInlineBytes)
+		case total > maxFileBytes:
+			return fmt.Errorf("files are over %d bytes in total", maxFileBytes)
 		}
 		seen[sent.ID] = true
 		*dst = file.New(sent.Name, sent.MIMEType, sent.Size, func(context.Context) (io.ReadCloser, error) {
@@ -174,8 +176,8 @@ func embedFile(ctx context.Context, tool string, returned file.File, format func
 		return nil, err
 	}
 	defer body.Close()
-	if returned.Size > maxEmbeddedBytes {
-		return nil, &ToolError{Message: fmt.Sprintf("%s ran, but the file it returned is %d bytes, over the %d a result can hold.", tool, returned.Size, maxEmbeddedBytes)}
+	if returned.Size > maxFileBytes {
+		return nil, &ToolError{Message: fmt.Sprintf("%s ran, but the file it returned is %d bytes, over the %d a result can hold.", tool, returned.Size, maxFileBytes)}
 	}
 	data, err := file.ReadExactly(body, returned.Size)
 	if err != nil {

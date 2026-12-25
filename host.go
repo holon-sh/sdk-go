@@ -183,10 +183,7 @@ func admit(r *http.Request) (*requestScope, bool) {
 // Option configures Serve.
 type Option func(*options)
 
-type options struct {
-	frontend     frontendConfig
-	maxBodyBytes int64
-}
+type options struct{ frontend frontendConfig }
 
 // FrontendOption configures how a frontend's files are served, by [WithFrontend] or [AppConfig.FrontendOptions].
 type FrontendOption func(*frontendConfig)
@@ -303,7 +300,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	app := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
-		Handler:           newHandler(server, platform, o),
+		Handler:           newHandler(server, platform, o.frontend),
 	}
 	defer app.Close()
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -331,10 +328,13 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	return cmp.Or(ctx.Err(), err)
 }
 
-func newHandler(server *mcp.Server, platform bool, o options) http.Handler {
-	site := o.frontend
+func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Handler {
+	limit := int64(mcp.DefaultMaxRequestBodyBytes)
+	if _, ok := fileServers.Load(server); ok {
+		limit = maxFileBodyBytes
+	}
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
-		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: o.maxBodyBytes})
+		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: limit})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dir, file := path.Split(r.URL.Path)
 		switch {

@@ -21,7 +21,6 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -121,7 +120,6 @@ type App struct {
 	Fn            Fn
 	server        *mcp.Server
 	functions     sync.Map
-	usesFiles     atomic.Bool
 	frontend      frontendConfig
 	hmacKey       []byte
 	confirmWithin time.Duration
@@ -325,21 +323,13 @@ func (a *App) Server() *mcp.Server { return a.server }
 // header a client sent. [Serve] assumes that when HOLON_PLATFORM is 1. Without platform the headers are ignored and
 // [Context] returns the zero [RequestContext].
 func (a *App) Handler(platform bool) http.Handler {
-	return newHandler(a.server, platform, a.options())
+	return newHandler(a.server, platform, a.frontend)
 }
 
 // Serve serves the app, with any page it has, as the package's [Serve] does: on HOST and PORT, until ctx ends or the
 // process receives SIGTERM.
 func (a *App) Serve(ctx context.Context) error {
-	return Serve(ctx, a.server, func(o *options) { *o = a.options() })
-}
-
-func (a *App) options() options {
-	o := options{frontend: a.frontend}
-	if a.usesFiles.Load() {
-		o.maxBodyBytes = maxFileBodyBytes
-	}
-	return o
+	return Serve(ctx, a.server, func(o *options) { o.frontend = a.frontend })
 }
 
 func readPage(files fs.FS) ([]byte, error) {

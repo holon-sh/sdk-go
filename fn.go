@@ -297,7 +297,7 @@ func offer[In, Out any](
 	inputs, _ := inSchema.(*jsonschema.Schema)
 	takesFiles := takesFile(inputs)
 	if takesFiles || outputKind == "file" {
-		app.usesFiles.Store(true)
+		fileServers.Store(app.server, true)
 	}
 	hints := &mcp.ToolAnnotations{ReadOnlyHint: does == effectRead, IdempotentHint: cfg.idempotent}
 	if does != effectRead {
