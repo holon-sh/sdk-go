@@ -35,6 +35,7 @@ const (
 	pageURI              = "ui://page"
 	pageMIMEType         = "text/html;profile=mcp-app"
 	defaultConfirmWithin = 5 * time.Minute
+	requestStateKeyEnv   = "HOLON_REQUEST_STATE_KEY"
 )
 
 var (
@@ -147,8 +148,10 @@ func NewApp(cfg AppConfig) (*App, error) {
 		return nil, errors.New("holon: AppConfig.ConfirmWithin must be at least 1s")
 	}
 
-	key := make([]byte, 32)
-	rand.Read(key)
+	key, err := requestStateKey()
+	if err != nil {
+		return nil, err
+	}
 
 	var site frontendConfig
 	if cfg.Page != nil {
@@ -208,6 +211,20 @@ func NewApp(cfg AppConfig) (*App, error) {
 	}
 
 	return app, nil
+}
+
+func requestStateKey() ([]byte, error) {
+	encoded, bound := os.LookupEnv(requestStateKeyEnv)
+	if !bound {
+		key := make([]byte, 32)
+		rand.Read(key)
+		return key, nil
+	}
+	key, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || len(key) != 32 {
+		return nil, fmt.Errorf("holon: %s must be the base64 encoding of 32 bytes", requestStateKeyEnv)
+	}
+	return key, nil
 }
 
 // MustNewApp calls NewApp and panics on configuration error.

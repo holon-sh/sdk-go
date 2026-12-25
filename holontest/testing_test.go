@@ -3,6 +3,7 @@ package holontest_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -768,6 +769,28 @@ func TestConfirmationIsBound(t *testing.T) {
 	question = holon.Ask("Purge it?")
 	if result := raw(t, ada, answer("purge", `{"n":9007199254740993, "id":"7"}`, state, "accept")); result.NeedsInput() || result.IsError {
 		t.Errorf("ada's own confirmation = %+v", result)
+	}
+}
+
+func TestConfirmationHoldsAcrossInstances(t *testing.T) {
+	serve := func(key string) *holontest.Client {
+		t.Setenv("HOLON_REQUEST_STATE_KEY", base64.StdEncoding.EncodeToString([]byte(key)))
+		app := newApp()
+		removal(app)
+		return holontest.New(t, app, holontest.As("ada"))
+	}
+	first, second := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	state := raw(t, serve(first), &mcp.CallToolParams{Name: "remove", Arguments: order{ID: "7"}}).RequestState
+	accept := answer("remove", `{"id":"7"}`, state, "accept")
+	if result := raw(t, serve(first), accept); result.NeedsInput() || result.IsError {
+		t.Errorf("another instance with the same key = %+v", result)
+	}
+	if !raw(t, serve(second), accept).NeedsInput() {
+		t.Error("ran on a confirmation sealed with another key")
+	}
+	t.Setenv("HOLON_REQUEST_STATE_KEY", "c2hvcnQ=")
+	if _, err := holon.NewApp(holon.AppConfig{Name: "com.example/orders", Version: "1", Description: "Orders"}); err == nil {
+		t.Error("NewApp accepted a key that is not 32 bytes")
 	}
 }
 
