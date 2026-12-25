@@ -499,6 +499,9 @@ func TestPeerCalls(t *testing.T) {
 		t.Errorf("discovery the caller asks for: %v", err)
 	}
 	mcp.AddTool(peer, &mcp.Tool{Name: "ask"}, func(_ context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
+		if asks := req.ClientCapabilities().Elicitation; asks == nil || asks.Form == nil || asks.URL == nil {
+			return nil, nil, errors.New("the client cannot be asked")
+		}
 		if req.Params.RequestState == "" {
 			return &mcp.CallToolResult{
 				InputRequests: mcp.InputRequestMap{"size": &mcp.ElicitParams{Message: "Size?"}},
@@ -587,16 +590,9 @@ func TestPeerCalls(t *testing.T) {
 	if listenHits.Load() != 0 {
 		t.Errorf("subscriptions/listen reached peer %d times", listenHits.Load())
 	}
-	var gotElicitCap atomic.Bool
-	mcp.AddTool(peer, &mcp.Tool{Name: "checkcap"}, func(_ context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
-		gotElicitCap.Store(req.ClientCapabilities().Elicitation != nil)
-		return nil, map[string]any{"ok": true}, nil
-	})
-	if _, err := shared.CallTool(t.Context(), &mcp.CallToolParams{Name: "checkcap", Arguments: map[string]any{}}); err != nil {
-		t.Fatalf("checkcap: %v", err)
-	}
-	if gotElicitCap.Load() {
-		t.Error("default Connect advertised elicitation without WithElicitation")
+	asked, err := shared.CallTool(t.Context(), &mcp.CallToolParams{Name: "ask", Arguments: map[string]any{}})
+	if err != nil || !asked.NeedsInput() || asked.InputRequests["size"] == nil {
+		t.Errorf("question without an elicitation handler: %+v, %v", asked, err)
 	}
 
 	mcp.AddTool(peer, &mcp.Tool{Name: "routed", InputSchema: map[string]any{
