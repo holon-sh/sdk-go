@@ -8,6 +8,7 @@ package holontest
 import (
 	"cmp"
 	"context"
+	"encoding"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -176,14 +177,31 @@ func callInternal[In, Out any](ctx context.Context, c *Client, name string, in I
 
 func decodeOutput[Out any](res *mcp.CallToolResult) (Out, error) {
 	var out Out
-	if reflect.TypeFor[Out]() == reflect.TypeFor[string]() {
+	rt := reflect.TypeFor[Out]()
+	switch rt {
+	case reflect.TypeFor[holon.NoOutput]():
+		return out, nil
+	case reflect.TypeFor[string]():
 		return any(extractText(res)).(Out), nil
 	}
 	raw, err := json.Marshal(res.StructuredContent)
-	if err == nil {
-		err = json.Unmarshal(raw, &out)
+	if err != nil {
+		return out, err
 	}
-	return out, err
+	if isObjectOutput(rt) {
+		err = json.Unmarshal(raw, &out)
+		return out, err
+	}
+	var wrapped struct {
+		Result Out `json:"result"`
+	}
+	err = json.Unmarshal(raw, &wrapped)
+	return wrapped.Result, err
+}
+
+func isObjectOutput(rt reflect.Type) bool {
+	return (rt.Kind() == reflect.Struct || rt.Kind() == reflect.Map) &&
+		!reflect.PointerTo(rt).Implements(reflect.TypeFor[encoding.TextMarshaler]())
 }
 
 func extractText(res *mcp.CallToolResult) string {

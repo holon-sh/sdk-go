@@ -387,13 +387,18 @@ func packSuccess[Out any](out Out, outputKind string, contentFn func(any) string
 	switch outputKind {
 	case "text":
 		text = any(out).(string)
-	case "object":
+	case "object", "value":
 		// Output schemas declare maps as objects and non-pointer slices as arrays (or strings for []byte), so nil values are written as {}, [] or "" rather than null.
 		encoded, err := jsonv2.Marshal(out, json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
 		if err != nil {
 			return nil, err
 		}
-		text, structured = string(encoded), json.RawMessage(encoded)
+		text = string(encoded)
+		if outputKind == "value" {
+			structured = json.RawMessage(`{"result":` + text + `}`)
+		} else {
+			structured = json.RawMessage(encoded)
+		}
 	}
 	if contentFn != nil {
 		text = contentFn(out)
