@@ -74,7 +74,8 @@ func raw(t *testing.T, client *holontest.Client, params *mcp.CallToolParams) *mc
 func TestListedTools(t *testing.T) {
 	ask := func(context.Context, order) (holon.Prompt[string], error) { return holon.Ask("Sure?", ""), nil }
 	confirmed := func(_ *holon.Confirmed[string], in order) (order, error) { return in, nil }
-	app, visibility := newApp(), []string{"app"}
+	app := newApp()
+	visibility := []string{"app"}
 	app.Fn.Read("Show.", show, holon.WithTitle("Show order"), holon.WithPage(visibility...), holon.WithMeta(map[string]any{"example.com/x": "y"}))
 	visibility[0] = "model"
 	app.Fn.Read("Ping.", ping, holon.WithPage())
