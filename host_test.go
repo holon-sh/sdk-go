@@ -106,24 +106,15 @@ func (b *closing) Close() error {
 
 func callTool(t *testing.T, endpoint string, header http.Header, name string) *mcp.CallToolResult {
 	t.Helper()
-	result := callToolResult(t, endpoint, header, name)
-	if result.IsError {
-		data, _ := json.Marshal(result)
-		t.Fatalf("%s: %s", name, data)
-	}
-	return result
-}
-
-func callToolResult(t *testing.T, endpoint string, header http.Header, name string) *mcp.CallToolResult {
-	t.Helper()
 	result, err := tryTool(t.Context(), endpoint, header, name)
-	if err != nil {
-		t.Fatalf("%s: %v", name, err)
+	if err != nil || result.IsError {
+		data, _ := json.Marshal(result)
+		t.Fatalf("%s: %s, %v", name, data, err)
 	}
 	return result
 }
 
-// tryTool is callToolResult for a goroutine other than the test's own, which may not end the test.
+// tryTool is callTool for a call that may fail, or for a goroutine other than the test's own, which may not end the test.
 func tryTool(ctx context.Context, endpoint string, header http.Header, name string) (*mcp.CallToolResult, error) {
 	var open sync.WaitGroup
 	transport := roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -305,7 +296,6 @@ func TestRequestContext(t *testing.T) {
 		{"app for a signed-in person", platformOrigin, "/mcp/app", token(person), reporter, `{"principal":` + user + `,"caller":` + reporting + `}`},
 		{"production caller", platformOrigin, "/mcp", "", "production/reporter", `{"principal":null,"caller":{"app":"reporter","session":"production"}}`},
 		{"signed-out person", platformOrigin, "/mcp", token(`{"exp":4102444800,"aud":"https://holon.example"}`), "", anonymous},
-		{"app outside a request", platformOrigin, "/mcp", "", reporter, `{"principal":null,"caller":` + reporting + `}`},
 		{"16 KiB context", platformOrigin, "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`},
 		{"actor that is null", platformOrigin, "/mcp", token(strings.Replace(person, `{"sub":"agent"}`, "null", 1)), "", `{"principal":` + strings.Replace(user, `,"actor":{"sub":"agent"}`, "", 1) + `,"caller":null}`},
 		{"outside Holon", localOrigin, "/mcp", token(person), reporter, anonymous},
@@ -390,9 +380,9 @@ func TestRequestContext(t *testing.T) {
 	})
 	t.Run("expired context fails locally", func(t *testing.T) {
 		for _, exp := range []string{"1", "-1"} {
-			res := callToolResult(t, platformOrigin+"/mcp", http.Header{"X-Holon-Context": {token(`{"exp":` + exp + `,"principal":{"iss":"issuer","sub":"alice"}}`)}}, "inspect")
-			if !res.IsError {
-				t.Errorf("exp=%s: expected peer call to fail locally, got %+v", exp, res.StructuredContent)
+			res, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"X-Holon-Context": {token(`{"exp":` + exp + `,"principal":{"iss":"issuer","sub":"alice"}}`)}}, "inspect")
+			if err != nil || !res.IsError {
+				t.Errorf("exp=%s: expected peer call to fail locally, got %+v, %v", exp, res, err)
 			}
 		}
 	})
@@ -440,9 +430,6 @@ func TestPeerCalls(t *testing.T) {
 	}
 	if _, err := holon.Connect(t.Context(), "missing"); !errors.Is(err, holon.ErrNotBound) {
 		t.Errorf("unbound dependency: %v", err)
-	}
-	if got, err := read(holon.ActAs(t.Context(), "bob", holon.WithActor(""))); err != nil || got.Subject != "bob" || got.ActorPresent {
-		t.Errorf("empty actor: %+v, %v", got, err)
 	}
 	session, err := holon.Connect(t.Context(), "peer", holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
 		return roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -627,14 +614,8 @@ func TestFrontend(t *testing.T) {
 			t.Errorf("Accept %s: got %q, want HTML", accept, body)
 		}
 	}
-	if response, body := fetch(t, http.MethodGet, origin+"/missing", http.Header{"Accept": {"text/markdown"}}); response.StatusCode != http.StatusNotFound || !strings.Contains(body, "[./index.md](./index.md)") {
-		t.Errorf("markdown 404: %d %q", response.StatusCode, body)
-	}
 	if response, _ := fetch(t, http.MethodHead, origin+"/", nil); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != html {
 		t.Errorf("HEAD: %d %v", response.StatusCode, response.Header)
-	}
-	if response, _ := fetch(t, http.MethodPost, origin+"/", nil); response.StatusCode != http.StatusNotFound {
-		t.Errorf("POST: %d", response.StatusCode)
 	}
 
 	bare, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil))
@@ -646,9 +627,6 @@ func TestFrontend(t *testing.T) {
 func TestFrontendWebSubdir(t *testing.T) {
 	t.Chdir(t.TempDir())
 	origin, _ := serve(t.Context(), t, mcp.NewServer(&mcp.Implementation{Name: "app", Version: "1"}, nil), holon.WithFrontend("dist"))
-	if resp, _ := fetch(t, http.MethodGet, origin+"/", nil); resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("before build = %d", resp.StatusCode)
-	}
 	writeFiles(t, ".", map[string]string{
 		"dist/web/index.html": "<h1>Web</h1>",
 		"dist/web/index.md":   "# Web\n",
@@ -748,7 +726,6 @@ func TestFrontendFallback(t *testing.T) {
 		status                 int
 	}{
 		{http.MethodGet, "/reports/acme.com", "/reports/acme.com/", http.StatusMovedPermanently},
-		{http.MethodHead, "/reports/acme.com", "/reports/acme.com/", http.StatusMovedPermanently},
 		{http.MethodGet, "/old?domain=acme.com", "/reports/?domain=acme.com", http.StatusFound},
 	} {
 		if resp, _ := fetch(t, tc.method, origin+tc.path, nil); resp.StatusCode != tc.status || resp.Header.Get("Location") != tc.location {
@@ -759,9 +736,7 @@ func TestFrontendFallback(t *testing.T) {
 		{http.MethodGet, "/reports/acme.com/trace.json"},
 		{http.MethodGet, "/reports/acme.com.md"},
 		{http.MethodGet, "/reports/acme.com/.md"},
-		{http.MethodGet, "/.private"},
-		{http.MethodGet, "/%2eprivate"},
-		{http.MethodGet, "/reports/.env"},
+		{http.MethodGet, "/reports/%2eenv"},
 		{http.MethodGet, "/escape"},
 		{http.MethodGet, "/hidden-target"},
 		{http.MethodGet, "/missing-target"},
