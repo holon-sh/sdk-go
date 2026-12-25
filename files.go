@@ -160,14 +160,32 @@ func (a *App) offerFiles(next mcp.MethodHandler) mcp.MethodHandler {
 					break
 				}
 			}
-			r.Tools = slices.DeleteFunc(r.Tools, func(tool *mcp.Tool) bool {
-				declared, _ := a.functions.Load(tool.Name)
-				inline, _ := declared.(int64)
-				return inline > 0
-			})
+			r.Tools = withoutFiles(r.Tools)
 		}
 		return result, nil
 	}
+}
+
+func withoutFiles(tools []*mcp.Tool) []*mcp.Tool {
+	listed := []*mcp.Tool{}
+	for _, tool := range tools {
+		if input, ok := tool.InputSchema.(*jsonschema.Schema); ok {
+			takesFile := func(name string) bool {
+				inline, _ := inlineBytes(input.Properties[name], name)
+				return inline > 0
+			}
+			if slices.ContainsFunc(input.Required, takesFile) {
+				continue
+			}
+			variant, rest := *tool, *input
+			rest.Properties = maps.Clone(input.Properties)
+			maps.DeleteFunc(rest.Properties, func(name string, _ *jsonschema.Schema) bool { return takesFile(name) })
+			variant.InputSchema = &rest
+			tool = &variant
+		}
+		listed = append(listed, tool)
+	}
+	return listed
 }
 
 func fileUnmarshalers(schema *jsonschema.Schema, readable *bool) *jsonv2.Unmarshalers {
