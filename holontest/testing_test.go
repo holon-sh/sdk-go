@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -46,8 +47,14 @@ func newApp() *holon.App {
 
 func capture(t *testing.T) *bytes.Buffer {
 	logs, previous := new(bytes.Buffer), slog.Default()
+	writer, flags := log.Writer(), log.Flags()
 	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		// SetDefault also redirects the log package, and restoring the default does not undo that.
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	})
 	return logs
 }
 
