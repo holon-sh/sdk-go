@@ -474,15 +474,26 @@ func TestPeerCalls(t *testing.T) {
 	if got, err := read(holon.ActAs(t.Context(), "bob", holon.WithActor(""))); err != nil || got.Subject != "bob" || got.ActorPresent {
 		t.Errorf("empty actor: %+v, %v", got, err)
 	}
-	if got, err := read(holon.ActAs(t.Context(), "   ")); err == nil {
-		t.Errorf("blank subject: %+v", got)
-	}
-	discovering, err := holon.Connect(t.Context(), "peer")
+	session, err := holon.Connect(t.Context(), "peer", holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
+		return roundTrip(func(r *http.Request) (*http.Response, error) {
+			var closed atomic.Bool
+			r = r.Clone(r.Context())
+			r.Body = &closing{ReadCloser: r.Body, close: func() { closed.Store(true) }}
+			response, err := next.RoundTrip(r)
+			if err != nil && !closed.Load() {
+				t.Errorf("refused with its body open: %v", err)
+			}
+			return response, err
+		})
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer discovering.Close()
-	_, err = discovering.Discover(t.Context(), nil)
+	defer session.Close()
+	if got, err := readFrom(holon.ActAs(t.Context(), "   "), session); err == nil {
+		t.Errorf("blank subject: %+v", got)
+	}
+	_, err = session.Discover(t.Context(), nil)
 	if refused, ok := errors.AsType[*jsonrpc.Error](err); !ok || refused.Code != 1001 {
 		t.Errorf("discovery the caller asks for: %v", err)
 	}
