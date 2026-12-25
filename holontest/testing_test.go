@@ -9,6 +9,7 @@ import (
 	"log"
 	"log/slog"
 	"maps"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -550,4 +551,104 @@ func TestCallsToOtherApps(t *testing.T) {
 
 	add("save", &mcp.ToolAnnotations{ReadOnlyHint: true})
 	calls("read", "save", "")
+}
+
+func TestEmptyToolAnnotations(t *testing.T) {
+	const toolsJSON = `[{"name":"omitted","inputSchema":{"type":"object"}},` +
+		`{"name":"empty","inputSchema":{"type":"object"},"annotations":{}},` +
+		`{"name":"titled","inputSchema":{"type":"object"},"annotations":{"title":"Search"}},` +
+		`{"name":"readOnly","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},` +
+		`{"name":"nonDestructive","inputSchema":{"type":"object"},"annotations":{"destructiveHint":false}},` +
+		`{"name":"explicitWrite","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false,"destructiveHint":false}},` +
+		`{"name":"explicitFalse","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}},` +
+		`{"name":"destructive","inputSchema":{"type":"object"},"annotations":{"destructiveHint":true}}]`
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		write       func(w http.ResponseWriter, payload string)
+	}{
+		{
+			name:        "json",
+			contentType: "application/json",
+			write: func(w http.ResponseWriter, payload string) {
+				fmt.Fprint(w, payload)
+			},
+		},
+		{
+			name:        "sse",
+			contentType: "text/event-stream",
+			write: func(w http.ResponseWriter, payload string) {
+				fmt.Fprintf(w, "event: message\r\ndata: %s\r\n\r\n", payload)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ran atomic.Int64
+			peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				w.Header().Set("Content-Type", tc.contentType)
+				var result string
+				switch req.Method {
+				case "server/discover":
+					result = `{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"serverInfo":{"name":"raw","version":"1"}}`
+				case "tools/list":
+					result = `{"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":` + toolsJSON + `}`
+				case "tools/call":
+					ran.Add(1)
+					result = `{"resultType":"complete","content":[]}`
+				default:
+					t.Errorf("unexpected method %q", req.Method)
+					return
+				}
+				tc.write(w, fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, result))
+			}))
+			defer peer.Close()
+			t.Setenv("RAW_MCP_URL", peer.URL+"/mcp")
+			session, err := holon.Connect(t.Context(), "raw")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+
+			call := func(ctx context.Context, tool order) error {
+				_, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool.ID, Arguments: map[string]any{}})
+				return err
+			}
+			app := newApp()
+			app.Fn.Read("Read.", func(ctx context.Context, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("read"))
+			app.Fn.Write("Write.", func(ctx holon.WriteContext, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("write"), holon.WithNonDestructive())
+			app.Fn.Write("Destroy.", func(ctx holon.WriteContext, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("destroy"))
+			client := holontest.New(t, app)
+			logs := capture(t)
+			calls := func(caller, tool, refusal string) {
+				t.Helper()
+				logs.Reset()
+				before := ran.Load()
+				raw(t, client, &mcp.CallToolParams{Name: caller, Arguments: order{tool}})
+				if refused := ran.Load() == before; refused != (refusal != "") || !strings.Contains(logs.String(), refusal) {
+					t.Errorf("%s calls %s: refused %t, want %q in logs: %s", caller, tool, refused, refusal, logs)
+				}
+			}
+			calls("read", "omitted", "")
+			calls("read", "empty", "")
+			calls("read", "titled", "")
+			calls("read", "readOnly", "")
+			calls("read", "nonDestructive", "read is declared read and called raw.nonDestructive, which is not read-only")
+			calls("read", "explicitWrite", "read is declared read and called raw.explicitWrite, which is not read-only")
+			calls("read", "explicitFalse", "read is declared read and called raw.explicitFalse, which may be destructive")
+			calls("read", "destructive", "read is declared read and called raw.destructive, which may be destructive")
+			calls("write", "nonDestructive", "")
+			calls("write", "explicitWrite", "")
+			calls("write", "explicitFalse", "write is declared non-destructive and called raw.explicitFalse, which may be destructive")
+			calls("write", "destructive", "write is declared non-destructive and called raw.destructive, which may be destructive")
+			calls("destroy", "explicitFalse", "")
+		})
+	}
 }

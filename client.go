@@ -1,9 +1,14 @@
 package holon
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
+	"mime"
 	"net"
 	"net/http"
 	"os"
@@ -77,7 +82,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	for _, opt := range opts {
 		opt(&options)
 	}
-	httpClient := &http.Client{Transport: options.http, CheckRedirect: noRedirect}
+	httpClient := &http.Client{Transport: toolListObserver{next: options.http}, CheckRedirect: noRedirect}
 	caps := &mcp.ClientCapabilities{}
 	if options.elicit != nil {
 		caps.Elicitation = &mcp.ElicitationCapabilities{
@@ -114,11 +119,16 @@ func (p *peer) effect(tool string) (does effect, listed bool) {
 	return does, listed
 }
 
-func (p *peer) remember(tools []*mcp.Tool) {
+func (p *peer) remember(tools []*mcp.Tool, observed map[string]effect) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, tool := range tools {
-		if tool != nil {
+		if tool == nil {
+			continue
+		}
+		if does, ok := observed[tool.Name]; ok {
+			p.effects[tool.Name] = does
+		} else {
 			p.effects[tool.Name] = effectOf(tool.Annotations)
 		}
 	}
@@ -136,6 +146,160 @@ func effectOf(hints *mcp.ToolAnnotations) effect {
 	default:
 		return effectDestructive
 	}
+}
+
+type rawToolAnnotations struct {
+	ReadOnlyHint    *bool `json:"readOnlyHint"`
+	DestructiveHint *bool `json:"destructiveHint"`
+}
+
+func effectOfRaw(hints *rawToolAnnotations) effect {
+	switch {
+	case hints == nil || hints.ReadOnlyHint == nil && hints.DestructiveHint == nil:
+		return effectRead
+	case hints.ReadOnlyHint != nil && *hints.ReadOnlyHint:
+		return effectRead
+	case hints.DestructiveHint != nil && !*hints.DestructiveHint:
+		return effectWrite
+	default:
+		return effectDestructive
+	}
+}
+
+type listingKey struct{}
+
+type toolEffects struct {
+	mu      sync.Mutex
+	effects map[string]effect
+}
+
+func (e *toolEffects) recordJSON(raw []byte) {
+	var msg struct {
+		Result struct {
+			Tools []*struct {
+				Name        string              `json:"name"`
+				Annotations *rawToolAnnotations `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil || len(msg.Result.Tools) == 0 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, tool := range msg.Result.Tools {
+		if tool != nil {
+			e.effects[tool.Name] = effectOfRaw(tool.Annotations)
+		}
+	}
+}
+
+func (e *toolEffects) snapshot() map[string]effect {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return maps.Clone(e.effects)
+}
+
+type toolListObserver struct {
+	next http.RoundTripper
+}
+
+func (o toolListObserver) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := o.next.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	listed, ok := r.Context().Value(listingKey{}).(*toolEffects)
+	if !ok || resp.StatusCode != http.StatusOK {
+		return resp, nil
+	}
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	switch mediaType {
+	case "application/json":
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		listed.recordJSON(body)
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+	case "text/event-stream":
+		resp.Body = &sseEffectsReader{ReadCloser: resp.Body, dst: listed}
+	}
+	return resp, nil
+}
+
+type sseEffectsReader struct {
+	io.ReadCloser
+	dst   *toolEffects
+	line  []byte
+	data  []byte
+	sawCR bool
+}
+
+func (r *sseEffectsReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		r.feed(p[:n])
+	}
+	if err != nil {
+		r.flushLine()
+		r.dispatch()
+	}
+	return n, err
+}
+
+func (r *sseEffectsReader) feed(chunk []byte) {
+	for _, b := range chunk {
+		if r.sawCR {
+			r.sawCR = false
+			if b == '\n' {
+				continue
+			}
+		}
+		switch b {
+		case '\r':
+			r.sawCR = true
+			r.finishLine()
+		case '\n':
+			r.finishLine()
+		default:
+			r.line = append(r.line, b)
+		}
+	}
+}
+
+func (r *sseEffectsReader) flushLine() {
+	if len(r.line) > 0 {
+		r.finishLine()
+	}
+}
+
+func (r *sseEffectsReader) finishLine() {
+	line := r.line
+	r.line = r.line[:0]
+	if len(line) == 0 {
+		r.dispatch()
+		return
+	}
+	if after, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+		after = bytes.TrimPrefix(after, []byte(" "))
+		if len(r.data) > 0 {
+			r.data = append(r.data, '\n')
+		}
+		r.data = append(r.data, after...)
+	}
+}
+
+func (r *sseEffectsReader) dispatch() {
+	if len(r.data) == 0 {
+		return
+	}
+	r.dst.recordJSON(r.data)
+	r.data = r.data[:0]
 }
 
 func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool string) error {
@@ -188,6 +352,11 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		case "subscriptions/listen":
 			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}
+		var listed *toolEffects
+		if method == "tools/list" {
+			listed = &toolEffects{effects: map[string]effect{}}
+			ctx = context.WithValue(ctx, listingKey{}, listed)
+		}
 		result, err := next(ctx, method, request)
 		if err != nil {
 			return nil, err
@@ -195,7 +364,7 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		switch r := result.(type) {
 		case *mcp.ListToolsResult:
 			r.TTLMs = 0
-			p.remember(r.Tools)
+			p.remember(r.Tools, listed.snapshot())
 		case *mcp.ListPromptsResult:
 			r.TTLMs = 0
 		case *mcp.ListResourcesResult:
