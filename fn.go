@@ -61,7 +61,8 @@ func runningIn(ctx context.Context) running {
 // A function that asks its caller first runs only as a tool call; code it shares goes in a function that takes a
 // WriteContext. A function declared in another package is offered once the program imports that package.
 //
-// Its methods panic if the function can't be offered, for example because another function has that name.
+// Its methods panic if the function can't be offered, for example because another function has that name. An Fn comes
+// from [App.Fn]; the methods of the zero value always panic.
 type Fn struct{ app *App }
 
 // Func is a function an app offers, which package holontest can call.

@@ -25,8 +25,10 @@ var direct = func() *http.Transport {
 	return transport
 }()
 
+// ErrNotBound is the error [Connect] wraps when the environment names no endpoint for a dependency.
 var ErrNotBound = errors.New("not bound")
 
+// ConnectOption configures [Connect].
 type ConnectOption func(*connecting)
 
 type connecting struct {
@@ -34,14 +36,28 @@ type connecting struct {
 	elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 }
 
+// WithTransport wraps the HTTP transport a session's requests go through. The wrapper sees each request before the
+// caller's identity and the dependency's token are added to it.
 func WithTransport(wrap func(http.RoundTripper) http.RoundTripper) ConnectOption {
 	return func(c *connecting) { c.http = wrap(c.http) }
 }
 
+// WithElicitation answers with handler the questions a dependency's tools ask during a call, such as a confirmation.
+// Without it the session does not offer elicitation, and a call to a tool that asks returns the question, in a result
+// whose NeedsInput method reports true.
 func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) ConnectOption {
 	return func(c *connecting) { c.elicit = handler }
 }
 
+// Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
+// endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
+// "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset the error wraps [ErrNotBound].
+//
+// The session can be shared across requests. Each call is made for the [Principal] of the request its ctx belongs to,
+// or as this app alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal
+// fails once that request has ended, so work that outlives the request needs one of those. A call from a function
+// declared through [Fn] to a tool that does more than the function declares returns an error, with the exceptions Fn
+// lists. Resource subscriptions are not supported. The caller closes the session.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
 	endpoint := os.Getenv(variable)
@@ -175,6 +191,7 @@ type acting struct {
 
 type actingKey struct{}
 
+// ActAsOption configures [ActAs].
 type ActAsOption func(*acting)
 
 // ActAs returns a context in which calls to other apps are made for subject, a person's principal subject, the subject
