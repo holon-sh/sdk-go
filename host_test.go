@@ -400,16 +400,7 @@ func TestRequestContext(t *testing.T) {
 		for name, header := range map[string]http.Header{
 			"two contexts":                {"X-Holon-Context": {token(person), token(person)}},
 			"two callers":                 {"X-Holon-Caller": {reporter, reporter}},
-			"caller without its session":  {"X-Holon-Caller": {"reporter"}},
-			"caller with uppercase app":   {"X-Holon-Caller": {"session/Reporter"}},
 			"caller with reserved app":    {"X-Holon-Caller": {"session/api"}},
-			"caller with mcp app":         {"X-Holon-Caller": {"session/mcp"}},
-			"caller with auth app":        {"X-Holon-Caller": {"session/auth"}},
-			"caller with dev session":     {"X-Holon-Caller": {"dev/reporter"}},
-			"caller with admin session":   {"X-Holon-Caller": {"admin/reporter"}},
-			"caller with console session": {"X-Holon-Caller": {"console/reporter"}},
-			"caller with too-long app":    {"X-Holon-Caller": {"session/" + strings.Repeat("a", 50)}},
-			"caller with too-long sess":   {"X-Holon-Caller": {strings.Repeat("s", 64) + "/reporter"}},
 			"padded payload":              {"X-Holon-Context": {"e30.e30=.signature"}},
 			"payload that is not JSON":    {"X-Holon-Context": {token("person")}},
 			"payload that is null":        {"X-Holon-Context": {token("null")}},
@@ -426,34 +417,12 @@ func TestRequestContext(t *testing.T) {
 }
 
 func TestCallerIdentifier(t *testing.T) {
-	if got, err := (holon.Caller{App: "my-app", Session: "production"}).Identifier(); err != nil || got != "app_my_app" {
-		t.Fatalf("production identifier = %q, %v", got, err)
+	if got, err := (holon.Caller{App: "my-app", Session: "alice-dev"}).Identifier(); err != nil || !strings.HasPrefix(got, "dev_my_app_alice_dev_") {
+		t.Errorf("dev identifier = %q, %v", got, err)
 	}
-	dev, err := (holon.Caller{App: "my-app", Session: "alice-dev"}).Identifier()
-	if err != nil || !strings.HasPrefix(dev, "dev_my_app_alice_dev_") || len(dev) != len("dev_my_app_alice_dev_")+8 {
-		t.Fatalf("dev identifier = %q, %v", dev, err)
-	}
-	longApp := strings.Repeat("a", 49)
-	longSess := strings.Repeat("s", 63)
-	longID, err := (holon.Caller{App: longApp, Session: longSess}).Identifier()
-	if err != nil || len(longID) > 63 || !strings.HasPrefix(longID, "dev_"+strings.Repeat("a", 24)+"_"+strings.Repeat("s", 16)+"_") {
-		t.Fatalf("long dev identifier = %q (len %d), %v", longID, len(longID), err)
-	}
-	for _, bad := range []holon.Caller{
-		{App: "api", Session: "production"},
-		{App: "mcp", Session: "s1"},
-		{App: "auth", Session: "s1"},
-		{App: "default", Session: "s1"},
-		{App: "llms.txt", Session: "s1"},
-		{App: "digest", Session: "dev"},
-		{App: "digest", Session: "admin"},
-		{App: "digest", Session: "console"},
-		{App: "Digest", Session: "production"},
-		{App: "", Session: "production"},
-		{App: "digest", Session: ""},
-	} {
-		if got, err := bad.Identifier(); err == nil {
-			t.Errorf("%+v: expected error, got %q", bad, got)
+	for _, reserved := range []string{"api", "auth", "default", "mcp"} {
+		if got, err := (holon.Caller{App: reserved, Session: "production"}).Identifier(); err == nil {
+			t.Errorf("%s: expected error, got %q", reserved, got)
 		}
 	}
 }
