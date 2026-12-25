@@ -535,12 +535,7 @@ func TestPeerCalls(t *testing.T) {
 			return response, err
 		})
 	})
-	moving, err := holon.Connect(t.Context(), "moved", watch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer moving.Close()
-	if _, err := moving.ListTools(t.Context(), nil); err == nil || followed.Load() || seen.Load() != http.StatusTemporaryRedirect {
+	if _, err := holon.Connect(t.Context(), "moved", watch); err == nil || followed.Load() || seen.Load() != http.StatusTemporaryRedirect {
 		t.Errorf("redirect followed or unseen: %v, saw %d", err, seen.Load())
 	}
 
@@ -608,6 +603,119 @@ func TestPeerCalls(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(routed.StructuredContent, map[string]any{"tenant": "acme"}) {
 		t.Errorf("argument sent as a header: %+v, %v", routed, err)
 	}
+}
+
+func TestConnectNegotiation(t *testing.T) {
+	t.Run("unreachable endpoint fails Connect", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := listener.Addr().String()
+		listener.Close()
+		t.Setenv("DEAD_MCP_URL", "http://"+addr+"/mcp")
+		if session, err := holon.Connect(t.Context(), "dead"); err == nil {
+			session.Close()
+			t.Fatal("Connect succeeded against closed port")
+		}
+	})
+
+	t.Run("HTTP 404 fails Connect", func(t *testing.T) {
+		missing := httptest.NewServer(http.NotFoundHandler())
+		defer missing.Close()
+		t.Setenv("MISSING_ENDPOINT_MCP_URL", missing.URL+"/mcp")
+		if session, err := holon.Connect(t.Context(), "missing-endpoint"); err == nil {
+			session.Close()
+			t.Fatal("Connect succeeded against HTTP 404")
+		}
+	})
+
+	t.Run("stateful go-sdk server negotiates legacy protocol", func(t *testing.T) {
+		var subHits atomic.Int32
+		srv := mcp.NewServer(&mcp.Implementation{Name: "stateful", Version: "1.0.0"}, &mcp.ServerOptions{
+			SubscribeHandler: func(context.Context, *mcp.SubscribeRequest) error {
+				subHits.Add(1)
+				return nil
+			},
+			UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
+		})
+		mcp.AddTool(srv, &mcp.Tool{Name: "echo"}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+			Text string `json:"text"`
+		}) (*mcp.CallToolResult, map[string]string, error) {
+			return nil, map[string]string{"echo": in.Text}, nil
+		})
+		ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+		defer ts.Close()
+		t.Setenv("STATEFUL_MCP_URL", ts.URL+"/mcp")
+
+		session, err := holon.Connect(t.Context(), "stateful")
+		if err != nil {
+			t.Fatalf("Connect to stateful server failed: %v", err)
+		}
+		defer session.Close()
+		if got := session.InitializeResult().ServerInfo.Name; got != "stateful" {
+			t.Errorf("ServerInfo.Name = %q, want stateful", got)
+		}
+		listed, err := session.ListTools(t.Context(), nil)
+		if err != nil || len(listed.Tools) != 1 || listed.Tools[0].Name != "echo" {
+			t.Fatalf("ListTools = %+v, %v", listed, err)
+		}
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"text": "hi"}})
+		if err != nil || !reflect.DeepEqual(res.StructuredContent, map[string]any{"echo": "hi"}) {
+			t.Fatalf("CallTool = %+v, %v", res, err)
+		}
+		if err := session.Subscribe(t.Context(), &mcp.SubscribeParams{URI: "app://item"}); err == nil || subHits.Load() != 0 {
+			t.Errorf("Subscribe on legacy session = %v, hits = %d", err, subHits.Load())
+		}
+	})
+
+	t.Run("stateless 2026-07-28 server negotiates via server/discover", func(t *testing.T) {
+		srv := mcp.NewServer(&mcp.Implementation{Name: "stateless", Version: "2.0.0"}, nil)
+		mcp.AddTool(srv, &mcp.Tool{Name: "ping"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, map[string]bool, error) {
+			return nil, map[string]bool{"ok": true}, nil
+		})
+		ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true}))
+		defer ts.Close()
+		t.Setenv("STATELESS_MCP_URL", ts.URL+"/mcp")
+
+		session, err := holon.Connect(t.Context(), "stateless")
+		if err != nil {
+			t.Fatalf("Connect to stateless server failed: %v", err)
+		}
+		defer session.Close()
+		if got := session.InitializeResult().ServerInfo.Name; got != "stateless" {
+			t.Errorf("ServerInfo.Name = %q, want stateless", got)
+		}
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "ping", Arguments: map[string]any{}})
+		if err != nil || !reflect.DeepEqual(res.StructuredContent, map[string]any{"ok": true}) {
+			t.Fatalf("CallTool = %+v, %v", res, err)
+		}
+	})
+
+	t.Run("Holon delegation error on server/discover still connects as 2026-07-28", func(t *testing.T) {
+		srv := mcp.NewServer(&mcp.Implementation{Name: "gated", Version: "1"}, nil)
+		srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+				if method == "server/discover" {
+					return nil, &jsonrpc.Error{Code: 1002, Message: "Allow delegation to continue."}
+				}
+				return next(ctx, method, request)
+			}
+		})
+		ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true}))
+		defer ts.Close()
+		t.Setenv("GATED_MCP_URL", ts.URL+"/mcp")
+
+		session, err := holon.Connect(t.Context(), "gated")
+		if err != nil {
+			t.Fatalf("Connect to gated peer failed: %v", err)
+		}
+		defer session.Close()
+		_, err = session.Discover(t.Context(), nil)
+		if refused, ok := errors.AsType[*jsonrpc.Error](err); !ok || refused.Code != 1002 {
+			t.Errorf("explicit Discover = %v, want code 1002", err)
+		}
+	})
 }
 
 func TestFrontend(t *testing.T) {

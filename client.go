@@ -93,9 +93,10 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	client := mcp.NewClient(&mcp.Implementation{Name: "holon-go", Version: "0.1.0"}, clientOpts)
 	client.AddSendingMiddleware((&peer{name: name, effects: map[string]effect{}}).middleware)
 	return client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
-		Endpoint:   endpoint,
-		HTTPClient: httpClient,
-		MaxRetries: -1,
+		Endpoint:             endpoint,
+		HTTPClient:           httpClient,
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
 	}, nil)
 }
 
@@ -174,7 +175,11 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		// https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
 		case "server/discover":
 			if ctx.Value(connectingKey{}) != nil {
-				return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
+				result, err := next(ctx, method, request)
+				if failed, ok := errors.AsType[*jsonrpc.Error](err); ok && (failed.Code == 1001 || failed.Code == 1002) {
+					return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
+				}
+				return result, err
 			}
 		case "tools/call":
 			session, fromClient := request.GetSession().(*mcp.ClientSession)
@@ -185,7 +190,7 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if err := p.check(ctx, session, params.Name); err != nil {
 				return nil, err
 			}
-		case "subscriptions/listen":
+		case "subscriptions/listen", "resources/subscribe":
 			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}
 		result, err := next(ctx, method, request)
