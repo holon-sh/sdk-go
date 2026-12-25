@@ -371,6 +371,11 @@ func TestConfirmationByTyping(t *testing.T) {
 	if untyped := raw(t, client, answer("erase", `{"id":"tea"}`, asked.RequestState, "accept")); !untyped.IsError || untyped.Content[0].(*mcp.TextContent).Text != refusal {
 		t.Errorf("accepted without the text = %+v", untyped)
 	}
+	for _, action := range []string{"decline", "cancel"} {
+		if refused := raw(t, client, answer("erase", `{"id":"gone"}`, asked.RequestState, action)); !refused.IsError {
+			t.Errorf("%s with nothing left to ask = %+v", action, refused)
+		}
+	}
 }
 
 func TestConfirmationIsBound(t *testing.T) {
