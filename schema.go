@@ -5,6 +5,9 @@ import (
 	"cmp"
 	"encoding"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -147,9 +150,22 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, nonNul
 		return fmt.Errorf("holon: %s: %v writes its own JSON, which its schema can't describe; use a plain type or json.RawMessage", where, rt)
 	}
 	switch rt.Kind() {
+	case reflect.Int:
+		schema.Minimum, schema.Maximum = new(float64(math.MinInt)), new(float64(math.MaxInt))
+	case reflect.Int64:
+		schema.Minimum, schema.Maximum = new(float64(math.MinInt64)), new(float64(math.MaxInt64))
+	case reflect.Uint:
+		schema.Maximum = new(float64(math.MaxUint))
+	case reflect.Uint64:
+		schema.Maximum = new(float64(math.MaxUint64))
+	case reflect.Uintptr:
+		schema.Maximum = new(float64(^uintptr(0)))
 	case reflect.Interface:
 		return fmt.Errorf("holon: %s uses untyped interface %v; name a concrete type or json.RawMessage", where, rt)
 	case reflect.Map:
+		if rt.Key().Kind() != reflect.String {
+			return fmt.Errorf("holon: %s uses map key type %v; use string keys", where, rt.Key())
+		}
 		return enrichType(rt.Elem(), schema.AdditionalProperties, where+"[*]", nonNullSlices)
 	case reflect.Slice, reflect.Array:
 		if nonNullSlices && !pointer && rt.Kind() == reflect.Slice {
@@ -158,11 +174,14 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, nonNul
 		return enrichType(rt.Elem(), schema.Items, where+"[]", nonNullSlices)
 	case reflect.Struct:
 		for _, sf := range reflect.VisibleFields(rt) {
-			name, _, _ := strings.Cut(sf.Tag.Get("json"), ",")
+			name, opts, _ := strings.Cut(sf.Tag.Get("json"), ",")
 			name = cmp.Or(name, sf.Name)
 			prop := schema.Properties[name]
 			if prop == nil || !sf.IsExported() {
 				continue
+			}
+			if slices.Contains(strings.Split(opts, ","), "string") {
+				return fmt.Errorf("holon: %s.%s uses json \",string\" tag, which is unsupported", where, name)
 			}
 			if err := enrichType(sf.Type, prop, where+"."+name, nonNullSlices); err != nil {
 				return err
@@ -429,4 +448,106 @@ func structTagKeys(tag reflect.StructTag) []string {
 		tag = tag[i+1:]
 	}
 	return keys
+}
+
+var (
+	errNotAnInteger = errors.New("expected an integer")
+
+	inputUnmarshalers = jsonv2.JoinUnmarshalers(
+		jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst *time.Time) error {
+			if d.PeekKind() != '"' {
+				return errors.ErrUnsupported
+			}
+			tok, err := d.ReadToken()
+			if err != nil {
+				return err
+			}
+			t, err := time.Parse(time.RFC3339Nano, strings.ToUpper(tok.String()))
+			if err != nil {
+				return errors.New("invalid RFC 3339 date-time")
+			}
+			*dst = t
+			return nil
+		}),
+		jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst any) error {
+			if d.PeekKind() != '0' {
+				return errors.ErrUnsupported
+			}
+			elem := reflect.ValueOf(dst).Elem()
+			if !elem.CanInt() && !elem.CanUint() {
+				return errors.ErrUnsupported
+			}
+			tok, err := d.ReadToken()
+			if err != nil {
+				return err
+			}
+			return unmarshalJSONInteger(tok.String(), elem)
+		}),
+	)
+)
+
+func unmarshalJSONInteger(s string, elem reflect.Value) error {
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		exp, err := strconv.ParseInt(s[i+1:], 10, 64)
+		if err != nil || exp < -int64(len(s)) || exp > int64(len(s))+20 {
+			switch {
+			case strings.Trim(s[:i], "-0.") == "":
+				s = "0"
+			case err == nil && exp < 0 || strings.HasPrefix(s[i+1:], "-"):
+				return errNotAnInteger
+			default:
+				return strconv.ErrRange
+			}
+		}
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || !r.IsInt() {
+		return errNotAnInteger
+	}
+	n := r.Num()
+	if elem.CanInt() {
+		if !n.IsInt64() || elem.OverflowInt(n.Int64()) {
+			return strconv.ErrRange
+		}
+		elem.SetInt(n.Int64())
+		return nil
+	}
+	if !n.IsUint64() || elem.OverflowUint(n.Uint64()) {
+		return strconv.ErrRange
+	}
+	elem.SetUint(n.Uint64())
+	return nil
+}
+
+func unmarshalInput(raw json.RawMessage, dst any) error {
+	err := jsonv2.Unmarshal(
+		raw, dst,
+		json.DefaultOptionsV1(),
+		json.ReportErrorsWithLegacySemantics(false),
+		jsontext.AllowDuplicateNames(false),
+		jsontext.AllowInvalidUTF8(false),
+		jsonv2.WithUnmarshalers(inputUnmarshalers),
+	)
+	if err == nil {
+		return nil
+	}
+	if se, ok := errors.AsType[*jsonv2.SemanticError](err); ok {
+		reason := "invalid value"
+		switch {
+		case errors.Is(se.Err, strconv.ErrRange):
+			reason = "value out of range"
+		case se.Err != nil:
+			if _, nested := errors.AsType[*jsonv2.SemanticError](se.Err); !nested {
+				reason = se.Err.Error()
+			}
+		}
+		return fmt.Errorf("at %s: %s", cmp.Or(string(se.JSONPointer), "/"), reason)
+	}
+	if syn, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
+		if syn.JSONPointer != "" {
+			return fmt.Errorf("at %s: %v", syn.JSONPointer, syn.Err)
+		}
+		return syn.Err
+	}
+	return errors.New("invalid JSON input")
 }

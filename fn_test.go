@@ -136,6 +136,15 @@ func TestInvalidFunctions(t *testing.T) {
 		ownJSON struct {
 			N *big.Int `json:"n"`
 		}
+		stringTag struct {
+			N int64 `json:"n,string"`
+		}
+		intMapKey struct {
+			M map[int]string `json:"m"`
+		}
+		timeMapKey struct {
+			M map[time.Time]string `json:"m"`
+		}
 		inSlice struct {
 			Items []*badPattern `json:"items"`
 		}
@@ -160,6 +169,9 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[minOnString](), "applies only to numbers"},
 		{reading[untyped](), "untyped interface"},
 		{reading[ownJSON](), "writes its own JSON"},
+		{reading[stringTag](), `json ",string" tag`},
+		{reading[intMapKey](), "unsupported map key type"},
+		{reading[timeMapKey](), "use string keys"},
 		{reading[inSlice](), "items[].s invalid `pattern`"},
 		{reading[inMap](), "byKey[*].s unsupported `format`"},
 		{reading[embedded](), "invalid `pattern`"},
