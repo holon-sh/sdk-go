@@ -641,6 +641,11 @@ func TestFrontend(t *testing.T) {
 	if response, body := fetch(t, http.MethodGet, origin+"/", http.Header{"Accept": {"text/markdown"}}); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != md || body != "# Page\n" {
 		t.Errorf("markdown twin negotiation: %d %v %q", response.StatusCode, response.Header, body)
 	}
+	for _, accept := range []string{"*/*", "text/markdown;q=0"} {
+		if _, body := fetch(t, http.MethodGet, origin+"/", http.Header{"Accept": {accept}}); body != "<h1>Page</h1>" {
+			t.Errorf("Accept %s: got %q, want HTML", accept, body)
+		}
+	}
 	if response, body := fetch(t, http.MethodGet, origin+"/missing", http.Header{"Accept": {"text/markdown"}}); response.StatusCode != http.StatusNotFound || !strings.Contains(body, "[./index.md](./index.md)") {
 		t.Errorf("markdown 404: %d %q", response.StatusCode, body)
 	}
