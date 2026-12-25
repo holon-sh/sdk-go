@@ -229,22 +229,22 @@ func TestReturnedFile(t *testing.T) {
 
 func TestFilesBetweenApps(t *testing.T) {
 	app := orders("")
-	app.Fn.WriteConfirmed("File a report.", func(ctx holon.WriteContext, in filing) (filed, error) { return fileReport(ctx, in) },
-		func(context.Context, filing) (holon.Question, error) { return holon.Ask("File it?"), nil }, holon.WithName("file"))
 	app.Fn.Read("Export orders.", exportOrders)
 	reports := connectApp(t, app, holon.WithElicitation(func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "accept"}, nil
 	}))
-
-	if listed, err := reports.ListTools(t.Context(), nil); err != nil || len(listed.Tools) != 2 {
-		t.Errorf("tools = %+v, %v", listed, err)
-	}
 	exported, err := reports.CallTool(t.Context(), &mcp.CallToolParams{Name: "exportOrders", Arguments: export{Size: 12 << 20}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if returned := files.Downloads(exported); len(returned) != 1 || returned[0].Size != 12<<20 {
 		t.Errorf("exported %d files", len(returned))
+	}
+
+	app.Fn.WriteConfirmed("File a report.", func(ctx holon.WriteContext, in filing) (filed, error) { return fileReport(ctx, in) },
+		func(context.Context, filing) (holon.Question, error) { return holon.Ask("File it?"), nil }, holon.WithName("file"))
+	if listed, err := reports.ListTools(t.Context(), nil); err != nil || len(listed.Tools) != 2 {
+		t.Errorf("tools = %+v, %v", listed, err)
 	}
 
 	dir := t.TempDir()
