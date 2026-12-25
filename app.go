@@ -43,14 +43,18 @@ var (
 	reservedNames = map[string]bool{
 		"__proto__":            true,
 		"constructor":          true,
+		"events":               true,
 		"hasOwnProperty":       true,
 		"isPrototypeOf":        true,
 		"propertyIsEnumerable": true,
 		"prototype":            true,
+		"resources":            true,
+		"tasks":                true,
 		"then":                 true,
 		"toJSON":               true,
 		"toLocaleString":       true,
 		"toString":             true,
+		"tools":                true,
 		"valueOf":              true,
 	}
 )
