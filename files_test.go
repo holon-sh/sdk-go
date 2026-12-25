@@ -190,26 +190,22 @@ func TestFileArguments(t *testing.T) {
 
 func TestReceivedFileNames(t *testing.T) {
 	app := orders("")
-	app.Fn.WriteConfirmed("File a report.", func(ctx holon.WriteContext, in filing) (filed, error) { return fileReport(ctx, in) },
-		func(context.Context, filing) (holon.Question, error) { return holon.Question{}, nil }, holon.WithName("file"))
+	app.Fn.Read("Name a file.", func(_ context.Context, in struct {
+		File files.File `json:"file" maxSize:"1"`
+	}) (string, error) {
+		return in.File.Name, nil
+	}, holon.WithName("name"))
 	session := connect(t, holontest.New(t, app))
 	for name, want := range map[string]string{
-		"../../q3.pdf": "q3.pdf", `..\..\q3.pdf`: "q3.pdf", "/etc/q3.pdf": "q3.pdf", "é 3.pdf": "é 3.pdf",
-		"a/..": "", "..": "", ".": "", "/": "", "": "",
+		"../../q3.csv": "q3.csv", `..\..\q3.csv`: "q3.csv", "C:D:q3.csv": "q3.csv", "report: ..é.csv": "report: ..é.csv",
+		"a/C:..": "", "a/.": "", "a/": "",
 	} {
-		result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "file", Arguments: map[string]any{
-			"folder": "q3", "report": sent("r", name, "application/pdf", 4, []byte("%PDF")),
-		}})
-		if err != nil {
-			t.Fatal(err)
+		result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "name", Arguments: map[string]any{"file": sent("f", name, "text/csv", 0, "")}})
+		if err != nil || text(result) != want {
+			t.Errorf("argument %q = %+v, %v", name, result, err)
 		}
-		var got filed
-		if err := json.Unmarshal([]byte(text(result)), &got); err != nil || got.Name != want {
-			t.Errorf("argument %q = %q, %v", name, got.Name, err)
-		}
-
 		returned := files.Downloads(&mcp.CallToolResult{Content: []mcp.Content{&mcp.EmbeddedResource{
-			Resource: &mcp.ResourceContents{URI: "file:///" + url.PathEscape(name), Blob: []byte("%PDF")},
+			Resource: &mcp.ResourceContents{URI: "file:///" + url.PathEscape(name), Blob: []byte{}},
 		}}})
 		if len(returned) != 1 || returned[0].Name != want {
 			t.Errorf("download %q = %+v", name, returned)

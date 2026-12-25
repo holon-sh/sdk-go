@@ -9,8 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
-	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -25,17 +25,12 @@ type File struct {
 	open func(context.Context) (io.ReadCloser, error)
 }
 
-func New(name, mimeType string, size int64, open func(context.Context) (io.ReadCloser, error)) File {
-	return File{Name: name, MIMEType: cmp.Or(mimeType, "application/octet-stream"), Size: size, open: open}
-}
+// Folders and Windows drives, and a name that is itself a folder.
+var folder = regexp.MustCompile(`(?s)^(.*[/\\])?(.:)*(\.\.?$)?`)
 
-// Base returns the last element of a name, split at both separators so that it is safe to save under on any system.
-func Base(name string) string {
-	name = name[strings.LastIndexAny(name, `/\`)+1:]
-	if name == "." || name == ".." {
-		return ""
-	}
-	return name
+// New returns a file whose Name has no folder in it, so that it is safe to save under.
+func New(name, mimeType string, size int64, open func(context.Context) (io.ReadCloser, error)) File {
+	return File{Name: folder.ReplaceAllString(name, ""), MIMEType: cmp.Or(mimeType, "application/octet-stream"), Size: size, open: open}
 }
 
 func (f File) Open(ctx context.Context) (io.ReadCloser, error) {
