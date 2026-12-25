@@ -171,7 +171,9 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		case *mcp.ListToolsResult:
 			r.TTLMs = 0
 			for _, tool := range r.Tools {
-				p.effects.Store(tool.Name, effectOf(tool.Annotations))
+				if tool != nil {
+					p.effects.Store(tool.Name, effectOf(tool.Annotations))
+				}
 			}
 		case *mcp.ListPromptsResult:
 			r.TTLMs = 0

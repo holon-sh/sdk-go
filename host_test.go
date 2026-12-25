@@ -565,9 +565,6 @@ func TestPeerCalls(t *testing.T) {
 	if err != nil || r2.Contents[0].Text != "bob#2" {
 		t.Errorf("second private read leaked cache: %+v, %v", r2, err)
 	}
-	if listed, err := shared.ListTools(t.Context(), nil); err != nil || len(listed.Tools) == 0 {
-		t.Errorf("peer's tools: %+v, %v", listed, err)
-	}
 
 	var listenHits atomic.Int32
 	peer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -575,9 +572,16 @@ func TestPeerCalls(t *testing.T) {
 			if method == "subscriptions/listen" {
 				listenHits.Add(1)
 			}
-			return next(ctx, method, request)
+			result, err := next(ctx, method, request)
+			if listed, ok := result.(*mcp.ListToolsResult); ok {
+				listed.Tools = append([]*mcp.Tool{nil}, listed.Tools...)
+			}
+			return result, err
 		}
 	})
+	if listed, err := shared.ListTools(t.Context(), nil); err != nil || len(listed.Tools) == 0 {
+		t.Errorf("peer's tools after a null entry: %+v, %v", listed, err)
+	}
 	_ = shared.Subscribe(holon.ActAs(t.Context(), "alice"), &mcp.SubscribeParams{URI: "secret://item"})
 	time.Sleep(30 * time.Millisecond)
 	if listenHits.Load() != 0 {
