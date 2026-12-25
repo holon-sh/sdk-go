@@ -3,6 +3,8 @@ package file
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -57,15 +59,21 @@ func Read(ctx context.Context, f File) ([]byte, error) {
 }
 
 type Input struct {
-	ID       string `json:"id"`
-	Name     string `json:"name,omitempty"`
-	MIMEType string `json:"mimeType"`
-	Size     int64  `json:"size"`
-	Data     []byte `json:"data,omitempty"`
+	ID       string  `json:"id"`
+	Name     string  `json:"name,omitempty"`
+	MIMEType string  `json:"mimeType"`
+	Size     int64   `json:"size"`
+	Digest   *Digest `json:"digest,omitempty"`
+	Data     []byte  `json:"data,omitempty"`
+}
+
+type Digest struct {
+	Algorithm string `json:"algorithm"`
+	Value     string `json:"value"`
 }
 
 type Settings struct {
-	MaxInlineBytes int64   `json:"maxInlineBytes"`
+	MaxInlineBytes float64 `json:"maxInlineBytes"`
 	Revision       *string `json:"revision"`
 }
 
@@ -97,14 +105,18 @@ func Inline(ctx context.Context, arguments any, discover func() (*mcp.ServerCapa
 					return errors.New("files: the server does not take files")
 				}
 			}
-			if total += f.Size; total > server.MaxInlineBytes {
-				return fmt.Errorf("files: %d bytes of files are over the %d the server takes in one call", total, server.MaxInlineBytes)
+			if total += f.Size; float64(total) > server.MaxInlineBytes {
+				return fmt.Errorf("files: %d bytes of files are over the %.0f the server takes in one call", total, server.MaxInlineBytes)
 			}
 			data, err := Read(ctx, f)
 			if err != nil {
 				return err
 			}
-			return jsonv2.MarshalEncode(e, Input{ID: "file-" + strconv.Itoa(sent), Name: f.Name, MIMEType: f.MIMEType, Size: f.Size, Data: data})
+			sum := sha256.Sum256(data)
+			return jsonv2.MarshalEncode(e, Input{
+				ID: "file-" + strconv.Itoa(sent), Name: f.Name, MIMEType: f.MIMEType, Size: f.Size,
+				Digest: &Digest{"sha-256", base64.RawURLEncoding.EncodeToString(sum[:])}, Data: data,
+			})
 		})))
 	switch {
 	case sent == 0:

@@ -2,6 +2,8 @@ package holon_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/url"
@@ -220,6 +222,12 @@ func TestReceivedFileNames(t *testing.T) {
 		return in.File.Name, nil
 	}, holon.WithName("name"))
 	session := connect(t, holontest.New(t, app))
+	for uri, want := range map[string]string{"https://x.org/dl/q3%20a.csv?sig=a/b#c": "q3 a.csv", "note://hello.md": "hello.md", "file:///%": ""} {
+		returned := files.Downloads(&mcp.CallToolResult{Content: []mcp.Content{&mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: uri, Text: "hi"}}}})
+		if body, err := contents(t.Context(), returned[0]); err != nil || body != "hi" || returned[0].Name != want || returned[0].MIMEType != "text/plain" {
+			t.Errorf("download %q = %+v %q, %v", uri, returned[0], body, err)
+		}
+	}
 	for name, want := range map[string]string{
 		"../../q3.csv": "q3.csv", `..\..\q3.csv`: "q3.csv", "C:D:q3.csv": "q3.csv", "9:30 ..é.csv": "9:30 ..é.csv",
 		"a/C:..": "", "a/.": "", "a/": "",
@@ -280,6 +288,16 @@ func TestReturnedFile(t *testing.T) {
 func TestFilesBetweenApps(t *testing.T) {
 	app := orders("")
 	app.Fn.Read("Export orders.", exportOrders)
+	sum := sha256.Sum256([]byte(content(1 << 20)))
+	digest := `"digest":{"algorithm":"sha-256","value":"` + base64.RawURLEncoding.EncodeToString(sum[:]) + `"}`
+	app.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+			if call, ok := request.GetParams().(*mcp.CallToolParamsRaw); ok && call.Name == "file" && !strings.Contains(string(call.Arguments), digest) {
+				t.Error("sent a file without its digest")
+			}
+			return next(ctx, method, request)
+		}
+	})
 	reports := connectApp(t, app, holon.WithElicitation(func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "accept"}, nil
 	}))
