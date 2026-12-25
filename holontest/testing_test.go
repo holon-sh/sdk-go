@@ -199,6 +199,104 @@ func TestResults(t *testing.T) {
 	}
 }
 
+func TestNilSlicesInResults(t *testing.T) {
+	type bundle struct {
+		Items    []string            `json:"items"`
+		Omit     []string            `json:"omit,omitempty"`
+		OptItems *[]string           `json:"optItems"`
+		Nested   [][]string          `json:"nested"`
+		ByKey    map[string][]string `json:"byKey"`
+		Photo    []byte              `json:"photo"`
+		OptPhoto *[]byte             `json:"optPhoto"`
+		Raw      json.RawMessage     `json:"raw"`
+	}
+	type sliceInput struct {
+		Items []string `json:"items"`
+		Photo []byte   `json:"photo"`
+	}
+	app := newApp()
+	acceptNil := app.Fn.Read("Accept.", func(_ context.Context, in sliceInput) (bundle, error) { return bundle{}, nil }, holon.WithName("accept"))
+	nested := app.Fn.Read("Nested.", func(context.Context, holon.NoInput) (bundle, error) {
+		return bundle{Nested: [][]string{nil}, ByKey: map[string][]string{"a": nil}}, nil
+	}, holon.WithName("nested"))
+	client := holontest.New(t, app)
+
+	// Zero-value Go structs marshal nil slices as null, so inputs without minItems still accept them.
+	if _, err := holontest.Call(t.Context(), client, acceptNil, sliceInput{}); err != nil {
+		t.Fatalf("zero-value input failed: %v", err)
+	}
+
+	result := raw(t, client, &mcp.CallToolParams{Name: "accept", Arguments: sliceInput{}})
+	got, _ := json.Marshal(result.StructuredContent)
+	const want = `{"byKey":{},"items":[],"nested":[],"optItems":null,"optPhoto":null,"photo":"","raw":null}`
+	if string(got) != want {
+		t.Errorf("structuredContent = %s, want %s", got, want)
+	}
+
+	nestedRes := raw(t, client, &mcp.CallToolParams{Name: nested.Name()})
+	gotNested, _ := json.Marshal(nestedRes.StructuredContent)
+	const wantNested = `{"byKey":{"a":[]},"items":[],"nested":[[]],"optItems":null,"optPhoto":null,"photo":"","raw":null}`
+	if string(gotNested) != wantNested {
+		t.Errorf("nested structuredContent = %s, want %s", gotNested, wantNested)
+	}
+
+	session, err := client.RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	listed, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawOut []byte
+	for _, tool := range listed.Tools {
+		if tool.Name == "accept" {
+			rawOut, _ = json.Marshal(tool.OutputSchema)
+		}
+	}
+	var outSchema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal(rawOut, &outSchema); err != nil {
+		t.Fatal(err)
+	}
+	if string(outSchema.Properties["raw"]) != "true" {
+		t.Errorf("output schema raw = %s, want true", outSchema.Properties["raw"])
+	}
+	type propSchema struct {
+		Type                 any         `json:"type"`
+		Items                *propSchema `json:"items"`
+		AdditionalProperties *propSchema `json:"additionalProperties"`
+	}
+	propOf := func(field string) propSchema {
+		t.Helper()
+		var p propSchema
+		if err := json.Unmarshal(outSchema.Properties[field], &p); err != nil {
+			t.Fatalf("%s (%s): %v", field, outSchema.Properties[field], err)
+		}
+		return p
+	}
+	for field, wantType := range map[string]any{
+		"items":    "array",
+		"omit":     "array",
+		"optItems": []any{"null", "array"},
+		"nested":   "array",
+		"photo":    "string",
+		"optPhoto": []any{"null", "string"},
+	} {
+		if got := propOf(field).Type; !reflect.DeepEqual(got, wantType) {
+			t.Errorf("output schema %s.type = %#v, want %#v (full: %s)", field, got, wantType, rawOut)
+		}
+	}
+	if got := propOf("nested").Items.Type; got != "array" {
+		t.Errorf("nested.items.type = %#v, want array", got)
+	}
+	if got := propOf("byKey").AdditionalProperties.Type; got != "array" {
+		t.Errorf("byKey.additionalProperties.type = %#v, want array", got)
+	}
+}
+
 type window struct {
 	From string `json:"from"`
 	To   string `json:"to"`
