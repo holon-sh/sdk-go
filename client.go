@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -18,12 +19,19 @@ import (
 
 const protocolVersion = "2026-07-28"
 
-// Environment proxy settings would send a peer's cluster-local address elsewhere.
-var direct = func() *http.Transport {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	return transport
-}()
+// direct carries calls to peers. It has the settings net/http gives [http.DefaultTransport], which another package may
+// have replaced, but no proxy: environment proxy settings would send a peer's cluster-local address elsewhere.
+var direct = &http.Transport{
+	DialContext: (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          100,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
 
 // ErrNotBound is the error [Connect] wraps when the environment names no endpoint for a dependency.
 var ErrNotBound = errors.New("not bound")
@@ -83,7 +91,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		MultiRoundTrip:     &mcp.MultiRoundTripOptions{Disabled: options.elicit == nil},
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "holon-go", Version: "0.1.0"}, clientOpts)
-	client.AddSendingMiddleware((&peer{name: name}).middleware)
+	client.AddSendingMiddleware((&peer{name: name, effects: map[string]effect{}}).middleware)
 	return client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
 		Endpoint:   endpoint,
 		HTTPClient: httpClient,
@@ -95,10 +103,30 @@ type connectingKey struct{}
 
 type peer struct {
 	name    string
-	effects sync.Map
+	mu      sync.Mutex
+	effects map[string]effect // by tool name, guarded by mu
 }
 
-// https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
+func (p *peer) effect(tool string) (does effect, listed bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	does, listed = p.effects[tool]
+	return does, listed
+}
+
+func (p *peer) remember(tools []*mcp.Tool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, tool := range tools {
+		if tool != nil {
+			p.effects[tool.Name] = effectOf(tool.Annotations)
+		}
+	}
+}
+
+// effectOf returns the effect a tool declares in its [ToolAnnotations], or effectRead when it has none.
+//
+// [ToolAnnotations]: https://modelcontextprotocol.io/specification/2026-07-28/schema#toolannotations
 func effectOf(hints *mcp.ToolAnnotations) effect {
 	switch {
 	case hints == nil || hints.ReadOnlyHint:
@@ -113,7 +141,7 @@ func effectOf(hints *mcp.ToolAnnotations) effect {
 func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool string) error {
 	verifyWrite(ctx)
 	caller := runningIn(ctx)
-	if does, listed := p.effects.Load(tool); caller.effect == effectDestructive || listed && does.(effect) <= caller.effect {
+	if does, listed := p.effect(tool); caller.effect == effectDestructive || listed && does <= caller.effect {
 		return nil
 	}
 	for listed, err := range session.Tools(ctx, nil) {
@@ -127,8 +155,8 @@ func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool strin
 			break
 		}
 	}
-	does, listed := p.effects.Load(tool)
-	if !listed || does.(effect) <= caller.effect {
+	does, listed := p.effect(tool)
+	if !listed || does <= caller.effect {
 		return nil
 	}
 	declared, reason := "read", "may be destructive"
@@ -150,7 +178,12 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
 			}
 		case "tools/call":
-			if err := p.check(ctx, request.GetSession().(*mcp.ClientSession), request.GetParams().(*mcp.CallToolParams).Name); err != nil {
+			session, fromClient := request.GetSession().(*mcp.ClientSession)
+			params, named := request.GetParams().(*mcp.CallToolParams)
+			if !fromClient || !named {
+				return nil, fmt.Errorf("holon: cannot check a tools/call from %T with %T", request.GetSession(), request.GetParams())
+			}
+			if err := p.check(ctx, session, params.Name); err != nil {
 				return nil, err
 			}
 		case "subscriptions/listen":
@@ -163,9 +196,7 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		switch r := result.(type) {
 		case *mcp.ListToolsResult:
 			r.TTLMs = 0
-			for _, tool := range r.Tools {
-				p.effects.Store(tool.Name, effectOf(tool.Annotations))
-			}
+			p.remember(r.Tools)
 		case *mcp.ListPromptsResult:
 			r.TTLMs = 0
 		case *mcp.ListResourcesResult:
@@ -234,7 +265,7 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case as != nil && as.asApp:
 	case as != nil:
 		if as.subject == "" {
-			return nil, errors.New("ActAs needs the subject of a person")
+			return refuse(r, "ActAs needs the subject of a person")
 		}
 		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
 		if as.actor != "" {
@@ -243,12 +274,12 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case scope != nil && scope.token != "":
 		if scope.ended.Load() {
 			if scope.identity.Principal != nil {
-				return nil, errors.New("the request this call began in has ended; pass holon.ActAs or holon.AsApp")
+				return refuse(r, "the request this call began in has ended; pass holon.ActAs or holon.AsApp")
 			}
 			break
 		}
 		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
-			return nil, errors.New("the active request's caller context has expired; pass holon.ActAs or holon.AsApp")
+			return refuse(r, "the active request's caller context has expired; pass holon.ActAs or holon.AsApp")
 		}
 		r.Header.Set(runtimecontract.ContextHeader, scope.token)
 	}
@@ -256,4 +287,12 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
 	}
 	return direct.RoundTrip(r)
+}
+
+// refuse closes r's body, as [http.RoundTripper] requires, and returns reason as the call's error.
+func refuse(r *http.Request, reason string) (*http.Response, error) {
+	if r.Body != nil {
+		r.Body.Close()
+	}
+	return nil, errors.New(reason)
 }

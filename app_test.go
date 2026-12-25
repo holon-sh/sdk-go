@@ -1,12 +1,16 @@
 package holon_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -52,36 +56,9 @@ func TestAppConfig(t *testing.T) {
 	}
 }
 
-func TestConfirmedUnforgeable(t *testing.T) {
-	write := reflect.TypeFor[holon.WriteContext]()
-	for _, disallowed := range []reflect.Type{
-		reflect.TypeFor[context.Context](),
-		reflect.TypeFor[holon.Confirmed[string]](),
-		reflect.TypeFor[struct {
-			context.Context
-			holon.Confirmed[struct{}]
-		}](),
-	} {
-		if disallowed.Implements(write) {
-			t.Errorf("%v unexpectedly implements WriteContext", disallowed)
-		}
-	}
-	if !reflect.TypeFor[*holon.Confirmed[string]]().Implements(write) {
-		t.Error("*Confirmed must implement WriteContext")
-	}
-	for name, fn := range map[string]func(){
-		"zero Confirmed.Data":    func() { new(holon.Confirmed[string]).Data() },
-		"nil Confirmed.Data":     func() { (*holon.Confirmed[string])(nil).Data() },
-		"zero Confirmed Context": func() { holon.Context(new(holon.Confirmed[string])) },
-	} {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("%s did not panic", name)
-				}
-			}()
-			fn()
-		}()
+func TestContextsDoNotPassForStronger(t *testing.T) {
+	if reflect.TypeFor[context.Context]().Implements(reflect.TypeFor[holon.WriteContext]()) {
+		t.Error("a context passes for one that may do more")
 	}
 
 	type embedWrite struct{ holon.WriteContext }
@@ -103,13 +80,11 @@ func TestConfirmedUnforgeable(t *testing.T) {
 		return writeHelper(ctx), nil
 	}, holon.WithName("nonDestructive"), holon.WithNonDestructive())
 	confirmed := app.Fn.WriteConfirmed("Confirmed.",
-		func(c *holon.Confirmed[string], _ holon.NoInput) (string, error) {
-			stashed = c
-			return c.Data() + ":" + writeHelper(c), nil
+		func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
+			stashed = ctx
+			return writeHelper(ctx), nil
 		},
-		func(context.Context, holon.NoInput) (holon.Prompt[string], error) {
-			return holon.Ask("Confirm?", "ok"), nil
-		},
+		func(context.Context, holon.NoInput) (holon.Question, error) { return holon.Ask("Confirm?"), nil },
 		holon.WithName("confirmed"))
 
 	ada := holontest.New(t, app, holontest.As("ada"))
@@ -119,18 +94,11 @@ func TestConfirmedUnforgeable(t *testing.T) {
 	if got, err := holontest.Call(t.Context(), ada, nonDestructive, holon.NoInput{}); err != nil || got != "write:ada" {
 		t.Fatalf("nonDestructive = %q, %v", got, err)
 	}
-	if got, err := holontest.CallConfirmed(t.Context(), ada, confirmed, holon.NoInput{}, "Confirm?"); err != nil || got != "ok:write:ada" {
+	if got, err := holontest.CallConfirmed(t.Context(), ada, confirmed, holon.NoInput{}, "Confirm?"); err != nil || got != "write:ada" {
 		t.Fatalf("confirmed = %q, %v", got, err)
 	}
 
 	for name, forge := range map[string]func(context.Context) holon.WriteContext{
-		"ptrConfirmed": func(context.Context) holon.WriteContext { return &holon.Confirmed[struct{}]{} },
-		"embedPtrConfirmed": func(ctx context.Context) holon.WriteContext {
-			return &struct {
-				context.Context
-				holon.Confirmed[struct{}]
-			}{Context: ctx}
-		},
 		"embedNilWriteIface": func(ctx context.Context) holon.WriteContext {
 			return struct {
 				context.Context
@@ -154,9 +122,9 @@ func TestConfirmedUnforgeable(t *testing.T) {
 		}
 	}
 	confirmForge := app.Fn.WriteConfirmed("Forge in confirm.",
-		func(c *holon.Confirmed[string], _ holon.NoInput) (string, error) { return c.Data(), nil },
-		func(ctx context.Context, _ holon.NoInput) (holon.Prompt[string], error) {
-			return holon.Ask("Confirm?", writeHelper(struct {
+		func(holon.WriteContext, holon.NoInput) (string, error) { return "ok", nil },
+		func(ctx context.Context, _ holon.NoInput) (holon.Question, error) {
+			return holon.Ask(writeHelper(struct {
 				context.Context
 				embedWrite
 			}{Context: ctx})), nil
@@ -260,8 +228,33 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 	dist := t.TempDir() + "/dist"
 	fromDir := holon.MustNewApp(holon.AppConfig{Name: "com.example/orders", Version: "1", Description: "Orders", PageDir: dist})
 	dirOrigin, _ := serving(t.Context(), t, fromDir.Serve)
-	if _, err := readPage(t, fromDir); err == nil || !strings.Contains(err.Error(), "The app's page has not been built.") {
-		t.Fatalf("before the build = %v", err)
+	logs, logger, output, flags := new(bytes.Buffer), slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	defer func() {
+		slog.SetDefault(logger)
+		log.SetOutput(output)
+		log.SetFlags(flags)
+	}()
+	for _, stage := range []struct {
+		files       map[string]string
+		want, cause string
+	}{
+		{nil, "The app's page has not been built.", ""},
+		{map[string]string{"mcp/index.html/keep": ""}, "The app's page could not be read.", dist + "/mcp/index.html"},
+		{map[string]string{"index.html/keep": ""}, "The app's page could not be read.", dist + "/index.html"},
+		{map[string]string{"mcp": "", "index.html": "<h1>Orders</h1>"}, "<h1>Orders</h1>", ""},
+	} {
+		writeFiles(t, dist, stage.files)
+		got, err := readPage(t, fromDir)
+		if err != nil {
+			got = err.Error()
+		}
+		if !strings.Contains(got, stage.want) || strings.Contains(got, dist) || !strings.Contains(logs.String(), stage.cause) {
+			t.Errorf("ui://page over %v = %q, want %q; logs: %s", stage.files, got, stage.want, logs)
+		}
+		if err := os.RemoveAll(dist); err != nil {
+			t.Fatal(err)
+		}
 	}
 	writeFiles(t, dist, map[string]string{"mcp/index.html": "<h1>MCP</h1>", "web/index.html": "<h1>Web</h1>", "web/index.md": "# Web\n"})
 	embedded := holon.MustNewApp(holon.AppConfig{
