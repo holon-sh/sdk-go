@@ -13,6 +13,7 @@ import (
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
+	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -86,12 +87,14 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		ElicitationHandler: options.elicit,
 		MultiRoundTrip:     &mcp.MultiRoundTripOptions{Disabled: options.elicit == nil},
 	}
+	clientOpts.Capabilities.AddExtension(file.Extension, map[string]any{})
 	client := mcp.NewClient(&mcp.Implementation{Name: "holon-go", Version: "0.1.0"}, clientOpts)
 	client.AddSendingMiddleware((&peer{name: name, effects: map[string]effect{}}).middleware)
 	return client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
-		Endpoint:   endpoint,
-		HTTPClient: httpClient,
-		MaxRetries: -1,
+		Endpoint:     endpoint,
+		HTTPClient:   httpClient,
+		MaxRetries:   -1,
+		MaxEventSize: -1,
 	}, nil)
 }
 
@@ -182,6 +185,19 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if err := p.check(ctx, session, params.Name); err != nil {
 				return nil, err
 			}
+			arguments, err := file.Inline(ctx, params.Arguments, func() (*mcp.ServerCapabilities, error) {
+				server, err := session.Discover(ctx, nil)
+				if err != nil {
+					return nil, err
+				}
+				return server.Capabilities, nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			sent := *params
+			sent.Arguments = arguments
+			request = &mcp.ClientRequest[*mcp.CallToolParams]{Session: session, Params: &sent, ID: request.GetID()}
 		case "subscriptions/listen":
 			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}

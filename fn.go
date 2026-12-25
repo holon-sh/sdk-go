@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"unicode"
 
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -292,11 +294,19 @@ func offer[In, Out any](
 		}
 		meta["ui"] = ui
 	}
+	inputs, _ := inSchema.(*jsonschema.Schema)
+	inline, err := inlineBytes(inputs, name+" input")
+	if err != nil {
+		panic(err)
+	}
+	if inline > 0 {
+		fileApps.Store(app.server, app)
+	}
 	hints := &mcp.ToolAnnotations{ReadOnlyHint: does == effectRead, IdempotentHint: cfg.idempotent}
 	if does != effectRead {
 		hints.DestructiveHint = new(does == effectDestructive)
 	}
-	if _, taken := app.functions.LoadOrStore(name, true); taken {
+	if _, taken := app.functions.LoadOrStore(name, int64(inline)); taken {
 		fail("duplicate function name %q", name)
 	}
 	app.server.AddTool(&mcp.Tool{
@@ -308,7 +318,11 @@ func offer[In, Out any](
 		InputSchema:  inSchema,
 		OutputSchema: outSchema,
 	}, handler(name, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		in, err := decodeAndValidate[In](validateRaw, req.Params.Arguments)
+		readable, unmarshalers := false, inputUnmarshalers
+		if inline > 0 {
+			unmarshalers = fileUnmarshalers(inputs, &readable)
+		}
+		in, err := decodeAndValidate[In](validateRaw, req.Params.Arguments, unmarshalers)
 		if err != nil {
 			return nil, err
 		}
@@ -324,9 +338,13 @@ func offer[In, Out any](
 				return asked, err
 			}
 		}
+		readable = true
 		out, err := run(context.WithValue(ctx, runningKey{}, running{name, does}), in)
 		if err != nil {
 			return nil, err
+		}
+		if returned, ok := any(out).(file.File); ok {
+			return embedFile(ctx, returned, cfg.contentFn)
 		}
 		return packSuccess(out, outputKind, validateOut, cfg.contentFn)
 	}))
@@ -359,11 +377,11 @@ func toLowerCamel(s string) string {
 	return string(runes)
 }
 
-func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json.RawMessage) (In, error) {
+func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json.RawMessage, unmarshalers *jsonv2.Unmarshalers) (In, error) {
 	var in In
 	err := validateRaw(raw)
 	if err == nil {
-		err = unmarshalInput(raw, &in)
+		err = unmarshalInput(raw, &in, unmarshalers)
 	}
 	if v, ok := any(&in).(Validator); ok && err == nil {
 		err = v.Validate()

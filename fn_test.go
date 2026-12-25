@@ -8,6 +8,7 @@ import (
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/holon-sh/sdk-go/ext/files"
 )
 
 type sample struct {
@@ -156,6 +157,30 @@ func TestInvalidFunctions(t *testing.T) {
 			Value int `json:"value"`
 		}
 		unexported struct{ _ string }
+		unsized    struct {
+			Report files.File `json:"report"`
+		}
+		sized struct {
+			Photo files.File `json:"photo" maxSize:"5"`
+		}
+		uncounted struct {
+			Photos []sized `json:"photos"`
+		}
+		uncountable struct {
+			ByName map[string]sized `json:"byName"`
+		}
+		oversized struct {
+			Photos []files.File `json:"photos" maxSize:"9007199254740991" maxItems:"2"`
+		}
+		sizedText struct {
+			Name string `json:"name" maxSize:"5"`
+		}
+		badAccept struct {
+			Report files.File `json:"report" accept:"image/*,*/*"`
+		}
+		badMaxSize struct {
+			Report files.File `json:"report" maxSize:"5MB"`
+		}
 	)
 	for _, tc := range []struct {
 		declare func(holon.Fn)
@@ -176,6 +201,16 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[inMap](), "byKey[*].s unsupported `format`"},
 		{reading[embedded](), "invalid `pattern`"},
 		{reading[unexported](), "no exported JSON fields"},
+		{reading[unsized](), "report is a file with no largest size"},
+		{reading[uncounted](), "photos holds files and has no largest length"},
+		{reading[uncountable](), "byName is a map of files"},
+		{reading[oversized](), "more than 9007199254740992 bytes of files"},
+		{reading[sizedText](), "only to a file or a slice of files"},
+		{reading[badAccept](), "invalid `accept`"},
+		{reading[badMaxSize](), "invalid `maxSize`"},
+		{func(fn holon.Fn) {
+			fn.Read("T.", func(context.Context, holon.NoInput) (struct{ Report files.File }, error) { panic("") }, holon.WithName("f"))
+		}, "whole result"},
 		{func(fn holon.Fn) {
 			fn.Read("T.", func(context.Context, int) (sample, error) { return sample{}, nil }, holon.WithName("f"))
 		}, "concrete struct"},

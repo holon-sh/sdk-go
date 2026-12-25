@@ -186,6 +186,7 @@ func NewApp(cfg AppConfig) (*App, error) {
 		hmacKey:       key,
 		confirmWithin: within,
 	}
+	srv.AddReceivingMiddleware(app.offerFiles)
 
 	app.Fn = Fn{app}
 

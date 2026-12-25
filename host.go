@@ -329,8 +329,6 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 }
 
 func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Handler {
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
-		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dir, file := path.Split(r.URL.Path)
 		switch {
@@ -352,7 +350,12 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 					delete(r.Header, name)
 				}
 			}
-			handler.ServeHTTP(w, r)
+			limit := int64(mcp.DefaultMaxRequestBodyBytes)
+			if app, ok := fileApps.Load(server); ok {
+				limit += (app.(*App).maxInlineBytes() + 2) / 3 * 4
+			}
+			mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
+				&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: limit}).ServeHTTP(w, r)
 		case site.files != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 			frontend(w, r, site)
 		default:
