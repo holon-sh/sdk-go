@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"io"
 	"io/fs"
@@ -37,12 +38,20 @@ const (
 
 // Principal is the signed-in person or service that made a request.
 type Principal struct {
-	Issuer   string                     `json:"issuer"`
-	Subject  string                     `json:"subject"`
-	ClientID string                     `json:"clientId"`
-	Scopes   []string                   `json:"scopes"`
-	Claims   map[string]json.RawMessage `json:"claims"`
-	Actor    json.RawMessage            `json:"actor,omitempty"`
+	// Issuer is the identity provider that vouches for the principal. Neither it nor Subject is empty in a request's
+	// Principal.
+	Issuer string `json:"issuer"`
+	// Subject is the principal's ID at Issuer. Another issuer may give the same ID to someone else, so compare both.
+	Subject string `json:"subject"`
+	// ClientID is the OAuth client the principal signed in through.
+	ClientID string `json:"clientId"`
+	// Scopes are the OAuth scopes the request was granted.
+	Scopes []string `json:"scopes"`
+	// Claims are further claims about the principal, such as email, as raw JSON by name.
+	Claims map[string]json.RawMessage `json:"claims"`
+	// Actor is the act claim of RFC 8693 §4.1 as a raw JSON object, which names the party acting for the principal. It
+	// is nil if there is none.
+	Actor json.RawMessage `json:"actor,omitempty"`
 }
 
 // Caller is the app of the same session that made a request. A lifecycle hook's job calls as its app.
@@ -51,12 +60,20 @@ type Caller struct {
 	Session string `json:"session"`
 }
 
+// Identifier returns a stable name for the caller, which a binding provider can give to what it provisions, such as a
+// database. The name is at most 63 lowercase letters, digits and underscores: app_<app> in production, and
+// dev_<app>_<session>_<hash>, with a long app or session cut short, in any other session. It returns an error if App or
+// Session is not a valid name, which those of a request's caller always are.
 func (c Caller) Identifier() (string, error) {
 	return protocol.BindingIdentifier(c.App, c.Session)
 }
 
+// Binding is what a binding provider's bind tool returns for the app that [RequireCaller] names: Env, the environment
+// variables to set for that app, and Egress, the network destinations to let it reach.
 type Binding = protocol.Binding
 
+// EgressDestination is a network destination in a [Binding]: Host, an exact DNS name or public IP address, and Ports,
+// the TCP ports to allow on it, of which there must be at least one.
 type EgressDestination = protocol.EgressDestination
 
 // RequestContext says who made a request. Principal is nil for one that is not signed in, and Caller for one that no app
@@ -75,7 +92,9 @@ type requestScope struct {
 	ended     atomic.Bool
 }
 
-// Context returns who made the request a function is running for.
+// Context returns who made the request a function is running for. It returns the zero [RequestContext] if ctx does not
+// belong to a request, or if the app does not run on the platform (see [App.Handler]). The result shares memory with
+// the request, so it must not be modified.
 func Context(ctx context.Context) RequestContext {
 	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
 		return scope.identity
@@ -83,6 +102,9 @@ func Context(ctx context.Context) RequestContext {
 	return RequestContext{}
 }
 
+// RequireCaller returns the app that made the request ctx belongs to. It is for the bind and unbind tools of a binding
+// provider, which the platform calls as the app being bound. If [Context] gives no Caller for ctx, it returns a
+// [ToolError] that says those tools need one.
 func RequireCaller(ctx context.Context) (Caller, error) {
 	caller := Context(ctx).Caller
 	if caller == nil {
@@ -112,7 +134,7 @@ func admit(r *http.Request) (*requestScope, bool) {
 			ClientID string                     `json:"client_id"`
 			Scope    string                     `json:"scope"`
 			Claims   map[string]json.RawMessage `json:"claims"`
-			Actor    map[string]json.RawMessage `json:"act"`
+			Actor    jsontext.Value             `json:"act"`
 		} `json:"principal"`
 	}
 	scope := &requestScope{}
@@ -146,8 +168,12 @@ func admit(r *http.Request) (*requestScope, bool) {
 			Issuer: p.Issuer, Subject: p.Subject, ClientID: p.ClientID, Claims: p.Claims,
 			Scopes: strings.FieldsFunc(p.Scope, func(char rune) bool { return char == ' ' }),
 		}
-		if p.Actor != nil {
-			scope.identity.Principal.Actor, _ = json.Marshal(p.Actor)
+		switch p.Actor.Kind() {
+		case jsontext.KindBeginObject:
+			scope.identity.Principal.Actor = p.Actor
+		case jsontext.KindInvalid, jsontext.KindNull: // An absent claim has no kind.
+		default:
+			return nil, false
 		}
 	}
 	return scope, true
@@ -158,6 +184,7 @@ type Option func(*options)
 
 type options struct{ frontend frontendConfig }
 
+// FrontendOption configures how a frontend's files are served, by [WithFrontend] or [AppConfig.FrontendOptions].
 type FrontendOption func(*frontendConfig)
 
 type frontendConfig struct {
@@ -265,6 +292,10 @@ func WithFrontend(dir string, opts ...FrontendOption) Option {
 
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
 // the process receives SIGTERM, after which subscriptions end and other requests in flight finish.
+//
+// Those requests have 5 seconds to finish before their connections are closed. After SIGTERM, Serve returns nil if they
+// finish in time and [context.DeadlineExceeded] if they do not. When ctx ends, it returns ctx.Err() either way. It
+// returns a failure to listen or serve as it is.
 func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	var o options
 	for _, opt := range opts {
@@ -289,6 +320,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 			if method == "subscriptions/listen" && ctx.Value(http.ServerContextKey) == app {
 				var end context.CancelFunc
 				ctx, end = context.WithCancel(ctx)
+				defer end()
 				defer context.AfterFunc(terminated, end)()
 			}
 			return next(ctx, method, req)

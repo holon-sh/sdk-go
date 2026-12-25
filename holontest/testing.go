@@ -1,3 +1,8 @@
+// Package holontest calls the functions of a [holon.App] in tests, over HTTP and with the headers the Holon platform
+// sends, so a test sees a function's schema, validation, confirmation and errors as a caller does.
+//
+// [New] serves the app in memory, as the platform would, until the test ends. [Call] and [CallConfirmed] call one of
+// its functions.
 package holontest
 
 import (
@@ -32,7 +37,9 @@ func WithPrincipal(principal holon.Principal) Option {
 	return func(c *Client) { c.principal = principal }
 }
 
-// FromCaller configures the X-Holon-Caller session and app headers.
+// FromCaller makes calls as app in session, or as no app when both are empty. The session comes first, as it does in
+// the X-Holon-Caller header that carries the two: FromCaller("production", "orders"). A pair the platform could not
+// send, such as an app without a session, fails the call.
 func FromCaller(session, app string) Option {
 	return func(c *Client) { c.callerSession, c.callerApp = session, app }
 }
@@ -79,6 +86,9 @@ func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		payload, err := json.Marshal(map[string]any{"principal": principal})
 		if err != nil {
+			if r.Body != nil {
+				r.Body.Close()
+			}
 			return nil, err
 		}
 		body := base64.RawURLEncoding.EncodeToString(payload)
@@ -110,8 +120,8 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 	})
 }
 
-// Call invokes a typed Holon function and decodes its typed output. A tool error is returned as a *holon.ToolError. A
-// function that asks its caller first does nothing; use CallConfirmed.
+// Call invokes a typed Holon function and decodes its typed output. A tool error is returned as a *holon.ToolError. If
+// the function asks its caller first, Call returns an error and the function does not run; use [CallConfirmed].
 func Call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In) (Out, error) {
 	return callInternal[In, Out](ctx, c, tool.Name(), in, nil)
 }

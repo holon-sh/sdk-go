@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -56,7 +57,7 @@ var (
 // NoInput represents an empty input object (`additionalProperties: false`) for zero-argument functions.
 type NoInput struct{}
 
-// NoOutput represents a function that returns no structured output (`output: "void"`).
+// NoOutput is the output type of a function that returns nothing (`output: "void"`).
 type NoOutput struct{}
 
 // Validator may be implemented by an input struct (value or pointer receiver) for cross-field validation. Callers see
@@ -68,6 +69,7 @@ type Validator interface {
 // ToolError is the only error of a function whose message and optional Data are returned to callers.
 // All other errors and panics are redacted behind a logged correlation UUID.
 type ToolError struct {
+	// Message tells callers what went wrong.
 	Message string
 	// Data is returned to callers with the message.
 	Data any
@@ -78,23 +80,40 @@ type ToolError struct {
 func (e *ToolError) Error() string { return e.Message }
 func (e *ToolError) Unwrap() error { return e.Cause }
 
-// AppConfig configures a Holon application constructed by NewApp. Omitted Name, Version, Description, Title, and
-// WebsiteURL are filled from server.json.
+// AppConfig configures an app made by [NewApp]. Omitted Name, Version, Description, Title, and WebsiteURL are filled
+// from server.json: the one in the working directory, or else the nearest one in or above the directory of the source
+// file that calls NewApp, within its module. An app built with -trimpath, or run without its source, finds only the
+// first.
 type AppConfig struct {
-	Name            string
-	Version         string
-	Description     string
-	Title           string
-	WebsiteURL      string
-	Instructions    string
-	Page            fs.FS
-	PageDir         string
+	// Name identifies the app in the form namespace/name, such as com.example/orders, in at most 200 bytes.
+	Name string
+	// Version is the app's version. It must not be blank.
+	Version string
+	// Description says what the app does, in 1 to 100 characters. It must not be blank.
+	Description string
+	// Title is an optional display name for the app.
+	Title string
+	// WebsiteURL is an optional link to the app's website.
+	WebsiteURL string
+	// Instructions optionally tell the clients that connect how to use the app.
+	Instructions string
+	// Page holds the app's built page, typically an embedded build directory. Its mcp/index.html, or else index.html,
+	// is the MCP App view ui://page, and its web directory, or else its root, answers GET and HEAD requests outside the
+	// MCP endpoint. If it has no mcp/index.html, index.html or web directory but its dist directory has one, dist is
+	// used in its place. Set at most one of Page and PageDir.
+	Page fs.FS
+	// PageDir is a directory laid out as Page is, except that a dist directory in it is not used in its place. It is
+	// read at each request, so it can be built after the app starts. A relative path is resolved against the working
+	// directory.
+	PageDir string
+	// FrontendOptions configure how the page's files are served, such as [WithFallback].
 	FrontendOptions []FrontendOption
 	// ConfirmWithin is how long the answer to a confirmation counts, however often it is sent. It is 5 minutes if unset.
 	ConfirmWithin time.Duration
 }
 
-// App wraps an *mcp.Server with typed Holon functions, optional UI page serving, and confirmation sealing.
+// App wraps an *mcp.Server with typed Holon functions, optional UI page serving, and confirmation sealing. Make one
+// with [NewApp] or [MustNewApp]; the zero value is not usable.
 type App struct {
 	// Fn declares the functions the app offers.
 	Fn            Fn
@@ -294,11 +313,17 @@ func listenOnly(next mcp.MethodHandler) mcp.MethodHandler {
 func (a *App) Server() *mcp.Server { return a.server }
 
 // Handler returns the HTTP handler serving /mcp, /mcp/<app>, and any configured page assets.
+//
+// With platform set, it takes who made a request from the X-Holon-Context and X-Holon-Caller headers without verifying
+// them. Set it only in a test, or where every request arrives through Holon's waypoint, which replaces any X-Holon-*
+// header a client sent. [Serve] assumes that when HOLON_PLATFORM is 1. Without platform the headers are ignored and
+// [Context] returns the zero [RequestContext].
 func (a *App) Handler(platform bool) http.Handler {
 	return newHandler(a.server, platform, a.frontend)
 }
 
-// Serve serves the application over HTTP until ctx ends or SIGTERM is received.
+// Serve serves the app, with any page it has, as the package's [Serve] does: on HOST and PORT, until ctx ends or the
+// process receives SIGTERM.
 func (a *App) Serve(ctx context.Context) error {
 	return Serve(ctx, a.server, func(o *options) { o.frontend = a.frontend })
 }
@@ -334,7 +359,7 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				result, err = failure(ctx, tool, fmt.Errorf("panic: %v", r)), nil
+				result, err = failure(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack())), nil
 			}
 		}()
 		if len(req.Params.Arguments) == 0 {
