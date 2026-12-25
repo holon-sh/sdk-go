@@ -104,12 +104,20 @@ func TestListedFileFunctions(t *testing.T) {
 	app.Fn.Read("File a report.", fileReport)
 	app.Fn.Read("Export orders.", exportOrders)
 	app.Fn.Read("Scan pages.", func(context.Context, scan) (string, error) { return "", nil }, holon.WithName("scan"))
+	app.Fn.Write("Add a note.", func(holon.WriteContext, struct {
+		Text   string       `json:"text"`
+		Order  string       `json:"order,omitempty"`
+		Label  files.File   `json:"label,omitzero" maxSize:"4"`
+		Photos []files.File `json:"photos,omitempty" maxSize:"4" maxItems:"2"`
+	}) (filed, error) {
+		return filed{}, nil
+	}, holon.WithName("note"), holon.WithTitle("Note"))
 	session := connect(t, holontest.New(t, app))
 	if got, _ := json.Marshal(session.InitializeResult().Capabilities.Extensions[extension]); string(got) != `{"maxInlineBytes":4500000}` {
 		t.Errorf("settings = %s", got)
 	}
 	listed, err := session.ListTools(t.Context(), nil)
-	if err != nil || len(listed.Tools) != 3 {
+	if err != nil || len(listed.Tools) != 4 {
 		t.Fatalf("tools = %+v, %v", listed, err)
 	}
 	const shape = `"properties":{"data":{"type":"string"},"digest":{"type":"object","properties":{"algorithm":{"const":"sha-256"},"value":{"type":"string"}},"required":["algorithm","value"]},` +
@@ -126,11 +134,27 @@ func TestListedFileFunctions(t *testing.T) {
 	if exports := listed.Tools[0]; exports.OutputSchema != nil || exports.Meta["sh.holon/fn"].(map[string]any)["output"] != "file" {
 		t.Errorf("a function that returns a file = %+v", exports)
 	}
+	note := *listed.Tools[2]
+	note.InputSchema = map[string]any{
+		"type": "object", "additionalProperties": false, "required": []any{"text"},
+		"properties": map[string]any{"text": map[string]any{"type": "string"}, "order": map[string]any{"type": "string"}},
+	}
 	revised := map[string]any{"extensions": map[string]any{extension: map[string]any{"revision": "2"}}}
-	for _, meta := range []mcp.Meta{undeclared, {mcp.MetaKeyClientCapabilities: revised}} {
-		listed, err = session.ListTools(t.Context(), &mcp.ListToolsParams{Meta: meta})
-		if err != nil || len(listed.Tools) != 1 || listed.Tools[0].Name != "exportOrders" {
-			t.Errorf("tools for %v = %+v, %v", meta, listed, err)
+	for _, tc := range []struct {
+		meta mcp.Meta
+		want []*mcp.Tool
+	}{
+		{undeclared, []*mcp.Tool{listed.Tools[0], &note}},
+		{mcp.Meta{mcp.MetaKeyClientCapabilities: revised}, []*mcp.Tool{listed.Tools[0], &note}},
+		{nil, listed.Tools},
+	} {
+		again, err := session.ListTools(t.Context(), &mcp.ListToolsParams{Meta: tc.meta})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(again.Tools, tc.want) {
+			got, _ := json.Marshal(again.Tools)
+			t.Errorf("tools for %v = %s", tc.meta, got)
 		}
 	}
 }
