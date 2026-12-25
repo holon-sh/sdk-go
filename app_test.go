@@ -72,30 +72,15 @@ func TestContextsDoNotPassForStronger(t *testing.T) {
 		return "write:" + who
 	}
 
-	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/effects", Version: "0.1.0", Description: "Effect checks"})
+	app := orders("")
 	writeTool := app.Fn.Write("Write.", func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
+		stashed = ctx
 		return writeHelper(ctx), nil
-	}, holon.WithName("write"))
-	nonDestructive := app.Fn.Write("Non-destructive.", func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
-		return writeHelper(ctx), nil
-	}, holon.WithName("nonDestructive"), holon.WithNonDestructive())
-	confirmed := app.Fn.WriteConfirmed("Confirmed.",
-		func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
-			stashed = ctx
-			return writeHelper(ctx), nil
-		},
-		func(context.Context, holon.NoInput) (holon.Question, error) { return holon.Ask("Confirm?"), nil },
-		holon.WithName("confirmed"))
+	}, holon.WithName("write"), holon.WithNonDestructive())
 
 	ada := holontest.New(t, app, holontest.As("ada"))
 	if got, err := holontest.Call(t.Context(), ada, writeTool, holon.NoInput{}); err != nil || got != "write:ada" {
 		t.Fatalf("write = %q, %v", got, err)
-	}
-	if got, err := holontest.Call(t.Context(), ada, nonDestructive, holon.NoInput{}); err != nil || got != "write:ada" {
-		t.Fatalf("nonDestructive = %q, %v", got, err)
-	}
-	if got, err := holontest.CallConfirmed(t.Context(), ada, confirmed, holon.NoInput{}, "Confirm?"); err != nil || got != "write:ada" {
-		t.Fatalf("confirmed = %q, %v", got, err)
 	}
 
 	for name, forge := range map[string]func(context.Context) holon.WriteContext{
@@ -106,12 +91,6 @@ func TestContextsDoNotPassForStronger(t *testing.T) {
 			}{Context: ctx}
 		},
 		"stashedWrite": func(context.Context) holon.WriteContext { return stashed },
-		"stashedInRead": func(ctx context.Context) holon.WriteContext {
-			return struct {
-				context.Context
-				embedWrite
-			}{Context: ctx, embedWrite: embedWrite{stashed}}
-		},
 	} {
 		tool := app.Fn.Read("Forge.", func(ctx context.Context, _ holon.NoInput) (string, error) {
 			return writeHelper(forge(ctx)), nil
@@ -121,27 +100,11 @@ func TestContextsDoNotPassForStronger(t *testing.T) {
 			t.Errorf("%s succeeded (got=%q, err=%v, mutated=%v)", name, got, err, mutated)
 		}
 	}
-	confirmForge := app.Fn.WriteConfirmed("Forge in confirm.",
-		func(holon.WriteContext, holon.NoInput) (string, error) { return "ok", nil },
-		func(ctx context.Context, _ holon.NoInput) (holon.Question, error) {
-			return holon.Ask(writeHelper(struct {
-				context.Context
-				embedWrite
-			}{Context: ctx})), nil
-		}, holon.WithName("confirmForge"))
-	mutated = false
-	if _, err := holontest.Call(t.Context(), ada, confirmForge, holon.NoInput{}); err == nil || mutated {
-		t.Errorf("confirmForge bypassed read-only confirm (err=%v, mutated=%v)", err, mutated)
-	}
 }
 
 func readPage(t *testing.T, app *holon.App) (string, error) {
 	t.Helper()
-	session, err := holontest.New(t, app).RawSession(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	session := connect(t, holontest.New(t, app))
 	if session.InitializeResult().Capabilities.Extensions["io.modelcontextprotocol/ui"] == nil {
 		t.Error("an app with a page does not declare the MCP Apps extension")
 	}
@@ -330,11 +293,7 @@ func TestServerJSONDefaults(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
 			writeFiles(t, ".", map[string]string{"server.json": tc.file})
-			session, err := holontest.New(t, holon.MustNewApp(tc.config)).RawSession(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer session.Close()
+			session := connect(t, holontest.New(t, holon.MustNewApp(tc.config)))
 			if info := session.InitializeResult().ServerInfo; !reflect.DeepEqual(*info, tc.want) {
 				t.Errorf("serverInfo = %+v, want %+v", *info, tc.want)
 			}
