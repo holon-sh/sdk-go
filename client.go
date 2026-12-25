@@ -51,8 +51,7 @@ func WithTransport(wrap func(http.RoundTripper) http.RoundTripper) ConnectOption
 }
 
 // WithElicitation answers with handler the questions a dependency's tools ask during a call, such as a confirmation.
-// Without it the session does not offer elicitation, and a call to a tool that asks returns the question, in a result
-// whose NeedsInput method reports true.
+// Without it a call to a tool that asks returns the question, in a result whose NeedsInput method reports true.
 func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) ConnectOption {
 	return func(c *connecting) { c.elicit = handler }
 }
@@ -78,15 +77,12 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		opt(&options)
 	}
 	httpClient := &http.Client{Transport: options.http, CheckRedirect: noRedirect}
-	caps := &mcp.ClientCapabilities{}
-	if options.elicit != nil {
-		caps.Elicitation = &mcp.ElicitationCapabilities{
+	clientOpts := &mcp.ClientOptions{
+		// Declared without a handler too, because a tool may refuse to ask a client that does not declare it.
+		Capabilities: &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{
 			Form: &mcp.FormElicitationCapabilities{},
 			URL:  &mcp.URLElicitationCapabilities{},
-		}
-	}
-	clientOpts := &mcp.ClientOptions{
-		Capabilities:       caps,
+		}},
 		ElicitationHandler: options.elicit,
 		MultiRoundTrip:     &mcp.MultiRoundTripOptions{Disabled: options.elicit == nil},
 	}
@@ -139,6 +135,7 @@ func effectOf(hints *mcp.ToolAnnotations) effect {
 }
 
 func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool string) error {
+	verifyWrite(ctx)
 	caller := runningIn(ctx)
 	if does, listed := p.effect(tool); caller.effect == effectDestructive || listed && does <= caller.effect {
 		return nil
@@ -229,6 +226,7 @@ type ActAsOption func(*acting)
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
 func ActAs(ctx context.Context, subject string, opts ...ActAsOption) context.Context {
+	verifyWrite(ctx)
 	a := &acting{subject: strings.TrimSpace(subject)}
 	for _, opt := range opts {
 		opt(a)
@@ -246,6 +244,7 @@ func WithActor(app string) ActAsOption {
 
 // AsApp returns a context in which calls to other apps are made as this app alone, carrying no person.
 func AsApp(ctx context.Context) context.Context {
+	verifyWrite(ctx)
 	return context.WithValue(ctx, actingKey{}, &acting{asApp: true})
 }
 

@@ -23,8 +23,22 @@ import (
 )
 
 var (
-	misspelledTags = []string{"minimum", "maximum", "minlength", "maxlength", "regex", "regexp", "minitems", "maxitems"}
-	validFormats   = []string{
+	supportedConstraintTags   = []string{"min", "max", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems", "enum"}
+	unsupportedConstraintTags = map[string]bool{
+		"minimum":          true,
+		"maximum":          true,
+		"exclusiveminimum": true,
+		"exclusivemaximum": true,
+		"multipleof":       true,
+		"regex":            true,
+		"regexp":           true,
+		"uniqueitems":      true,
+		"minproperties":    true,
+		"maxproperties":    true,
+		"default":          true,
+		"const":            true,
+	}
+	validFormats = []string{
 		"date-time", "date", "time", "duration", "email",
 		"hostname", "ipv4", "ipv6", "uri", "uri-reference", "uuid",
 	}
@@ -41,7 +55,7 @@ func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, err
 	where := toolName + " input"
 	var schema any = noInputSchemaJSON
 	if reflect.TypeFor[In]() != reflect.TypeFor[NoInput]() {
-		derived, err := buildStructSchema[In](where)
+		derived, err := buildStructSchema[In](where, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -65,41 +79,69 @@ func outputSchema[Out any](toolName string) (kind string, schema any, err error)
 	case reflect.TypeFor[string]():
 		return "text", nil, nil
 	}
-	derived, err := buildStructSchema[Out](toolName + " output")
-	return "object", derived, err
+	derived, err := buildSchema[Out](toolName+" output", true)
+	if err != nil {
+		return "", nil, err
+	}
+	if derived.Type == "object" {
+		return "object", derived, nil
+	}
+	return "value", &jsonschema.Schema{
+		Type:                 "object",
+		Properties:           map[string]*jsonschema.Schema{"result": derived},
+		Required:             []string{"result"},
+		AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
+	}, nil
 }
 
-func buildStructSchema[T any](where string) (*jsonschema.Schema, error) {
+func buildStructSchema[T any](where string, nonNullSlices bool) (*jsonschema.Schema, error) {
 	rt := reflect.TypeFor[T]()
 	if rt.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
 	}
-	schema, err := jsonschema.For[T](defaultForOptions)
+	schema, err := buildSchema[T](where, nonNullSlices)
 	if err != nil {
-		return nil, fmt.Errorf("holon: %s schema error: %w", where, err)
-	}
-	if len(schema.Properties) == 0 {
-		return nil, fmt.Errorf("holon: %s struct %v has no exported JSON fields; use holon.NoInput or holon.NoOutput for empty shapes", where, rt)
-	}
-	if err := enrichType(rt, schema, where); err != nil {
 		return nil, err
+	}
+	if schema.Type != "object" {
+		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
 	}
 	return schema, nil
 }
 
-func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error {
+func buildSchema[T any](where string, nonNullSlices bool) (*jsonschema.Schema, error) {
+	rt := reflect.TypeFor[T]()
+	schema, err := jsonschema.For[T](defaultForOptions)
+	if err != nil {
+		return nil, fmt.Errorf("holon: %s schema error: %w", where, err)
+	}
+	if err := enrichType(rt, schema, where, nonNullSlices); err != nil {
+		return nil, err
+	}
+	elem := rt
+	for elem.Kind() == reflect.Pointer {
+		elem = elem.Elem()
+	}
+	if elem.Kind() == reflect.Struct && (schema.Type == "object" || slices.Contains(schema.Types, "object")) && len(schema.Properties) == 0 {
+		return nil, fmt.Errorf("holon: %s struct %v has no exported JSON fields; use holon.NoInput or holon.NoOutput for empty shapes", where, rt)
+	}
+	return schema, nil
+}
+
+func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, nonNullSlices bool) error {
+	pointer := rt.Kind() == reflect.Pointer
 	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()
 	}
 	switch {
 	case defaultForOptions.TypeSchemas[rt] != nil:
-		if schema != nil && slices.Equal(schema.Types, []string{"null"}) {
+		if slices.Equal(schema.Types, []string{"null"}) {
 			schema.Types = nil
 		}
 		return nil
 	case isText(rt):
 		text := jsonschema.Schema{Type: "string", Description: schema.Description}
-		if schema.Type == "" {
+		if pointer || !nonNullSlices && schema.Type == "" {
 			text.Type, text.Types = "", []string{"null", "string"}
 		}
 		*schema = text
@@ -124,9 +166,12 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 		if rt.Key().Kind() != reflect.String {
 			return fmt.Errorf("holon: %s uses map key type %v; use string keys", where, rt.Key())
 		}
-		return enrichType(rt.Elem(), schema.AdditionalProperties, where+"[*]")
+		return enrichType(rt.Elem(), schema.AdditionalProperties, where+"[*]", nonNullSlices)
 	case reflect.Slice, reflect.Array:
-		return enrichType(rt.Elem(), schema.Items, where+"[]")
+		if nonNullSlices && !pointer && rt.Kind() == reflect.Slice {
+			schema.Type, schema.Types = "array", nil
+		}
+		return enrichType(rt.Elem(), schema.Items, where+"[]", nonNullSlices)
 	case reflect.Struct:
 		for _, sf := range reflect.VisibleFields(rt) {
 			name, opts, _ := strings.Cut(sf.Tag.Get("json"), ",")
@@ -138,7 +183,7 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string) error 
 			if slices.Contains(strings.Split(opts, ","), "string") {
 				return fmt.Errorf("holon: %s.%s uses json \",string\" tag, which is unsupported", where, name)
 			}
-			if err := enrichType(sf.Type, prop, where+"."+name); err != nil {
+			if err := enrichType(sf.Type, prop, where+"."+name, nonNullSlices); err != nil {
 				return err
 			}
 			if err := applyFieldTags(sf, prop, where+"."+name); err != nil {
@@ -157,9 +202,9 @@ func isText(rt reflect.Type) bool {
 }
 
 func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where string) error {
-	for _, bad := range misspelledTags {
-		if _, ok := sf.Tag.Lookup(bad); ok {
-			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: min, max, minLength, maxLength, pattern, format, minItems, maxItems)", where, bad)
+	for _, key := range structTagKeys(sf.Tag) {
+		if isUnsupportedConstraintTag(key) {
+			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: %s)", where, key, strings.Join(supportedConstraintTags, ", "))
 		}
 	}
 	ft := sf.Type
@@ -167,10 +212,11 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 		ft = ft.Elem()
 	}
 	isStr := isText(ft) || ft == reflect.TypeFor[time.Time]()
-	isNum := !isStr && ((ft.Kind() >= reflect.Int && ft.Kind() <= reflect.Uint64) || ft.Kind() == reflect.Float32 || ft.Kind() == reflect.Float64)
+	isInt := !isStr && ft.Kind() >= reflect.Int && ft.Kind() <= reflect.Uint64
+	isNum := isInt || !isStr && (ft.Kind() == reflect.Float32 || ft.Kind() == reflect.Float64)
 	isSlice := !isStr && (ft.Kind() == reflect.Slice || ft.Kind() == reflect.Array) && ft != reflect.TypeFor[json.RawMessage]()
 
-	if n, ok, err := parseFloatTag(sf, "min", where, isNum); err != nil {
+	if n, ok, err := parseFloatTag(sf, "min", where, isNum, isInt); err != nil {
 		return err
 	} else if ok {
 		if prop.Minimum != nil && n < *prop.Minimum {
@@ -178,7 +224,7 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 		}
 		prop.Minimum = &n
 	}
-	if n, ok, err := parseFloatTag(sf, "max", where, isNum); err != nil {
+	if n, ok, err := parseFloatTag(sf, "max", where, isNum, isInt); err != nil {
 		return err
 	} else if ok {
 		if prop.Maximum != nil && n > *prop.Maximum {
@@ -221,10 +267,15 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 		}
 		prop.Format = v
 	}
+	if err := applyEnumTag(sf, ft, prop, where); err != nil {
+		return err
+	}
 	return nil
 }
 
-func parseFloatTag(sf reflect.StructField, key, where string, allowed bool) (float64, bool, error) {
+const maxExactJSONInt = 1 << 53
+
+func parseFloatTag(sf reflect.StructField, key, where string, allowed, isInt bool) (float64, bool, error) {
 	v, ok := sf.Tag.Lookup(key)
 	if !ok {
 		return 0, false, nil
@@ -236,7 +287,25 @@ func parseFloatTag(sf reflect.StructField, key, where string, allowed bool) (flo
 	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
 		return 0, false, fmt.Errorf("holon: %s invalid `%s` %q", where, key, v)
 	}
+	if isInt && !withinExactIntRange(v, n) {
+		return 0, false, fmt.Errorf("holon: %s `%s` %q exceeds exact integer range [-%d, %d]", where, key, v, maxExactJSONInt, maxExactJSONInt)
+	}
 	return n, true, nil
+}
+
+func withinExactIntRange(raw string, parsed float64) bool {
+	abs := math.Abs(parsed)
+	if abs < maxExactJSONInt {
+		return true
+	}
+	if abs > maxExactJSONInt {
+		return false
+	}
+	r, ok := new(big.Rat).SetString(raw)
+	if !ok {
+		return false
+	}
+	return r.Cmp(big.NewRat(-maxExactJSONInt, 1)) >= 0 && r.Cmp(big.NewRat(maxExactJSONInt, 1)) <= 0
 }
 
 func applyIntBounds(sf reflect.StructField, minKey, maxKey, kind, where string, allowed bool, minDst, maxDst **int) error {
@@ -284,6 +353,101 @@ func compileStrictValidator(schemaJSON []byte, uri string) (func(json.RawMessage
 		}
 		return compiled.Validate(val)
 	}, nil
+}
+
+func applyEnumTag(sf reflect.StructField, ft reflect.Type, prop *jsonschema.Schema, where string) error {
+	v, ok := sf.Tag.Lookup("enum")
+	if !ok {
+		return nil
+	}
+	isString := ft.Kind() == reflect.String && ft != reflect.TypeFor[json.Number]()
+	isInt := !isText(ft) && ft.Kind() >= reflect.Int && ft.Kind() <= reflect.Uint64
+	if !isString && !isInt {
+		return fmt.Errorf("holon: %s tag `enum` applies only to strings and integers", where)
+	}
+	if v == "" {
+		return fmt.Errorf("holon: %s empty `enum`", where)
+	}
+	parts := strings.Split(v, ",")
+	values := make([]any, 0, len(parts))
+	seen := make(map[any]bool, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			return fmt.Errorf("holon: %s empty value in `enum` %q", where, v)
+		}
+		var val any
+		switch {
+		case isString:
+			val = part
+		case ft.Kind() <= reflect.Int64:
+			n, err := strconv.ParseInt(part, 10, ft.Bits())
+			if err != nil {
+				return fmt.Errorf("holon: %s invalid `enum` value %q", where, part)
+			}
+			val = n
+		default:
+			n, err := strconv.ParseUint(part, 10, ft.Bits())
+			if err != nil {
+				return fmt.Errorf("holon: %s invalid `enum` value %q", where, part)
+			}
+			val = n
+		}
+		if seen[val] {
+			return fmt.Errorf("holon: %s duplicate `enum` value %q", where, part)
+		}
+		seen[val] = true
+		values = append(values, val)
+	}
+	prop.Enum = values
+	return nil
+}
+
+func isUnsupportedConstraintTag(key string) bool {
+	if slices.Contains(supportedConstraintTags, key) {
+		return false
+	}
+	if unsupportedConstraintTags[strings.ToLower(key)] {
+		return true
+	}
+	return slices.ContainsFunc(supportedConstraintTags, func(s string) bool {
+		return strings.EqualFold(s, key)
+	})
+}
+
+func structTagKeys(tag reflect.StructTag) []string {
+	var keys []string
+	for tag != "" {
+		i := 0
+		for i < len(tag) && tag[i] == ' ' {
+			i++
+		}
+		tag = tag[i:]
+		if tag == "" {
+			break
+		}
+		i = 0
+		for i < len(tag) && tag[i] > ' ' && tag[i] != ':' && tag[i] != '"' && tag[i] != 0x7f {
+			i++
+		}
+		if i == 0 || i+1 >= len(tag) || tag[i] != ':' || tag[i+1] != '"' {
+			break
+		}
+		name := string(tag[:i])
+		tag = tag[i+1:]
+		i = 1
+		for i < len(tag) && tag[i] != '"' {
+			if tag[i] == '\\' {
+				i++
+			}
+			i++
+		}
+		if i >= len(tag) {
+			break
+		}
+		keys = append(keys, name)
+		tag = tag[i+1:]
+	}
+	return keys
 }
 
 var (

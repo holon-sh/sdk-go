@@ -82,7 +82,7 @@ func TestListedTools(t *testing.T) {
 	app.Fn.Write("Touch.", touch, holon.WithNonDestructive())
 	app.Fn.WriteConfirmed("Send.", save, ask, holon.WithName("send"), holon.WithNonDestructive())
 	app.Fn.WriteConfirmed("Remove.", save, ask, holon.WithName("remove"))
-	app.Fn.Write("Purge.", func(_ holon.WriteContext, in order) (order, error) { return in, nil }, holon.WithName("purge"))
+	app.Fn.Write("Purge.", func(_ holon.WriteContext, in order) (order, error) { return in, nil }, holon.WithName("purge"), holon.WithIdempotent())
 	client := holontest.New(t, app)
 	session, err := client.RawSession(t.Context())
 	if err != nil {
@@ -117,6 +117,9 @@ func TestListedTools(t *testing.T) {
 		if schema, _ := json.Marshal(tool.InputSchema); tool.Name == "touch" && string(schema) != `{"additionalProperties":false,"properties":{},"type":"object"}` {
 			t.Errorf("input schema without arguments = %s", schema)
 		}
+		if schema, _ := json.Marshal(tool.OutputSchema); tool.Name == "show" && string(schema) != `{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}` {
+			t.Errorf("output schema = %s", schema)
+		}
 	}
 	want := map[string]described{
 		"show":   {"Show order", "reads, output schema", `{"example.com/x":"y","sh.holon/fn":{"confirm":false,"effect":"read","output":"object"},"ui":{"resourceUri":"ui://page","visibility":["app"]}}`},
@@ -125,7 +128,7 @@ func TestListedTools(t *testing.T) {
 		"touch":  {"", "", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"void"}}`},
 		"send":   {"", "output schema", `{"sh.holon/fn":{"confirm":true,"effect":"write","output":"object"}}`},
 		"remove": {"", "destroys, output schema", `{"sh.holon/fn":{"confirm":true,"effect":"destructive","output":"object"}}`},
-		"purge":  {"", "destroys, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"destructive","output":"object"}}`},
+		"purge":  {"", "destroys, idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"destructive","output":"object"}}`},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("listed tools =\n%v, want\n%v", got, want)
@@ -156,6 +159,9 @@ func TestCallsCarryIdentity(t *testing.T) {
 		if err := errors.Join(err, json.Unmarshal([]byte(text), &got)); err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s = %s, %v", name, text, err)
 		}
+	}
+	if text, err := holontest.Call(t.Context(), ada.With(holontest.FromCaller("", "web")), whoami, holon.NoInput{}); err == nil {
+		t.Errorf("an app without a session called as %s", text)
 	}
 }
 
@@ -190,6 +196,237 @@ func TestResults(t *testing.T) {
 		if strings.Replace(string(got), `,"structuredContent":null`, "", 1) != want {
 			t.Errorf("%s = %s, want %s", tool, got, want)
 		}
+	}
+}
+
+func TestNilSlicesInResults(t *testing.T) {
+	type bundle struct {
+		Items    []string            `json:"items"`
+		Omit     []string            `json:"omit,omitempty"`
+		OptItems *[]string           `json:"optItems"`
+		Nested   [][]string          `json:"nested"`
+		ByKey    map[string][]string `json:"byKey"`
+		Photo    []byte              `json:"photo"`
+		OptPhoto *[]byte             `json:"optPhoto"`
+		Raw      json.RawMessage     `json:"raw"`
+	}
+	type sliceInput struct {
+		Items []string `json:"items"`
+		Photo []byte   `json:"photo"`
+	}
+	app := newApp()
+	acceptNil := app.Fn.Read("Accept.", func(_ context.Context, in sliceInput) (bundle, error) { return bundle{}, nil }, holon.WithName("accept"))
+	nested := app.Fn.Read("Nested.", func(context.Context, holon.NoInput) (bundle, error) {
+		return bundle{Nested: [][]string{nil}, ByKey: map[string][]string{"a": nil}}, nil
+	}, holon.WithName("nested"))
+	client := holontest.New(t, app)
+
+	// Zero-value Go structs marshal nil slices as null, so inputs without minItems still accept them.
+	if _, err := holontest.Call(t.Context(), client, acceptNil, sliceInput{}); err != nil {
+		t.Fatalf("zero-value input failed: %v", err)
+	}
+
+	result := raw(t, client, &mcp.CallToolParams{Name: "accept", Arguments: sliceInput{}})
+	got, _ := json.Marshal(result.StructuredContent)
+	const want = `{"byKey":{},"items":[],"nested":[],"optItems":null,"optPhoto":null,"photo":"","raw":null}`
+	if string(got) != want {
+		t.Errorf("structuredContent = %s, want %s", got, want)
+	}
+
+	nestedRes := raw(t, client, &mcp.CallToolParams{Name: nested.Name()})
+	gotNested, _ := json.Marshal(nestedRes.StructuredContent)
+	const wantNested = `{"byKey":{"a":[]},"items":[],"nested":[[]],"optItems":null,"optPhoto":null,"photo":"","raw":null}`
+	if string(gotNested) != wantNested {
+		t.Errorf("nested structuredContent = %s, want %s", gotNested, wantNested)
+	}
+
+	session, err := client.RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	listed, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawOut []byte
+	for _, tool := range listed.Tools {
+		if tool.Name == "accept" {
+			rawOut, _ = json.Marshal(tool.OutputSchema)
+		}
+	}
+	var outSchema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal(rawOut, &outSchema); err != nil {
+		t.Fatal(err)
+	}
+	if string(outSchema.Properties["raw"]) != "true" {
+		t.Errorf("output schema raw = %s, want true", outSchema.Properties["raw"])
+	}
+	type propSchema struct {
+		Type                 any         `json:"type"`
+		Items                *propSchema `json:"items"`
+		AdditionalProperties *propSchema `json:"additionalProperties"`
+	}
+	propOf := func(field string) propSchema {
+		t.Helper()
+		var p propSchema
+		if err := json.Unmarshal(outSchema.Properties[field], &p); err != nil {
+			t.Fatalf("%s (%s): %v", field, outSchema.Properties[field], err)
+		}
+		return p
+	}
+	for field, wantType := range map[string]any{
+		"items":    "array",
+		"omit":     "array",
+		"optItems": []any{"null", "array"},
+		"nested":   "array",
+		"photo":    "string",
+		"optPhoto": []any{"null", "string"},
+	} {
+		if got := propOf(field).Type; !reflect.DeepEqual(got, wantType) {
+			t.Errorf("output schema %s.type = %#v, want %#v (full: %s)", field, got, wantType, rawOut)
+		}
+	}
+	if got := propOf("nested").Items.Type; got != "array" {
+		t.Errorf("nested.items.type = %#v, want array", got)
+	}
+	if got := propOf("byKey").AdditionalProperties.Type; got != "array" {
+		t.Errorf("byKey.additionalProperties.type = %#v, want array", got)
+	}
+}
+
+func TestNonStructOutputs(t *testing.T) {
+	app := newApp()
+	list := app.Fn.Read("List.", func(context.Context, holon.NoInput) ([]order, error) {
+		return []order{{ID: "1"}}, nil
+	}, holon.WithName("list"), holon.WithContent(func(items []order) string { return fmt.Sprintf("%d orders", len(items)) }))
+	emptyList := app.Fn.Read("Empty.", func(context.Context, holon.NoInput) ([]order, error) {
+		return nil, nil
+	}, holon.WithName("emptyList"))
+	byID := app.Fn.Read("By ID.", func(context.Context, holon.NoInput) (map[string]order, error) {
+		return map[string]order{"a": {ID: "1"}}, nil
+	}, holon.WithName("byID"))
+	emptyMap := app.Fn.Read("Empty map.", func(context.Context, holon.NoInput) (map[string]order, error) {
+		return nil, nil
+	}, holon.WithName("emptyMap"))
+	ready := app.Fn.Read("Ready.", func(context.Context, holon.NoInput) (bool, error) {
+		return true, nil
+	}, holon.WithName("ready"))
+	count := app.Fn.Read("Count.", func(context.Context, holon.NoInput) (int64, error) {
+		return 9007199254740993, nil
+	}, holon.WithName("count"))
+	ratio := app.Fn.Read("Ratio.", func(context.Context, holon.NoInput) (float64, error) {
+		return 1.5, nil
+	}, holon.WithName("ratio"))
+	maybe := app.Fn.Read("Maybe.", func(_ context.Context, in order) (*order, error) {
+		if in.ID == "" {
+			return nil, nil
+		}
+		return &in, nil
+	}, holon.WithName("maybe"))
+	when := app.Fn.Read("When.", func(context.Context, holon.NoInput) (time.Time, error) {
+		return time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC), nil
+	}, holon.WithName("when"))
+	client := holontest.New(t, app)
+
+	// Verify sh.holon/fn.output metadata and outputSchema wire shapes.
+	session, err := client.RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	listed, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKind := map[string]string{
+		"list":      "value",
+		"emptyList": "value",
+		"byID":      "object",
+		"emptyMap":  "object",
+		"ready":     "value",
+		"count":     "value",
+		"ratio":     "value",
+		"maybe":     "value",
+		"when":      "value",
+	}
+	wantSchema := map[string]string{
+		"list":  `{"additionalProperties":false,"properties":{"result":{"items":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"type":"array"}},"required":["result"],"type":"object"}`,
+		"byID":  `{"additionalProperties":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"type":"object"}`,
+		"ready": `{"additionalProperties":false,"properties":{"result":{"type":"boolean"}},"required":["result"],"type":"object"}`,
+		"count": `{"additionalProperties":false,"properties":{"result":{"maximum":9223372036854776000,"minimum":-9223372036854776000,"type":"integer"}},"required":["result"],"type":"object"}`,
+		"ratio": `{"additionalProperties":false,"properties":{"result":{"type":"number"}},"required":["result"],"type":"object"}`,
+		"maybe": `{"additionalProperties":false,"properties":{"result":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":["null","object"]}},"required":["result"],"type":"object"}`,
+		"when":  `{"additionalProperties":false,"properties":{"result":{"format":"date-time","type":"string"}},"required":["result"],"type":"object"}`,
+	}
+	for _, tool := range listed.Tools {
+		fnMeta, _ := tool.Meta["sh.holon/fn"].(map[string]any)
+		if got := fnMeta["output"]; got != wantKind[tool.Name] {
+			t.Errorf("%s output kind = %v, want %q", tool.Name, got, wantKind[tool.Name])
+		}
+		if want, ok := wantSchema[tool.Name]; ok {
+			if got, _ := json.Marshal(tool.OutputSchema); string(got) != want {
+				t.Errorf("%s outputSchema =\n%s\nwant\n%s", tool.Name, got, want)
+			}
+		}
+	}
+
+	// Verify wire content + structuredContent.
+	for _, tc := range []struct {
+		name string
+		args any
+		want string
+	}{
+		{"list", nil, `{"content":[{"type":"text","text":"1 orders"}],"structuredContent":{"result":[{"id":"1"}]}}`},
+		{"emptyList", nil, `{"content":[{"type":"text","text":"[]"}],"structuredContent":{"result":[]}}`},
+		{"byID", nil, `{"content":[{"type":"text","text":"{\"a\":{\"id\":\"1\"}}"}],"structuredContent":{"a":{"id":"1"}}}`},
+		{"emptyMap", nil, `{"content":[{"type":"text","text":"{}"}],"structuredContent":{}}`},
+		{"ready", nil, `{"content":[{"type":"text","text":"true"}],"structuredContent":{"result":true}}`},
+		{"count", nil, `{"content":[{"type":"text","text":"9007199254740993"}],"structuredContent":{"result":9007199254740993}}`},
+		{"ratio", nil, `{"content":[{"type":"text","text":"1.5"}],"structuredContent":{"result":1.5}}`},
+		{"maybe", order{ID: "7"}, `{"content":[{"type":"text","text":"{\"id\":\"7\"}"}],"structuredContent":{"result":{"id":"7"}}}`},
+		{"maybe", order{}, `{"content":[{"type":"text","text":"null"}],"structuredContent":{"result":null}}`},
+		{"when", nil, `{"content":[{"type":"text","text":"\"2026-12-24T15:00:00Z\""}],"structuredContent":{"result":"2026-12-24T15:00:00Z"}}`},
+	} {
+		result := raw(t, client, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
+		got, _ := json.Marshal(map[string]any{"content": result.Content, "structuredContent": result.StructuredContent})
+		if string(got) != tc.want {
+			t.Errorf("%s = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify holontest.Call decodes every output shape cleanly.
+	if got, err := holontest.Call(t.Context(), client, list, holon.NoInput{}); err != nil || !reflect.DeepEqual(got, []order{{ID: "1"}}) {
+		t.Errorf("Call(list) = %+v, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), client, emptyList, holon.NoInput{}); err != nil || len(got) != 0 {
+		t.Errorf("Call(emptyList) = %+v, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), client, byID, holon.NoInput{}); err != nil || !reflect.DeepEqual(got, map[string]order{"a": {ID: "1"}}) {
+		t.Errorf("Call(byID) = %+v, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), client, emptyMap, holon.NoInput{}); err != nil || len(got) != 0 {
+		t.Errorf("Call(emptyMap) = %+v, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), client, ready, holon.NoInput{}); err != nil || !got {
+		t.Errorf("Call(ready) = %v, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), client, count, holon.NoInput{}); err != nil || got != 9007199254740993 {
+		t.Errorf("Call(count) = %d, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), client, ratio, holon.NoInput{}); err != nil || got != 1.5 {
+		t.Errorf("Call(ratio) = %v, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), client, maybe, order{ID: "7"}); err != nil || got == nil || got.ID != "7" {
+		t.Errorf("Call(maybe 7) = %+v, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), client, maybe, order{}); err != nil || got != nil {
+		t.Errorf("Call(maybe nil) = %+v, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), client, when, holon.NoInput{}); err != nil || !got.Equal(time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)) {
+		t.Errorf("Call(when) = %v, %v", got, err)
 	}
 }
 
@@ -282,6 +519,66 @@ func TestInputIsValidated(t *testing.T) {
 		result := raw(t, client, &mcp.CallToolParams{Name: tc.tool, Arguments: json.RawMessage(tc.input)})
 		if sent, _ := json.Marshal(result); !result.IsError || !strings.Contains(string(sent), tc.want) || strings.Contains(string(sent), "itemInput") {
 			t.Errorf("%s %s = %s, want %q without Go struct name", tc.tool, tc.input, sent, tc.want)
+		}
+	}
+}
+
+func TestEnumTag(t *testing.T) {
+	type status string
+	type filter struct {
+		Status   status  `json:"status,omitempty" enum:"open,closed"`
+		Kind     *string `json:"kind,omitempty" enum:"bug,task"`
+		Priority int     `json:"priority,omitempty" enum:"1,2,3"`
+		Code     uint8   `json:"code,omitempty" enum:"0,255"`
+		Big      int64   `json:"big,omitempty" enum:"9007199254740993"`
+	}
+	app := newApp()
+	app.Fn.Read("Filter.", func(_ context.Context, in filter) (filter, error) { return in, nil }, holon.WithName("filter"))
+	client := holontest.New(t, app)
+
+	session, err := client.RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	listed, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties map[string]struct {
+			Enum []any `json:"enum"`
+		} `json:"properties"`
+	}
+	rawSchema, _ := json.Marshal(listed.Tools[0].InputSchema)
+	if err := json.Unmarshal(rawSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(schema.Properties["status"].Enum, []any{"open", "closed"}) {
+		t.Errorf("status enum = %#v", schema.Properties["status"].Enum)
+	}
+	if !reflect.DeepEqual(schema.Properties["priority"].Enum, []any{float64(1), float64(2), float64(3)}) {
+		t.Errorf("priority enum = %#v", schema.Properties["priority"].Enum)
+	}
+	if !reflect.DeepEqual(schema.Properties["code"].Enum, []any{float64(0), float64(255)}) {
+		t.Errorf("code enum = %#v", schema.Properties["code"].Enum)
+	}
+
+	const accepted = `{"status":"open","kind":"bug","priority":2,"code":255,"big":9007199254740993}`
+	if res := raw(t, client, &mcp.CallToolParams{Name: "filter", Arguments: json.RawMessage(accepted)}); res.IsError {
+		t.Errorf("valid enum input failed: %+v", res)
+	}
+	for _, bad := range []string{
+		`{"status":"pending"}`,
+		`{"kind":"feature"}`,
+		`{"kind":null}`,
+		`{"priority":4}`,
+		`{"priority":"2"}`,
+		`{"code":1}`,
+		`{"big":9007199254740992}`,
+	} {
+		if res := raw(t, client, &mcp.CallToolParams{Name: "filter", Arguments: json.RawMessage(bad)}); !res.IsError {
+			t.Errorf("invalid enum input %s was accepted", bad)
 		}
 	}
 }
