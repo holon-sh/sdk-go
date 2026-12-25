@@ -139,7 +139,7 @@ func isText(rt reflect.Type) bool {
 func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where string) error {
 	for _, bad := range misspelledTags {
 		if _, ok := sf.Tag.Lookup(bad); ok {
-			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: min, max, minLength, maxLength, pattern, format, minItems, maxItems)", where, bad)
+			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: min, max, minLength, maxLength, pattern, format, minItems, maxItems, enum)", where, bad)
 		}
 	}
 	ft := sf.Type
@@ -200,6 +200,9 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 			return fmt.Errorf("holon: %s unsupported `format` %q", where, v)
 		}
 		prop.Format = v
+	}
+	if err := applyEnumTag(sf, ft, prop, where); err != nil {
+		return err
 	}
 	return nil
 }
@@ -264,4 +267,51 @@ func compileStrictValidator(schemaJSON []byte, uri string) (func(json.RawMessage
 		}
 		return compiled.Validate(val)
 	}, nil
+}
+
+func applyEnumTag(sf reflect.StructField, ft reflect.Type, prop *jsonschema.Schema, where string) error {
+	v, ok := sf.Tag.Lookup("enum")
+	if !ok {
+		return nil
+	}
+	isString := ft.Kind() == reflect.String && ft != reflect.TypeFor[json.Number]()
+	isInt := !isText(ft) && ft.Kind() >= reflect.Int && ft.Kind() <= reflect.Uint64
+	if !isString && !isInt {
+		return fmt.Errorf("holon: %s tag `enum` applies only to strings and integers", where)
+	}
+	if v == "" {
+		return fmt.Errorf("holon: %s empty `enum`", where)
+	}
+	parts := strings.Split(v, ",")
+	values := make([]any, 0, len(parts))
+	seen := make(map[any]bool, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			return fmt.Errorf("holon: %s empty value in `enum` %q", where, v)
+		}
+		var val any
+		switch {
+		case isString:
+			val = part
+		case ft.Kind() <= reflect.Int64:
+			n, err := strconv.ParseInt(part, 10, ft.Bits())
+			if err != nil {
+				return fmt.Errorf("holon: %s invalid `enum` value %q", where, part)
+			}
+			val = n
+		default:
+			n, err := strconv.ParseUint(part, 10, ft.Bits())
+			if err != nil {
+				return fmt.Errorf("holon: %s invalid `enum` value %q", where, part)
+			}
+			val = n
+		}
+		if seen[val] {
+			return fmt.Errorf("holon: %s duplicate `enum` value %q", where, part)
+		}
+		seen[val] = true
+		values = append(values, val)
+	}
+	prop.Enum = values
+	return nil
 }

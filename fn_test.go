@@ -142,3 +142,79 @@ func TestInvalidFunctions(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidEnumTags(t *testing.T) {
+	type (
+		empty struct {
+			S string `json:"s" enum:""`
+		}
+		emptyItem struct {
+			S string `json:"s" enum:"a,,b"`
+		}
+		trailingComma struct {
+			S string `json:"s" enum:"a,"`
+		}
+		dupString struct {
+			S string `json:"s" enum:"open,closed,open"`
+		}
+		dupInt struct {
+			N int `json:"n" enum:"1,01"`
+		}
+		badInt struct {
+			N int `json:"n" enum:"1,two"`
+		}
+		floatInt struct {
+			N int `json:"n" enum:"1,2.5"`
+		}
+		overflowUint8 struct {
+			N uint8 `json:"n" enum:"0,256"`
+		}
+		negativeUint struct {
+			N uint `json:"n" enum:"-1,1"`
+		}
+		underflowInt8 struct {
+			N int8 `json:"n" enum:"-129,0"`
+		}
+		onFloat struct {
+			F float64 `json:"f" enum:"1,2"`
+		}
+		onBool struct {
+			B bool `json:"b" enum:"true,false"`
+		}
+		onSlice struct {
+			L []string `json:"l" enum:"a,b"`
+		}
+		onBytes struct {
+			B []byte `json:"b" enum:"a,b"`
+		}
+	)
+	for _, tc := range []struct {
+		name    string
+		declare func(holon.Fn)
+		want    string
+	}{
+		{"empty", reading[empty](), "empty `enum`"},
+		{"empty item", reading[emptyItem](), "empty value in `enum`"},
+		{"trailing comma", reading[trailingComma](), "empty value in `enum`"},
+		{"duplicate string", reading[dupString](), "duplicate `enum` value"},
+		{"duplicate int", reading[dupInt](), "duplicate `enum` value"},
+		{"invalid int", reading[badInt](), "invalid `enum` value"},
+		{"float on int", reading[floatInt](), "invalid `enum` value"},
+		{"uint8 overflow", reading[overflowUint8](), "invalid `enum` value"},
+		{"negative uint", reading[negativeUint](), "invalid `enum` value"},
+		{"int8 underflow", reading[underflowInt8](), "invalid `enum` value"},
+		{"float field", reading[onFloat](), "applies only to strings and integers"},
+		{"bool field", reading[onBool](), "applies only to strings and integers"},
+		{"slice field", reading[onSlice](), "applies only to strings and integers"},
+		{"bytes field", reading[onBytes](), "applies only to strings and integers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if err, _ := recover().(error); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("error = %v, want %q", err, tc.want)
+				}
+			}()
+			tc.declare(orders("web").Fn)
+		})
+	}
+}
