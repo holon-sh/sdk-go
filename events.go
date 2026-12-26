@@ -70,9 +70,9 @@ func checkEventSource[In any](cfg config, input, output any) (string, *jsonschem
 	inputs, _ := input.(*jsonschema.Schema)
 	takesPlace := slices.ContainsFunc(reflect.VisibleFields(in), func(field reflect.StructField) bool {
 		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
-		return name == sinceField && field.Type == reflect.TypeFor[Cursor]()
+		return field.IsExported() && name == sinceField && field.Type == reflect.TypeFor[Cursor]()
 	})
-	if inputs == nil || !takesPlace || slices.Contains(inputs.Required, sinceField) {
+	if inputs == nil || !takesPlace || inputs.Properties[sinceField] == nil || slices.Contains(inputs.Required, sinceField) {
 		return "", nil, errors.New("WithNow needs an input field that says where to go on: Since holon.Cursor `json:\"since,omitempty\"`")
 	}
 	var field string

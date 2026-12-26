@@ -227,3 +227,10 @@ func TestEvents(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckEventSourceShadowedSince(t *testing.T) {
+	rejects(t, sourcing[struct {
+		after
+		Since string `json:"-"`
+	}, []row](), "Since holon.Cursor")
+}
