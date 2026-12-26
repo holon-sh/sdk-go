@@ -43,14 +43,14 @@ type TaskState[Out any] struct {
 	Value   Out    // what callers get of a completed task
 }
 
-// WithTask says that a Write function starts work and returns the work's id, a string that nobody can guess. The app
-// does the work and keeps its state itself, and callers see it as an MCP [task]. get returns the state, or nil if whoever
+// WithTask says that a function starts work and returns the work's id, a string that nobody can guess. The app does the
+// work and keeps its state itself, and callers see it as an MCP [task]. get returns the state, or nil if whoever
 // ctx is a call for has no such task, and cancel stops the work. cancel can be nil. What callers get of the function is
 // the Value of the completed task.
 //
 // [task]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
-func WithTask[Out any](get func(ctx context.Context, id string) (*TaskState[Out], error), cancel func(ctx WriteContext, id string) error) MutatingOption {
-	return mutatingOption(func(c *config) {
+func WithTask[Out any](get func(ctx context.Context, id string) (*TaskState[Out], error), cancel func(ctx WriteContext, id string) error) FnOption {
+	return fnOption(func(c *config) {
 		c.task = &taskFuncs{outputOf[Out], func(ctx context.Context, id string) (*TaskState[any], error) {
 			state, err := get(ctx, id)
 			if state == nil || err != nil {

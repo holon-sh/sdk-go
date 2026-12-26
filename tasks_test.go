@@ -62,8 +62,8 @@ type (
 // reports is an app that keeps its exports by the ID of their tasks, and ends one when a test says so.
 type reports struct {
 	*holon.App
-	export, wipe holon.Func[shopIn, string]
-	exports      sync.Map
+	export, wipe, audit holon.Func[shopIn, string]
+	exports             sync.Map
 }
 
 type state = holon.TaskState[exported]
@@ -99,6 +99,10 @@ func newReports() *reports {
 	r.wipe = r.Fn.WriteConfirmed("Delete a store's orders.", start, func(_ context.Context, in shopIn) (holon.Question, error) {
 		return holon.Ask("Delete " + in.Store + "?"), nil
 	}, holon.WithName("wipe"), holon.WithTask(get, nil))
+	r.audit = r.Fn.Read("Audit a store's orders.", func(ctx context.Context, in shopIn) (string, error) {
+		r.exports.Store(in.Store, &state{Status: holon.TaskWorking})
+		return in.Store, nil
+	}, holon.WithName("audit"), holon.WithTask(get, cancel))
 	r.Fn.Read("Say hello.", func(context.Context, shopIn) (exported, error) { return exported{"/hello"}, nil }, holon.WithName("hello"))
 	return r
 }
@@ -138,6 +142,13 @@ func TestTask(t *testing.T) {
 		}
 		if _, done, err := export.Poll(t.Context()); !done || !errors.Is(err, holon.ErrTaskCancelled) {
 			t.Errorf("poll of a cancelled task: %v, %v", done, err)
+		}
+
+		reading, _ := holontest.Call(t.Context(), alice, app.audit, shopIn{"alice"})
+		audit := holontest.Task[exported](alice, reading)
+		_, done, err := audit.Poll(t.Context())
+		if cancelled := audit.Cancel(t.Context()); done || err != nil || cancelled != nil {
+			t.Errorf("poll and cancel of a task that a read started: %v, %v, %v", done, err, cancelled)
 		}
 
 		for id, want := range map[string]string{
@@ -190,7 +201,7 @@ func caller(t *testing.T, app *holon.App, answer func(w http.ResponseWriter, r *
 			t.Error(err)
 		}
 		if !answer(w, r, asked) {
-			r.Header.Set("X-Holon-Context", token(`{"principal":{"iss":"i","sub":"alice","client_id":"c","scope":""}}`))
+			r.Header.Set("Txn-Token", token(`{"sub_id":{"iss":"i","sub":"alice"}}`))
 			app.Handler(true).ServeHTTP(w, r)
 		}
 	}))

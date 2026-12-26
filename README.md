@@ -124,7 +124,7 @@ type Count struct {
 	Orders int `json:"orders"`
 }
 
-// openOrders declares nothing more, because every read can be watched.
+// openOrders declares nothing more, because every read without WithTask can be watched.
 func openOrders(ctx context.Context, in InStore) (Count, error) {
 	n, err := countOpen(ctx, in.Store)
 	return Count{Orders: n}, err

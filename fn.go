@@ -269,6 +269,8 @@ func offer[In, Out any](
 		fail("%s was given a nil function", name)
 	case strings.TrimSpace(description) == "":
 		fail("%s requires a non-empty description", name)
+	case cfg.task != nil && cfg.nowType != nil:
+		fail("%s has WithNow, so it returns rows at once and not the id of a task", name)
 	case cfg.task != nil && reflect.TypeFor[Out]() != reflect.TypeFor[string]():
 		fail("%s has WithTask, so it returns the id of the task that it started, a string, and not %v", name, reflect.TypeFor[Out]())
 	}

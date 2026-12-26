@@ -110,6 +110,7 @@ func TestMarks(t *testing.T) {
 	want := map[string]any{
 		"export": map[string]any{"effect": "destructive", "output": "object", "confirm": false, "task": true},
 		"wipe":   map[string]any{"effect": "destructive", "output": "object", "confirm": true, "task": true},
+		"audit":  map[string]any{"effect": "read", "output": "object", "confirm": false, "task": true},
 		"hello":  map[string]any{"effect": "read", "output": "object", "confirm": false},
 		"f":      map[string]any{"effect": "read", "output": "object", "confirm": false, "now": true},
 	}
@@ -282,6 +283,7 @@ func TestInvalidFunctions(t *testing.T) {
 		{func(fn holon.Fn) {
 			fn.Write("T.", func(holon.WriteContext, sample) (sample, error) { return sample{}, nil }, holon.WithName("f"), holon.WithTask[sample](nil, nil))
 		}, "returns the id of the task"},
+		{reading[string](holon.WithTask[sample](nil, nil), holon.WithNow[string](nil)), "rows at once and not the id of a task"},
 		{sourcing[sample, []row](), "Since holon.Cursor"},
 		{sourcing[holon.NoInput, []row](), "Since holon.Cursor"},
 		{sourcing[textPlace, []row](), "Since holon.Cursor"},
