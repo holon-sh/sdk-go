@@ -75,27 +75,25 @@ type transport Client
 func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	if p := c.principal; p.Subject != "" {
-		principal := map[string]any{
-			"iss":       cmp.Or(p.Issuer, "https://issuer.test"),
-			"sub":       p.Subject,
+		claims := map[string]any{
+			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": p.Subject},
 			"client_id": cmp.Or(p.ClientID, "holon-testing"),
 			"scope":     strings.Join(p.Scopes, " "),
 		}
 		if len(p.Claims) > 0 {
-			principal["claims"] = p.Claims
+			claims["tctx"] = map[string]any{"claims": p.Claims}
 		}
 		if len(p.Actor) > 0 {
-			principal["act"] = p.Actor
+			claims["act"] = p.Actor
 		}
-		payload, err := json.Marshal(map[string]any{"principal": principal})
+		payload, err := json.Marshal(claims)
 		if err != nil {
 			if r.Body != nil {
 				r.Body.Close()
 			}
 			return nil, err
 		}
-		body := base64.RawURLEncoding.EncodeToString(payload)
-		r.Header.Set(runtimecontract.ContextHeader, unsignedJWTHeader+"."+body+".test")
+		r.Header.Set("Txn-Token", unsignedJWTHeader+"."+base64.RawURLEncoding.EncodeToString(payload)+".test")
 	}
 	if c.callerSession != "" || c.callerApp != "" {
 		r.Header.Set(runtimecontract.CallerHeader, runtimecontract.FormatCallerHeader(c.callerSession, c.callerApp))

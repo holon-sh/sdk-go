@@ -332,10 +332,10 @@ func (a *App) Server() *mcp.Server { return a.server }
 
 // Handler returns the HTTP handler serving /mcp, /mcp/<app>, and any configured page assets.
 //
-// With platform set, it takes who made a request from the X-Holon-Context and X-Holon-Caller headers without verifying
-// them. Set it only in a test, or where every request arrives through Holon's waypoint, which replaces any X-Holon-*
-// header a client sent. [Serve] assumes that when HOLON_PLATFORM is 1. Without platform the headers are ignored and
-// [Context] returns the zero [RequestContext].
+// With platform set, it takes who made a request from the Txn-Token and X-Holon-Caller headers without verifying them.
+// Set it only in a test, or where every request arrives through Holon's waypoint, which replaces any Txn-Token or
+// X-Holon-* header a client sent. [Serve] assumes that when HOLON_PLATFORM is 1. Without platform the headers are
+// ignored and [Context] returns the zero [RequestContext].
 func (a *App) Handler(platform bool) http.Handler {
 	return newHandler(a.server, platform, a.frontend)
 }

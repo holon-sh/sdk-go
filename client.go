@@ -331,7 +331,7 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 				Cause:   refusal("the caller's context has expired"),
 			})
 		}
-		r.Header.Set(runtimecontract.ContextHeader, scope.token)
+		r.Header.Set(txnTokenHeader, scope.token)
 	}
 	if t.token != "" && ctx.Value(holonKey{}) == nil {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
