@@ -127,8 +127,8 @@ func TestListedTools(t *testing.T) {
 		}
 	}
 	want := map[string]described{
-		"show":   {"Show order", "reads, output schema", `{"example.com/x":"y","sh.holon/fn":{"confirm":false,"effect":"read","output":"object"},"ui":{"resourceUri":"ui://page","visibility":["app"]}}`},
-		"ping":   {"", "reads", `{"sh.holon/fn":{"confirm":false,"effect":"read","output":"text"},"ui":{"resourceUri":"ui://page"}}`},
+		"show":   {"Show order", "reads, idempotent, output schema", `{"example.com/x":"y","sh.holon/fn":{"confirm":false,"effect":"read","output":"object"},"ui":{"resourceUri":"ui://page","visibility":["app"]}}`},
+		"ping":   {"", "reads, idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"read","output":"value"},"ui":{"resourceUri":"ui://page"}}`},
 		"save":   {"", "idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"object"}}`},
 		"touch":  {"", "", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"void"}}`},
 		"send":   {"", "output schema", `{"sh.holon/fn":{"confirm":true,"effect":"write","output":"object"}}`},
@@ -188,7 +188,7 @@ func TestResults(t *testing.T) {
 	}
 	for tool, want := range map[string]string{
 		"show":   `{"content":[{"type":"text","text":"order 7"}],"structuredContent":{"id":"7"}}`,
-		"ping":   `{"content":[{"type":"text","text":"pong"}]}`,
+		"ping":   `{"content":[{"type":"text","text":"pong"}],"structuredContent":{"result":"pong"}}`,
 		"touch":  `{"content":[]}`,
 		"report": `{"content":[{"type":"text","text":"{\"totals\":{}}"}],"structuredContent":{"totals":{}}}`,
 	} {
@@ -210,7 +210,7 @@ func TestResults(t *testing.T) {
 		Items []string `json:"items" minItems:"1"`
 	}
 	var next invoice
-	app.Fn.Read("Invoice.", func(context.Context, holon.NoInput) (invoice, error) { return next, nil }, holon.WithName("invoice"))
+	show := app.Fn.Read("Invoice.", func(context.Context, holon.NoInput) (invoice, error) { return next, nil }, holon.WithName("invoice"))
 	next = invoice{Cents: 100, Email: "ada@example.com", Code: "abc", Items: []string{"x"}}
 	if res := raw(t, client, &mcp.CallToolParams{Name: "invoice"}); res.IsError {
 		t.Errorf("valid output = %+v", res)
@@ -222,10 +222,9 @@ func TestResults(t *testing.T) {
 	} {
 		logs.Reset()
 		next = bad
-		res := raw(t, client, &mcp.CallToolParams{Name: "invoice"})
-		text := res.Content[0].(*mcp.TextContent).Text
-		if !res.IsError || res.StructuredContent != nil || !strings.Contains(text, "failed. The app's logs have the cause, under ") || strings.Contains(text, "SECRET_123") {
-			t.Errorf("invalid output (%s) = isError:%v structured:%v text:%q", name, res.IsError, res.StructuredContent, text)
+		_, err := holontest.Call(t.Context(), client, show, holon.NoInput{})
+		if said := fmt.Sprint(err); !strings.Contains(said, "failed. The app's logs have the cause, under ") || strings.Contains(said, "SECRET_123") {
+			t.Errorf("invalid output (%s) = %v", name, err)
 		}
 		if !strings.Contains(logs.String(), "output validation error") {
 			t.Errorf("invalid output (%s) logs = %q", name, logs)
@@ -237,9 +236,9 @@ func TestResults(t *testing.T) {
 	if res := raw(t, client, &mcp.CallToolParams{Name: "digest"}); res.IsError {
 		t.Errorf("named byte slice output = %+v", res)
 	}
-	app.Fn.Read("Invoices.", func(context.Context, holon.NoInput) ([]invoice, error) { return []invoice{{}}, nil }, holon.WithName("invoices"))
-	if res := raw(t, client, &mcp.CallToolParams{Name: "invoices"}); !res.IsError || res.StructuredContent != nil {
-		t.Errorf("invalid list output = %+v", res)
+	list := app.Fn.Read("Invoices.", func(context.Context, holon.NoInput) ([]invoice, error) { return []invoice{{}}, nil }, holon.WithName("invoices"))
+	if out, err := holontest.Call(t.Context(), client, list, holon.NoInput{}); err == nil {
+		t.Errorf("invalid list output = %+v", out)
 	}
 }
 
@@ -514,14 +513,14 @@ func TestEnumTag(t *testing.T) {
 		Priority *int    `json:"priority" enum:"1,2,3"`
 	}
 	var next ticket
-	app.Fn.Read("Ticket.", func(context.Context, holon.NoInput) (ticket, error) { return next, nil }, holon.WithName("ticket"))
+	show := app.Fn.Read("Ticket.", func(context.Context, holon.NoInput) (ticket, error) { return next, nil }, holon.WithName("ticket"))
 	if res := raw(t, client, &mcp.CallToolParams{Name: "ticket"}); res.IsError {
 		t.Errorf("nil enum pointers in a result = %+v", res)
 	}
 	capture(t)
 	next.Kind = new("feature")
-	if res := raw(t, client, &mcp.CallToolParams{Name: "ticket"}); !res.IsError {
-		t.Errorf("result outside its enum was accepted: %+v", res)
+	if out, err := holontest.Call(t.Context(), client, show, holon.NoInput{}); err == nil {
+		t.Errorf("result outside its enum was accepted: %+v", out)
 	}
 }
 
@@ -546,11 +545,11 @@ func TestErrors(t *testing.T) {
 		t.Run(function.Name(), func(t *testing.T) {
 			logs := capture(t)
 			_, err := holontest.Call(t.Context(), holontest.New(t, app), function, holon.NoInput{})
-			failure, _ := errors.AsType[*holon.ToolError](err)
-			if failure == nil || !strings.Contains(failure.Message, want) || strings.Contains(fmt.Sprint(failure), secret) {
+			if said := fmt.Sprint(err); !strings.Contains(said, want) || strings.Contains(said, secret) {
 				t.Errorf("caller saw %v", err)
-			} else if function.Name() == "refused" && !reflect.DeepEqual(failure.Data, refusal.Data) {
-				t.Errorf("caller saw data %v", failure.Data)
+			}
+			if refused, ok := errors.AsType[*holon.ToolError](err); ok != (function.Name() == "refused") || ok && !reflect.DeepEqual(refused.Data, refusal.Data) {
+				t.Errorf("caller saw %#v", err)
 			}
 			if !strings.Contains(logs.String(), secret) {
 				t.Errorf("logs = %q", logs.String())
@@ -815,12 +814,17 @@ func TestCallsToOtherApps(t *testing.T) {
 	app.Fn.Write("Write.", func(ctx holon.WriteContext, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("write"), holon.WithNonDestructive())
 	app.Fn.Write("Destroy.", func(ctx holon.WriteContext, in order) (order, error) { return in, call(ctx, in) }, holon.WithName("destroy"))
 	client := holontest.New(t, app)
+	session, err := client.RawSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
 	logs := capture(t)
 	calls := func(caller, tool, refusal string) {
 		t.Helper()
 		logs.Reset()
 		before := ran.Load()
-		raw(t, client, &mcp.CallToolParams{Name: caller, Arguments: order{tool}})
+		_, _ = session.CallTool(t.Context(), &mcp.CallToolParams{Name: caller, Arguments: order{tool}})
 		if refused := ran.Load() == before; refused != (refusal != "") || !strings.Contains(logs.String(), refusal) {
 			t.Errorf("%s calls %s: refused %t, want %q in the logs: %s", caller, tool, refused, refusal, logs)
 		}
