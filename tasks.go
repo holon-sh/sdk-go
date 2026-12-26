@@ -169,7 +169,10 @@ func (t *Task[Out]) Poll(ctx context.Context) (out Out, done bool, err error) {
 
 // Cancel asks the app to stop the work, which may end otherwise all the same.
 func (t *Task[Out]) Cancel(ctx context.Context) error {
-	p, _, err := peerOf(t.caller)
+	p, session, err := peerOf(t.caller)
+	if err == nil {
+		err = p.check(ctx, session, "tasks/cancel")
+	}
 	if err != nil {
 		return err
 	}
@@ -336,10 +339,10 @@ func (a *App) aboutTask(ctx context.Context, id string, ask func(ctx context.Con
 	if parts == nil || a.function(parts[1]).task == nil {
 		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: noTask}
 	}
+	function := a.function(parts[1])
 	began, _ := strconv.ParseInt(parts[2], 10, 64)
 	refusal, err := handler(parts[1]+"'s task", func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		function := a.function(parts[1])
-		state, err := function.task.get(context.WithValue(ctx, runningKey{}, running{function.name + "'s task", effectRead}), parts[3])
+		state, err := function.task.get(context.WithValue(ctx, runningKey{}, running{parts[1] + "'s get", effectRead}), parts[3])
 		if err != nil || state == nil {
 			return nil, cmp.Or[error](err, &ToolError{Message: noTask})
 		}
@@ -375,7 +378,7 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
 	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, _ int64, id string, _ *TaskState[any]) error {
 		defer a.Changed(ctx)
-		_, err := function.task.cancel(context.WithValue(ctx, runningKey{}, running{function.name + "'s cancel", effectDestructive}), id)
+		_, err := function.task.cancel(ctx, id) // may do anything, whatever the function declares
 		return err
 	})
 }

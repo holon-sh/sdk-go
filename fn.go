@@ -98,8 +98,6 @@ func (f Fn) WriteConfirmed[In, Out any](
 
 // offered is what an app keeps of a function it offers.
 type offered struct {
-	name   string
-	effect effect
 	inline int64        // the most bytes of files a call can hold
 	source *eventSource // set if it has WithNow
 	task   *taskFuncs   // set if it has WithTask
@@ -367,7 +365,7 @@ func offer[In, Out any](
 		}
 		return output.pack(ctx, out)
 	})
-	offers := offered{name: name, effect: cfg.effect, inline: int64(inline), task: cfg.task, output: output}
+	offers := offered{inline: int64(inline), task: cfg.task, output: output}
 	if cfg.nowType != nil {
 		rows, row, err := checkEventSource[In](cfg, inSchema, output.schema)
 		if err != nil {

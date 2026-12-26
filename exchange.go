@@ -130,6 +130,9 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 // with, such as the function's error.
 func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mcp.CallToolParams) (string, *mcp.CallToolResult, error) {
 	sent := map[string]any{"name": params.Name, "arguments": params.Arguments, "_meta": params.Meta}
+	if params.InputResponses != nil {
+		sent["inputResponses"], sent["requestState"] = params.InputResponses, params.RequestState
+	}
 	for {
 		raw, err := p.request(ctx, "tools/call", "", sent)
 		if err != nil {
@@ -140,7 +143,7 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 		if err := cmp.Or(json.Unmarshal(raw, &task), json.Unmarshal(raw, &result)); err != nil {
 			return "", nil, fmt.Errorf("%s.%s: %w", p.name, params.Name, err)
 		}
-		if task.ResultType == "task" {
+		if task.TaskID != "" {
 			return task.TaskID, nil, nil
 		}
 		if !result.NeedsInput() || p.elicit == nil {

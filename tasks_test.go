@@ -174,9 +174,9 @@ func TestTask(t *testing.T) {
 func TestTaskThatAsksFirst(t *testing.T) {
 	app := newReports()
 	client := holontest.New(t, app.App, holontest.As("alice"))
-	for _, expected := range []string{"", "Delete la?"} {
-		if id, err := holontest.CallConfirmed(t.Context(), client, app.wipe, shopIn{"sf"}, expected); err == nil {
-			t.Errorf("start that was declined: %v", id)
+	for expected, tool := range map[string]holon.Func[shopIn, string]{"": app.wipe, "Delete la?": app.wipe, "Export sf?": app.export} {
+		if id, err := holontest.CallConfirmed(t.Context(), client, tool, shopIn{"sf"}, expected); err == nil {
+			t.Errorf("start without the question %q: %v", expected, id)
 		}
 	}
 	id, err := holontest.CallConfirmed(t.Context(), client, app.wipe, shopIn{"sf"}, "Delete sf?")
@@ -234,11 +234,16 @@ func TestTaskBetweenApps(t *testing.T) {
 	}
 	web := holon.MustNewApp(holon.AppConfig{Name: "com.example/web", Version: "1", Description: "Starts exports"})
 	reads := web.Fn.Read("Start an export.", func(ctx context.Context, in shopIn) (string, error) {
-		_, err := holon.NewTaskFunc(session, export).Start(ctx, in)
-		return "", &holon.ToolError{Message: fmt.Sprint(err)}
+		exports := holon.NewTaskFunc(session, export)
+		_, err := exports.Start(ctx, in)
+		return "", &holon.ToolError{Message: fmt.Sprint(err, exports.Get("1").Cancel(ctx))}
 	}, holon.WithName("reads"))
-	if _, err := holontest.Call(t.Context(), holontest.New(t, web), reads, shopIn{"la"}); !strings.Contains(err.Error(), "reads is declared read and called shop.export") {
-		t.Errorf("start from a read: %v", err)
+	if _, err := holontest.Call(t.Context(), holontest.New(t, web), reads, shopIn{"la"}); strings.Count(err.Error(), "reads is declared read and called shop.") != 2 {
+		t.Errorf("start and cancel from a read: %v", err)
+	}
+	answers := mcp.InputResponseMap{"confirm": &mcp.ElicitResult{Action: "decline"}}
+	if answered, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "wipe", Arguments: shopIn{"sf"}, InputResponses: answers}); err != nil || !answered.IsError {
+		t.Errorf("a call with its own answer: %+v, %v", answered, err)
 	}
 	discovered, err := session.Discover(t.Context(), nil)
 	if err != nil || discovered.Capabilities.Extensions["io.modelcontextprotocol/tasks"] == nil {

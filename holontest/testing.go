@@ -174,7 +174,7 @@ func call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out],
 		return out, err
 	}).Start(ctx, in)
 	switch {
-	case plain && expectedQuestion != nil && !asked:
+	case (plain || err == nil) && expectedQuestion != nil && !asked:
 		return out, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
 	case plain: // Start's error says only that the function has no task.
 		return out, nil
@@ -192,8 +192,7 @@ func decodeOutput[Out any](res *mcp.CallToolResult, err error) (out Out, _ error
 		return out, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
 	}
 	rt := reflect.TypeFor[Out]()
-	switch rt {
-	case reflect.TypeFor[files.File]():
+	if rt == reflect.TypeFor[files.File]() {
 		returned := files.Downloads(res)
 		if len(returned) != 1 {
 			return out, fmt.Errorf("the result holds %d files, not one", len(returned))

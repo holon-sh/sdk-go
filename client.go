@@ -112,7 +112,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 			mcp.MetaKeyClientInfo:         implementation,
 			mcp.MetaKeyClientCapabilities: &openCaps,
 		},
-		effects: map[string]effect{},
+		effects: map[string]effect{"tasks/cancel": effectDestructive},
 	}
 	if apps := os.Getenv(appsURLEnv); apps != "" {
 		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
@@ -144,7 +144,7 @@ type peer struct {
 	openMeta map[string]any
 
 	mu      sync.Mutex
-	effects map[string]effect // by tool name, guarded by mu
+	effects map[string]effect // by tool name, or tasks/cancel; guarded by mu
 }
 
 func (p *peer) effect(tool string) (does effect, listed bool) {
