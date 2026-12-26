@@ -126,7 +126,6 @@ func (p *platform) stream(w http.ResponseWriter, r *http.Request, asked message)
 		})
 	}
 	position, resumed := asked.Params["cursor"].(string)
-	position = strings.TrimPrefix(position, "opaque ")
 	if !resumed {
 		now := read(object{"sh.holon/now": true})
 		if now.Result["isError"] == true {
@@ -134,19 +133,21 @@ func (p *platform) stream(w http.ResponseWriter, r *http.Request, asked message)
 			respond(w, message{ID: asked.ID, Error: &rpcError{Code: -32024, Message: reason}})
 			return
 		}
-		position, _ = now.Result["_meta"].(object)["sh.holon/now"].(object)["position"].(string)
+		if position, _ = now.Result["_meta"].(object)["sh.holon/now"].(object)["position"].(string); position == "" {
+			position = "start"
+		}
 	}
 	send := stream(w)
-	send(message{Method: "notifications/events/active", Params: object{"cursor": "opaque " + position, "heartbeatMs": 1000}})
+	send(message{Method: "notifications/events/active", Params: object{"cursor": position, "heartbeatMs": 1000}})
 	for {
-		if position != "" {
+		if position != "start" {
 			arguments["since"] = position
 		}
 		rows, _ := read(object{}).Result["structuredContent"].(object)["result"].([]any)
 		for _, row := range rows {
 			position = fmt.Sprint(row.(object)["id"])
 			send(message{Method: "notifications/events/event", Params: object{
-				"eventId": position, "name": asked.Params["name"], "timestamp": "2026-12-25T00:00:00Z", "data": row, "cursor": "opaque " + position,
+				"eventId": position, "name": asked.Params["name"], "timestamp": "2026-12-25T00:00:00Z", "data": row, "cursor": position,
 			}})
 		}
 		select {
