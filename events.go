@@ -340,7 +340,7 @@ func (s *Subscription[Row]) read(ctx context.Context, tell func(*Event[Row]) boo
 	}
 	stream, err := s.peer.open(ctx, s.peer.holon, "events/stream", s.name, params)
 	if err != nil {
-		return s.peer.explain(err)
+		return err
 	}
 	defer stream.Close()
 	for silence := openTimeout; ; {
@@ -355,7 +355,7 @@ func (s *Subscription[Row]) read(ctx context.Context, tell func(*Event[Row]) boo
 			err = json.Unmarshal(message.Params, &notice)
 		}
 		if err != nil {
-			return s.peer.explain(fmt.Errorf("%s.%s: %w", s.peer.name, s.name, err))
+			return fmt.Errorf("%s.%s: %w", s.peer.name, s.name, err)
 		}
 		var event *Event[Row]
 		switch message.Method {
