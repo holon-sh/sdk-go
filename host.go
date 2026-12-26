@@ -355,8 +355,8 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 				}
 			}
 			limit := int64(mcp.DefaultMaxRequestBodyBytes)
-			if app, ok := fileApps.Load(server); ok {
-				limit += (app.(*App).maxInlineBytes() + 2) / 3 * 4
+			if maxBytes := appMaxInlineBytes(server); maxBytes > 0 {
+				limit += (maxBytes + 2) / 3 * 4
 			}
 			mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 				// On the platform, an app run from source listens on loopback behind a proxy that keeps its cluster Host.

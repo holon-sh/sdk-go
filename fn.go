@@ -320,7 +320,7 @@ func offer[In, Out any](
 		panic(err)
 	}
 	if inline > 0 {
-		fileApps.Store(app.server, app)
+		registerFileApp(app)
 	}
 	hints := &mcp.ToolAnnotations{ReadOnlyHint: cfg.effect == effectRead, IdempotentHint: cfg.idempotent || cfg.effect == effectRead}
 	if cfg.effect != effectRead {

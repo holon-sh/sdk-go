@@ -15,10 +15,12 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"weak"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/holon-sh/sdk-go/internal/file"
@@ -235,4 +237,20 @@ func embedFile(ctx context.Context, returned file.File, format func(any) string)
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}, &mcp.EmbeddedResource{
 		Resource: &mcp.ResourceContents{URI: "file:///" + url.PathEscape(name), MIMEType: returned.MIMEType, Blob: data},
 	}}}, nil
+}
+
+func registerFileApp(app *App) {
+	key := weak.Make(app.server)
+	if _, loaded := fileApps.LoadOrStore(key, weak.Make(app)); !loaded {
+		runtime.AddCleanup(app.server, func(key weak.Pointer[mcp.Server]) { fileApps.Delete(key) }, key)
+	}
+}
+
+func appMaxInlineBytes(server *mcp.Server) int64 {
+	if entry, ok := fileApps.Load(weak.Make(server)); ok {
+		if app := entry.(weak.Pointer[App]).Value(); app != nil {
+			return app.maxInlineBytes()
+		}
+	}
+	return 0
 }

@@ -9,9 +9,11 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"weak"
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/ext/files"
@@ -342,4 +344,20 @@ func TestFilesBetweenApps(t *testing.T) {
 	if _, err := connectApp(t, other).CallTool(t.Context(), &mcp.CallToolParams{Name: "health", Arguments: map[string]any{"file": files.File{}}}); err == nil || !strings.Contains(err.Error(), "does not take files") {
 		t.Errorf("a file for an app that takes none = %v", err)
 	}
+}
+
+func TestFileAppGarbageCollected(t *testing.T) {
+	var ref weak.Pointer[holon.App]
+	func() {
+		app := orders("")
+		app.Fn.Read("File a report.", fileReport)
+		ref = weak.Make(app)
+	}()
+	for range 10 {
+		runtime.GC()
+		if ref.Value() == nil {
+			return
+		}
+	}
+	t.Error("file app was retained by global registry after becoming unreachable")
 }
