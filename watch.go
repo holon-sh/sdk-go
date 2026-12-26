@@ -56,7 +56,7 @@ func (a *App) Changed(ctx context.Context) {
 // so a watch in a function that answers a request ends with the request.
 func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(context.Context, ToolCaller, In) (Out, error), in In) iter.Seq2[Out, error] {
 	return func(yield func(Out, error) bool) {
-		p, session, err := peerOf(ctx, caller)
+		p, session, err := peerOf(caller)
 		if err != nil {
 			yield(*new(Out), err)
 			return
@@ -84,23 +84,27 @@ func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(contex
 				return
 			}
 			attempt := withStatus(ctx)
-			read := &answer{caller: session}
-			out, err := call(attempt, read, in)
+			var got *mcp.CallToolResult
+			out, err := call(attempt, toolCallerFunc(func(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+				var err error
+				got, err = session.CallTool(ctx, params)
+				return got, err
+			}), in)
 			switch {
 			case err == nil:
 				failures = 0
-				if last != nil && reflect.DeepEqual(last.Content, read.result.Content) &&
-					reflect.DeepEqual(last.StructuredContent, read.result.StructuredContent) {
+				if last != nil && reflect.DeepEqual(last.Content, got.Content) &&
+					reflect.DeepEqual(last.StructuredContent, got.StructuredContent) {
 					continue
 				}
-				last = read.result
+				last = got
 				if !yield(out, nil) {
 					return
 				}
 			case ctx.Err() != nil:
 				yield(*new(Out), ctx.Err())
 				return
-			case read.result == nil && !final(attempt, err):
+			case got == nil && !final(attempt, err):
 				failures++
 			default:
 				yield(*new(Out), err)
@@ -108,18 +112,6 @@ func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(contex
 			}
 		}
 	}
-}
-
-// answer is a [ToolCaller] that keeps the result it passes on.
-type answer struct {
-	caller ToolCaller
-	result *mcp.CallToolResult
-}
-
-func (a *answer) CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	result, err := a.caller.CallTool(ctx, params)
-	a.result = result
-	return result, err
 }
 
 // listen sends to changed when it is time to read again, until ctx ends: when it first listens to the app, or can't, and
