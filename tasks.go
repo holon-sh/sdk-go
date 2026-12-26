@@ -300,7 +300,7 @@ type cancelResult struct {
 //
 // [tasks/cancel]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
 func (a *App) cancelRun(_ context.Context, _ *mcp.ServerSession, params *cancelParams) (*cancelResult, error) {
-	if !a.runs.cancel(params.TaskID) {
+	if params == nil || params.TaskID == "" || !a.runs.cancel(params.TaskID) {
 		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "Task not found"}
 	}
 	return &cancelResult{ResultType: "complete"}, nil

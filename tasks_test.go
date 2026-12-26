@@ -322,7 +322,7 @@ func TestCallsForHolon(t *testing.T) {
 		t.Error("a refused call ran")
 	}
 
-	// Raw tasks/cancel calls cancel all concurrent runs sharing a sh.holon/run ID.
+	// Raw tasks/cancel calls guard nil/empty params and cancel all concurrent runs sharing a sh.holon/run ID.
 	srv := httptest.NewServer(app.Handler(true))
 	defer srv.Close()
 	cancelReq := func(rawParams string) string {
@@ -340,6 +340,11 @@ func TestCallsForHolon(t *testing.T) {
 		defer resp.Body.Close()
 		got, _ := io.ReadAll(resp.Body)
 		return string(got)
+	}
+	for _, rawParams := range []string{"", "null", "{}"} {
+		if got := cancelReq(rawParams); !strings.Contains(got, `"code":-32602`) || !strings.Contains(got, "Task not found") {
+			t.Errorf("tasks/cancel params=%q => %s", rawParams, got)
+		}
 	}
 	var wg sync.WaitGroup
 	for range 2 {
