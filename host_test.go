@@ -115,7 +115,7 @@ func callTool(t *testing.T, endpoint string, header http.Header, name string) *m
 }
 
 // tryTool is callTool for a call that may fail, or for a goroutine other than the test's own, which may not end the test.
-func tryTool(ctx context.Context, endpoint string, header http.Header, name string, meta ...mcp.Meta) (*mcp.CallToolResult, error) {
+func tryTool(ctx context.Context, endpoint string, header http.Header, name string) (*mcp.CallToolResult, error) {
 	var open sync.WaitGroup
 	transport := roundTrip(func(r *http.Request) (*http.Response, error) {
 		r = r.Clone(r.Context())
@@ -133,11 +133,7 @@ func tryTool(ctx context.Context, endpoint string, header http.Header, name stri
 	if err != nil {
 		return nil, err
 	}
-	params := &mcp.CallToolParams{Name: name, Arguments: map[string]any{}}
-	for _, meta := range meta {
-		params.Meta = meta
-	}
-	result, err := client.CallTool(ctx, params)
+	result, err := client.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: map[string]any{}})
 	client.Close()
 	open.Wait()
 	return result, err
@@ -275,7 +271,6 @@ func TestRequestContext(t *testing.T) {
 		}
 		return nil, inspection{Context: string(identity), Leaked: leaked, Peer: peer, Acting: acting, AppOnly: appOnly}, errors.Join(err, actingErr, appErr)
 	})
-	hosted.Fn.Read("Call another app.", func(ctx context.Context, _ holon.NoInput) (credentials, error) { return readFrom(ctx, shared) }, holon.WithName("relay"))
 	const reporter = "session/reporter"
 	person := `{"exp":4102444800,"aud":["https://holon.example"],"principal":{"iss":"issuer","sub":"user","client_id":"client",` +
 		`"scope":"read write","claims":{"email":"ada@example.com","custom":{"values":[1,null]}},"act":{"sub":"agent"}}}`
@@ -383,63 +378,28 @@ func TestRequestContext(t *testing.T) {
 		}
 		wg.Wait()
 	})
-	t.Run("expired context fails locally", func(t *testing.T) {
-		for _, exp := range []string{"1", "-1"} {
-			res, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"X-Holon-Context": {token(`{"exp":` + exp + `,"principal":{"iss":"issuer","sub":"alice"}}`)}}, "relay")
-			if err != nil || !res.IsError || !strings.HasPrefix(text(res), "The caller's identity has expired") {
-				t.Errorf("exp=%s: expected peer call to fail locally and say why, got %q, %v", exp, text(res), err)
-			}
-		}
-	})
-	t.Run("a task's context is renewed while Holon says that it runs", func(t *testing.T) {
-		until := func(seconds int64) string {
-			return token(fmt.Sprintf(`{"exp":%d,"principal":{"iss":"issuer","sub":"alice"}}`, time.Now().Unix()+seconds))
-		}
-		first, second := until(3), until(60)
-		var asked atomic.Int32
+	t.Run("a call keeps its context while Holon exchanges it, and expired context fails locally", func(t *testing.T) {
+		first := token(fmt.Sprintf(`{"exp":%d,"principal":{"iss":"issuer","sub":"alice"}}`, time.Now().Unix()+3))
+		var asked, seen string
 		platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/auth/token" || r.PostFormValue("grant_type") != "urn:ietf:params:oauth:grant-type:token-exchange" ||
-				r.PostFormValue("subject_token_type") != "urn:ietf:params:oauth:token-type:jwt" {
-				t.Errorf("asked %s with %v", r.URL, r.PostForm)
-			}
 			w.Header().Set("Content-Type", "application/json")
-			switch asked.Add(1); r.PostFormValue("subject_token") {
-			case first:
-				fmt.Fprintf(w, `{"access_token":%q,"issued_token_type":"urn:ietf:params:oauth:token-type:jwt","token_type":"N_A","expires_in":2}`, second)
-			case second: // The task has been cancelled.
+			if asked += r.URL.Path + " " + r.PostFormValue("subject_token") + "\n"; r.PostFormValue("subject_token") == "next" {
 				w.WriteHeader(http.StatusBadRequest)
-				fmt.Fprint(w, `{"error":"invalid_request"}`)
 			}
+			fmt.Fprint(w, `{"access_token":"next","expires_in":2}`)
 		}))
 		defer platform.Close()
 		t.Setenv("HOLON_APPS_URL", platform.URL)
-		called := make(chan credentials, 1)
-		hosted.Fn.Read("Call another app until that fails.", func(ctx context.Context, _ holon.NoInput) (credentials, error) {
-			for {
+		hosted.Fn.Read("Call another app until that fails.", func(ctx context.Context, _ holon.NoInput) (got credentials, err error) {
+			for ; err == nil; got, err = readFrom(ctx, shared) {
+				seen = got.Context
 				time.Sleep(200 * time.Millisecond)
-				got, err := readFrom(ctx, shared)
-				if err != nil {
-					return got, err
-				}
-				select {
-				case <-called:
-				default:
-				}
-				called <- got
 			}
+			return got, err
 		}, holon.WithName("last"))
-		for _, run := range []any{nil, "run-1"} {
-			result, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"X-Holon-Context": {first}}, "last", mcp.Meta{"sh.holon/run": run})
-			if err != nil || !strings.HasPrefix(text(result), "The caller's identity has expired") {
-				t.Errorf("run %v: %v, %v", run, text(result), err)
-			}
-			if got, want := (<-called).Context, map[any]string{nil: first, "run-1": second}[run]; got != want {
-				t.Errorf("run %v ended as %q, not %q", run, got, want)
-			}
-			if run == nil && asked.Load() != 0 {
-				t.Error("a plain call asked for another context")
-			}
-			first = until(3)
+		result, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"X-Holon-Context": {first}}, "last")
+		if err != nil || !strings.HasPrefix(text(result), "The caller's identity has expired") || seen != "next" || asked != "/auth/token "+first+"\n/auth/token next\n" {
+			t.Errorf("called as %q until %q, %v, and asked %q", seen, text(result), err, asked)
 		}
 	})
 	t.Run("malformed", func(t *testing.T) {

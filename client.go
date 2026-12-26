@@ -308,25 +308,23 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case as != nil && as.asApp:
 	case as != nil:
 		if as.subject == "" {
-			return refuse(r, refusal("ActAs needs the subject of a person"))
+			return refuse(r, "ActAs needs the subject of a person")
 		}
 		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
 		if as.actor != "" {
 			r.Header.Set(runtimecontract.ActorHeader, as.actor)
 		}
-	case scope != nil && scope.caller.Load() != nil:
+	case scope != nil && scope.token.Load() != nil:
 		if scope.ended.Load() {
 			if scope.identity.Principal != nil {
-				return refuse(r, refusal("the request this call began in has ended; pass holon.ActAs or holon.AsApp"))
+				return refuse(r, "the request this call began in has ended; pass holon.ActAs or holon.AsApp")
 			}
 			break
 		}
-		caller := scope.caller.Load()
-		if !caller.expiresAt.IsZero() && !time.Now().Before(caller.expiresAt) {
-			return refuse(r, &ToolError{Message: "The caller's identity has expired, so this can no longer call other apps for them. " +
-				"Work that takes longer runs as a task, or calls them with holon.ActAs or holon.AsApp."})
+		if exp := scope.expiresAt.Load(); exp != 0 && time.Now().Unix() >= exp {
+			return refuse(r, "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer runs as a task, or calls them with holon.ActAs or holon.AsApp.")
 		}
-		r.Header.Set(runtimecontract.ContextHeader, caller.value)
+		r.Header.Set(runtimecontract.ContextHeader, *scope.token.Load())
 	}
 	if t.token != "" && ctx.Value(holonKey{}) == nil {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
@@ -340,9 +338,9 @@ type refusal string
 func (r refusal) Error() string { return string(r) }
 
 // refuse closes r's body, as [http.RoundTripper] requires, and returns reason as the call's error.
-func refuse(r *http.Request, reason error) (*http.Response, error) {
+func refuse(r *http.Request, reason string) (*http.Response, error) {
 	if r.Body != nil {
 		r.Body.Close()
 	}
-	return nil, reason
+	return nil, &ToolError{Message: reason}
 }

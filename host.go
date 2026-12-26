@@ -87,15 +87,10 @@ type RequestContext struct {
 type scopeKey struct{}
 
 type requestScope struct {
-	caller   atomic.Pointer[callerToken] // nil if Holon sent none
-	identity RequestContext
-	ended    atomic.Bool
-}
-
-// callerToken is what a request's calls to other apps carry to act for its caller.
-type callerToken struct {
-	value     string
-	expiresAt time.Time
+	token     atomic.Pointer[string]
+	identity  RequestContext
+	expiresAt atomic.Int64 // in seconds since the epoch, or 0 for never
+	ended     atomic.Bool
 }
 
 // Context returns who made the request a function is running for. It returns the zero [RequestContext] if ctx does not
@@ -146,6 +141,7 @@ func admit(r *http.Request) (*requestScope, bool) {
 	}
 	scope := &requestScope{}
 	if len(contexts) == 1 {
+		scope.token.Store(&contexts[0])
 		form := contextForm.FindStringSubmatch(contexts[0])
 		if form == nil {
 			return nil, false
@@ -154,11 +150,7 @@ func admit(r *http.Request) (*requestScope, bool) {
 		if err != nil || jsonv2.Unmarshal(payload, &claims) != nil || claims == nil {
 			return nil, false
 		}
-		caller := &callerToken{value: contexts[0]}
-		if claims.Exp != 0 {
-			caller.expiresAt = time.Unix(int64(claims.Exp), 0)
-		}
-		scope.caller.Store(caller)
+		scope.expiresAt.Store(int64(claims.Exp))
 	}
 	if len(callers) == 1 {
 		session, app, ok := runtimecontract.ParseCallerHeader(callers[0])
@@ -351,6 +343,7 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 				}
 			}
 			defer scope.ended.Store(true)
+			go scope.keepCaller(r.Context())
 			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
 			for name := range r.Header {
 				if strings.EqualFold(name, protocol.HeaderAuthorization) || strings.HasPrefix(strings.ToLower(name), "x-holon-") {

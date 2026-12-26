@@ -124,13 +124,13 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 	defer cancel()
 	sent, err := p.open(ctx, p.holon, method, name, params)
 	if err != nil {
-		return nil, p.explain(err)
+		return nil, p.explain(method, err)
 	}
 	defer sent.Close()
 	for {
 		notice, result, err := sent.next(ctx)
 		if err != nil {
-			return nil, p.explain(fmt.Errorf("%s: %s: %w", p.name, method, err))
+			return nil, p.explain(method, fmt.Errorf("%s: %s: %w", p.name, method, err))
 		}
 		if notice == nil {
 			return result, nil
@@ -138,10 +138,21 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 	}
 }
 
-// explain says why an app that was asked itself, for want of Holon's endpoint, has no such task or method.
-func (p *peer) explain(err error) error {
-	if answer, ok := errors.AsType[*jsonrpc.Error](err); ok && p.holon == p.endpoint &&
-		(answer.Code == jsonrpc.CodeMethodNotFound || strings.Contains(string(answer.Data), `"`+notATask+`"`)) {
+// explain tells callers of this app why a task has no answer or did not start, if err is Holon's. It also says why an app
+// that was asked itself, for want of Holon's endpoint, has no such method.
+func (p *peer) explain(method string, err error) error {
+	answer, ok := errors.AsType[*jsonrpc.Error](err)
+	if !ok {
+		return err
+	}
+	var data struct{ Reason, Limit string }
+	_ = json.Unmarshal(answer.Data, &data)
+	switch {
+	case answer.Code == jsonrpc.CodeInternalError && data.Reason != "", answer.Code == jsonrpc.CodeInvalidParams && strings.HasPrefix(method, "tasks/"):
+		return &ToolError{Message: p.name + ": " + answer.Message, Cause: ErrTaskEnded}
+	case answer.Code == codeResourceExhausted && data.Limit == "tasks":
+		return &ToolError{Message: p.name + ": " + answer.Message, Cause: ErrTaskLimit}
+	case answer.Code == jsonrpc.CodeMethodNotFound && p.holon == p.endpoint:
 		return fmt.Errorf("%w (Holon keeps an app's tasks and serves its events, and %s is not set)", err, appsURLEnv)
 	}
 	return err
@@ -158,7 +169,7 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 	for {
 		raw, err := p.request(ctx, "tools/call", "", sent)
 		if err != nil {
-			return "", nil, p.unstarted(err)
+			return "", nil, err
 		}
 		var task struct {
 			ResultType string `json:"resultType"`

@@ -8,11 +8,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/clientcredentials"
 )
 
 const (
@@ -22,26 +23,21 @@ const (
 	// runKey holds the ID of the task that Holon makes a call for, which tasks/cancel names.
 	runKey = "sh.holon/run"
 
-	notATask = "not_a_task"
-
 	taskPollInterval = time.Second
 	// taskPollRetries is how many failures in a row the wait for a task outlasts, for 15 to 30 seconds.
 	taskPollRetries = 5
 )
 
-// Why a task has no answer, or was not started. A function's own error is returned as from a plain call. All but
-// ErrNotATask come in a [ToolError], so a function that returns one tells its own caller what happened.
+// Why a task has no answer. Each comes in a [ToolError] that says more, so a function that returns it tells its caller. A
+// function's own error is returned as from a plain call.
 var (
-	// ErrTaskEnded says that the task has no answer and never will have one, so its ID can be forgotten: a caller
-	// cancelled it, a crash or a deploy cut it, it ran for too long, its result is larger than Holon keeps, or Holon has
-	// no such task for this caller. How much the function did is unknown, and Holon does not run it again.
+	// ErrTaskEnded says that the task never will have an answer: a caller cancelled it, a crash or a deploy cut it, it ran
+	// for too long, its result is larger than Holon keeps, or Holon has no such task for this caller.
 	ErrTaskEnded = errors.New("the task has ended without an answer")
 	// ErrTaskCancelled is the [ErrTaskEnded] of a task that a caller cancelled.
-	ErrTaskCancelled = fmt.Errorf("%w: it was cancelled", ErrTaskEnded)
+	ErrTaskCancelled error = &ToolError{Message: "the task was cancelled", Cause: ErrTaskEnded}
 	// ErrTaskLimit says that too many tasks are running, so the function did not start.
 	ErrTaskLimit = errors.New("too many tasks are running")
-	// ErrNotATask says that the function is not declared [WithTask], or no longer is, so it did not start.
-	ErrNotATask = errors.New("the function cannot be started as a task")
 )
 
 // ToolCaller calls a server's tools. The one that the clients of holon types generate need for tasks, watches and events is
@@ -84,7 +80,7 @@ func (f TaskFunc[In, Out]) Start(ctx context.Context, in In) (*Task[Out], error)
 		if _, err := f.call(ctx, answered{result}, in); err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%s.%s answered at once: %w", p.name, params.Name, ErrNotATask)
+		return nil, fmt.Errorf("%s.%s ran, but not as a task", p.name, params.Name)
 	}
 	return f.Get(id), nil
 }
@@ -137,36 +133,26 @@ func (t *Task[Out]) Result(ctx context.Context) (Out, error) {
 // false, the function is still running, unless err says why that isn't known.
 func (t *Task[Out]) Poll(ctx context.Context) (out Out, done bool, err error) {
 	out, state, err := t.poll(ctx)
-	return out, state.ended() || errors.Is(err, ErrTaskEnded), err
+	return out, state.ended(), err
 }
 
 // Cancel asks the function to stop, by ending its ctx. The task has ended only once the function has returned: with
 // [ErrTaskCancelled], or with its result if it finished anyway.
 func (t *Task[Out]) Cancel(ctx context.Context) error {
-	_, _, err := t.ask(ctx, "tasks/cancel")
+	p, _, err := peerOf(ctx, t.caller)
+	if err != nil {
+		return err
+	}
+	_, err = p.request(ctx, "tasks/cancel", t.id, map[string]any{"taskId": t.id})
 	return err
 }
 
-// ask sends a tasks/* method for the task to its app. The [tasks extension] has one error for an ID that is no task's.
-//
-// [tasks extension]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
-func (t *Task[Out]) ask(ctx context.Context, method string) (*peer, json.RawMessage, error) {
+func (t *Task[Out]) poll(ctx context.Context) (out Out, state taskState, err error) {
 	p, _, err := peerOf(ctx, t.caller)
 	if err != nil {
-		return nil, nil, err
+		return out, state, err
 	}
-	if t.id == "" { // It is sent in a header too, which must not be empty.
-		return nil, nil, p.told(ErrTaskEnded, "no task has an empty ID")
-	}
-	raw, err := p.request(ctx, method, t.id, map[string]any{"taskId": t.id})
-	if answer, ok := errors.AsType[*jsonrpc.Error](err); ok && answer.Code == jsonrpc.CodeInvalidParams {
-		return nil, nil, p.told(ErrTaskEnded, answer.Message)
-	}
-	return p, raw, err
-}
-
-func (t *Task[Out]) poll(ctx context.Context) (out Out, state taskState, err error) {
-	p, raw, err := t.ask(ctx, "tasks/get")
+	raw, err := p.request(ctx, "tasks/get", t.id, map[string]any{"taskId": t.id})
 	if err != nil {
 		return out, state, err
 	}
@@ -180,15 +166,14 @@ func (t *Task[Out]) poll(ctx context.Context) (out Out, state taskState, err err
 		}
 		out, err = t.decode(ctx, state.Result)
 	case "cancelled":
-		err = p.told(ErrTaskCancelled, "the task was cancelled")
+		err = ErrTaskCancelled
 	case "failed":
 		if state.Error == nil {
 			return out, state, fmt.Errorf("%s: a failed task has no error", p.name)
 		}
-		err = state.Error
-		if reason, _ := said(state.Error); state.Error.Code == jsonrpc.CodeInternalError && reason != "" {
-			err = p.told(ErrTaskEnded, state.Error.Message)
-		}
+		err = p.explain("", state.Error)
+	case "input_required":
+		err = fmt.Errorf("%s: the task asks a question, which a started function cannot", p.name)
 	}
 	return out, state, err
 }
@@ -203,39 +188,7 @@ type taskState struct {
 	Error          *jsonrpc.Error      `json:"error"`
 }
 
-func (s taskState) ended() bool {
-	return s.Status == "completed" || s.Status == "failed" || s.Status == "cancelled"
-}
-
-// said returns what Holon adds to an error of its own: the reason a task ended or didn't start, or the limit it is over.
-func said(answer *jsonrpc.Error) (reason, limit string) {
-	var data struct {
-		Reason string `json:"reason"`
-		Limit  string `json:"limit"`
-	}
-	_ = json.Unmarshal(answer.Data, &data)
-	return data.Reason, data.Limit
-}
-
-// told is what became of a task, in Holon's words, as an error that callers of this app may read.
-func (p *peer) told(what error, message string) error {
-	return &ToolError{Message: p.name + ": " + message, Cause: what}
-}
-
-// unstarted gives the name that the package has for why a task was not started, if Holon says so.
-func (p *peer) unstarted(err error) error {
-	answer, ok := errors.AsType[*jsonrpc.Error](err)
-	if !ok {
-		return err
-	}
-	switch reason, limit := said(answer); {
-	case answer.Code == codeResourceExhausted && limit == "tasks":
-		return p.told(ErrTaskLimit, answer.Message)
-	case answer.Code == jsonrpc.CodeInvalidParams && reason == notATask:
-		return fmt.Errorf("%w: %w", ErrNotATask, err)
-	}
-	return err
-}
+func (s taskState) ended() bool { return s.Status != "" && s.Status != "working" }
 
 // answered is a [ToolCaller] that gives a result that is already there, for a generated client to decode.
 type answered struct{ result *mcp.CallToolResult }
@@ -271,10 +224,7 @@ func (a *App) holonCalls(next mcp.MethodHandler) mcp.MethodHandler {
 			return next(ctx, method, req)
 		}
 		if must, _ := call.Meta[startKey].(bool); must {
-			return nil, &jsonrpc.Error{
-				Code: jsonrpc.CodeInvalidParams, Message: call.Name + " cannot be started as a task here: only Holon keeps tasks",
-				Data: json.RawMessage(`{"reason":"` + notATask + `"}`),
-			}
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: call.Name + " cannot be started as a task here: only Holon keeps tasks"}
 		}
 		if function, _ := a.functions.Load(call.Name); asksNow(call) && (function == nil || !function.(offered).now) {
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: call.Name + " is not an event source"}
@@ -283,9 +233,6 @@ func (a *App) holonCalls(next mcp.MethodHandler) mcp.MethodHandler {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithCancel(ctx)
 			defer cancel()
-			if scope, _ := ctx.Value(scopeKey{}).(*requestScope); scope != nil {
-				go scope.keepCaller(ctx)
-			}
 			if _, taken := a.runs.LoadOrStore(id, cancel); !taken {
 				defer a.runs.Delete(id)
 			}
@@ -294,45 +241,29 @@ func (a *App) holonCalls(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
-// keepCaller keeps the identity of whoever a task runs for until ctx ends with the task. Holon signs one for a few minutes,
-// and exchanges it for the next as long as the task runs ([RFC 8693 §2.1]).
+// keepCaller exchanges the identity of a call that goes on for the next one, which Holon gives only while the call is a
+// task that runs ([RFC 8693 §2.1]).
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
 func (s *requestScope) keepCaller(ctx context.Context) {
-	apps := strings.TrimSuffix(os.Getenv(appsURLEnv), "/")
-	for caller := s.caller.Load(); apps != "" && caller != nil && time.Now().Before(caller.expiresAt); caller = s.caller.Load() {
-		select {
-		case <-ctx.Done():
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Transport: direct})
+	for left := s.left(); left > 0 && sleep(ctx, max(time.Second, left/2)) == nil; left = s.left() {
+		exchange := clientcredentials.Config{TokenURL: os.Getenv(appsURLEnv) + "/auth/token", AuthStyle: oauth2.AuthStyleInParams, EndpointParams: url.Values{
+			"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+			"subject_token":      {*s.token.Load()},
+			"subject_token_type": {"urn:ietf:params:oauth:token-type:jwt"},
+		}}
+		next, err := exchange.Token(ctx)
+		if refused, ok := errors.AsType[*oauth2.RetrieveError](err); ok && refused.Response.StatusCode == http.StatusBadRequest {
 			return
-		case <-time.After(max(time.Second, time.Until(caller.expiresAt)/2)): // Halfway, which leaves time to ask again.
-		}
-		if next, err := caller.exchange(apps + "/auth/token"); err == nil {
-			s.caller.Store(next)
+		} else if err == nil {
+			s.token.Store(&next.AccessToken)
+			s.expiresAt.Store(next.Expiry.Unix())
 		}
 	}
 }
 
-func (c *callerToken) exchange(endpoint string) (*callerToken, error) {
-	client := http.Client{Transport: direct, Timeout: 10 * time.Second}
-	response, err := client.PostForm(endpoint, url.Values{
-		"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
-		"subject_token":      {c.value},
-		"subject_token_type": {"urn:ietf:params:oauth:token-type:jwt"},
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, errors.New(response.Status)
-	}
-	var issued struct {
-		Token     string        `json:"access_token"`
-		ExpiresIn time.Duration `json:"expires_in"`
-	}
-	err = json.NewDecoder(response.Body).Decode(&issued)
-	return &callerToken{issued.Token, time.Now().Add(issued.ExpiresIn * time.Second)}, err
-}
+func (s *requestScope) left() time.Duration { return time.Until(time.Unix(s.expiresAt.Load(), 0)) }
 
 type cancelParams struct {
 	mcp.ParamsBase

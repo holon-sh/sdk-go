@@ -274,13 +274,13 @@ func (s *Subscription[Row]) open(ctx context.Context) error {
 	sent, err := s.peer.open(ctx, s.peer.holon, "events/stream", s.name, params)
 	if err != nil {
 		cancel()
-		return s.peer.explain(err)
+		return s.peer.explain("", err)
 	}
 	s.stream = &eventStream{exchange: sent, ctx: ctx, cancel: cancel}
 	for s.stream.silence == 0 {
 		if _, err := s.read(); err != nil {
 			s.close()
-			return s.peer.explain(fmt.Errorf("%s.%s: %w", s.peer.name, s.name, err))
+			return s.peer.explain("", fmt.Errorf("%s.%s: %w", s.peer.name, s.name, err))
 		}
 	}
 	return nil
