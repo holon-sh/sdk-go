@@ -1,9 +1,11 @@
 package holon_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -99,25 +101,30 @@ func TestSubscriptionStreams(t *testing.T) {
 	ended := message{Method: "notifications/events/terminated", Params: object{"error": rpcError{Code: -32024, Message: "No longer allowed."}}}
 	heartbeat := message{Method: "notifications/events/heartbeat", Params: object{"cursor": "h"}}
 	failing := message{Method: "notifications/events/error", Params: object{"error": rpcError{Code: -32603, Message: "Try again."}}}
+	broken := message{ID: 1, Error: &rpcError{Code: -32603, Message: "Try again."}}
 	for name, tc := range map[string]struct {
-		streams [][]message // the messages of each stream, the first of which then ends
-		cursors []any       // what each stream was asked to go on from
+		streams [][]message // the messages of each stream of a loop, the first of which then ends
+		cursors []any       // what each of them was asked to go on from
 		events  int
 		err     string
 	}{
-		"terminated":      {[][]message{{active(1000, "a"), failing, event("1", row{1}), ended}}, []any{nil}, 1, "No longer allowed."},
-		"heartbeat moves": {[][]message{{active(1000, "a"), heartbeat}, {active(1000, "b"), ended}}, []any{nil, "h"}, 0, "No longer allowed."},
-		"null cursor":     {[][]message{{active(1000, "a"), event("1", row{1})}, {active(1000, nil), ended}}, []any{nil, "1"}, 1, "No longer allowed."},
-		"wrong row":       {[][]message{{active(1000, "a"), event("1", "text")}}, []any{nil}, 0, `shop.placed: event "1"`},
-		"later refusal": {[][]message{{active(1000, "a")}, {{ID: 1, Error: &rpcError{Code: -32023, Message: "No such event."}}}}, []any{nil, "a"}, 0,
+		"terminated":      {[][]message{{active(1000, "a"), failing, event("1", row{1}), ended}}, []any{"start"}, 1, "No longer allowed."},
+		"heartbeat moves": {[][]message{{active(1000, "a"), heartbeat}, {active(1000, "b"), ended}}, []any{"start", "h"}, 0, "No longer allowed."},
+		"null cursor":     {[][]message{{active(1000, "a"), event("1", row{1})}, {active(1000, nil), ended}}, []any{"start", "1"}, 1, "No longer allowed."},
+		"wrong row":       {[][]message{{active(1000, "a"), event("1", "text")}}, []any{"start"}, 0, `shop.placed: event "1"`},
+		"later refusal": {[][]message{{active(1000, "a")}, {{ID: 1, Error: &rpcError{Code: -32023, Message: "No such event."}}}}, []any{"start", "a"}, 0,
 			"No such event."},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var asked []any
 				session := inMemory(t, &platform{t: t, answer: func(w http.ResponseWriter, _ *http.Request, m message) bool {
-					asked = append(asked, m.Params["cursor"])
 					send := stream(w)
+					if m.Params["cursor"] == nil {
+						send(active(1000, "start"))
+						return true
+					}
+					asked = append(asked, m.Params["cursor"])
 					for _, message := range tc.streams[len(asked)-1] {
 						send(message)
 					}
@@ -139,28 +146,62 @@ func TestSubscriptionStreams(t *testing.T) {
 			})
 		})
 	}
-	synctest.Test(t, func(t *testing.T) {
-		silent := true
-		session := inMemory(t, &platform{t: t, answer: func(w http.ResponseWriter, r *http.Request, _ message) bool {
-			send := stream(w)
-			send(active(1, "a"))
-			if silent {
-				silent = false
-				<-r.Context().Done()
+	t.Run("silent", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			opened, open := 0, 0
+			session := inMemory(t, &platform{t: t, answer: func(w http.ResponseWriter, r *http.Request, _ message) bool {
+				opened++
+				open++
+				defer func() { open-- }()
+				send := stream(w)
+				send(active(1, "a"))
+				if opened < 3 {
+					<-r.Context().Done()
+				} else {
+					send(ended)
+				}
 				return true
+			}})
+			sub, err := subscribe(t.Context(), session, after{})
+			if err != nil {
+				t.Fatal(err)
 			}
-			send(ended)
-			return true
-		}})
-		started := time.Now()
-		sub, err := subscribe(t.Context(), session, after{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for range sub.All() {
-		}
-		if waited := time.Since(started); waited < 3*time.Second || waited > 4*time.Second || silent {
-			t.Errorf("a silent stream was left after %v", waited)
+			if synctest.Wait(); open != 0 {
+				t.Error("a subscription that nothing loops over holds a stream open")
+			}
+			started := time.Now()
+			for range sub.All() {
+			}
+			if waited := time.Since(started); waited < 3*time.Second || waited > 4*time.Second || opened != 3 {
+				t.Errorf("a silent stream was left after %v, %d opened", waited, opened)
+			}
+		})
+	})
+	t.Run("away", func(t *testing.T) {
+		var logs bytes.Buffer
+		before := slog.Default()
+		defer slog.SetDefault(before)
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		synctest.Test(t, func(t *testing.T) {
+			asked := 0
+			session := inMemory(t, &platform{t: t, answer: func(w http.ResponseWriter, _ *http.Request, _ message) bool {
+				switch asked++; asked {
+				case 1, 2:
+					http.Error(w, "no app here yet", http.StatusBadGateway)
+				case 3:
+					respond(w, broken)
+				default:
+					stream(w)(active(1000, "a"))
+				}
+				return true
+			}})
+			sub, err := subscribe(t.Context(), session, after{})
+			if err != nil || sub.Cursor() != "a" || asked != 4 {
+				t.Errorf("after %d requests: %v", asked, err)
+			}
+		})
+		if got := strings.Count(logs.String(), "subscribing to shop.placed failed and is tried again until it works"); got != 1 {
+			t.Errorf("%d warnings:\n%s", got, logs.String())
 		}
 	})
 }
