@@ -203,6 +203,11 @@ func TestEvents(t *testing.T) {
 	}
 	app.add()
 	app.add()
+	type quiet struct {
+		Rows []row `json:"rows,omitempty"`
+	}
+	app.Fn.Read("Say nothing.", func(context.Context, after) (quiet, error) { return quiet{}, nil }, holon.WithName("quiet"),
+		holon.WithNow(func(context.Context, after) (holon.Cursor, error) { return "", nil }))
 	for _, tc := range []struct {
 		params object
 		want   string
@@ -212,6 +217,7 @@ func TestEvents(t *testing.T) {
 		{object{"name": "placed", "cursor": "start", "maxEvents": 1}, "[1 1] 1 true"},
 		{object{"name": "placed", "cursor": "1", "arguments": object{"store": "sf"}}, "[2 2] 2 true"},
 		{object{"name": "placed", "cursor": "2"}, "[] 2 false"},
+		{object{"name": "quiet", "cursor": "start"}, "[] start false"},
 		{object{"name": "place"}, "-32023"},
 		{object{"name": "placed", "arguments": object{"store": "secret"}}, "-32024"},
 		{object{"name": "placed", "arguments": object{"store": "broken"}}, "-32603"},

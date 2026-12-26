@@ -198,7 +198,11 @@ func (a *App) pollEvents(ctx context.Context, session *mcp.ServerSession, asked 
 	}
 	var fields map[string]json.RawMessage
 	var rows []json.RawMessage
-	if err := errors.Join(json.Unmarshal(result.StructuredContent.(json.RawMessage), &fields), json.Unmarshal(fields[source.rows], &rows)); err != nil {
+	err = json.Unmarshal(result.StructuredContent.(json.RawMessage), &fields)
+	if listed := fields[source.rows]; listed != nil { // an empty list can be left out
+		err = json.Unmarshal(listed, &rows)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if asked.MaxEvents > 0 {
