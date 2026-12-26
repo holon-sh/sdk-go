@@ -34,8 +34,8 @@ var direct = &http.Transport{
 	ExpectContinueTimeout: 1 * time.Second,
 }
 
-// ErrNotBound is the error [Connect] wraps when the environment names no endpoint for a dependency.
-var ErrNotBound = errors.New("not bound")
+// ErrNotBound is the error a call wraps when the environment names no endpoint for a dependency.
+var ErrNotBound error = refusal("not bound")
 
 // ConnectOption configures [Connect].
 type ConnectOption func(*connecting)
@@ -59,7 +59,8 @@ func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 
 // Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
 // endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
-// "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset the error wraps [ErrNotBound].
+// "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset, as when Holon starts the app to read
+// its functions, each call returns an error that wraps [ErrNotBound].
 // Holon keeps the tasks of an app and serves its events, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at
 // the endpoint if that is unset.
 //
@@ -70,12 +71,12 @@ func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 // lists. Resource subscriptions are not supported. The caller closes the session.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
-	endpoint := os.Getenv(variable)
+	endpoint, unbound := os.Getenv(variable), error(nil)
 	if endpoint == "" {
-		return nil, fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, variable)
+		endpoint, unbound = "http://unbound.invalid", fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, variable)
 	}
 	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
-	options := connecting{http: peerTransport{token: token}}
+	options := connecting{http: peerTransport{token: token, unbound: unbound}}
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -296,7 +297,8 @@ func AsApp(ctx context.Context) context.Context {
 }
 
 type peerTransport struct {
-	token string
+	token   string
+	unbound error
 }
 
 func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -305,10 +307,12 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	scope, _ := ctx.Value(scopeKey{}).(*requestScope)
 	r = r.Clone(ctx)
 	switch {
+	case t.unbound != nil:
+		return refuse(r, t.unbound)
 	case as != nil && as.asApp:
 	case as != nil:
 		if as.subject == "" {
-			return refuse(r, "ActAs needs the subject of a person")
+			return refuse(r, refusal("ActAs needs the subject of a person"))
 		}
 		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
 		if as.actor != "" {
@@ -317,12 +321,12 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case scope != nil && scope.token != "":
 		if scope.ended.Load() {
 			if scope.identity.Principal != nil {
-				return refuse(r, "the request this call began in has ended; pass holon.ActAs or holon.AsApp")
+				return refuse(r, refusal("the request this call began in has ended; pass holon.ActAs or holon.AsApp"))
 			}
 			break
 		}
 		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
-			return refuse(r, "the active request's caller context has expired; pass holon.ActAs or holon.AsApp")
+			return refuse(r, refusal("the active request's caller context has expired; pass holon.ActAs or holon.AsApp"))
 		}
 		r.Header.Set(runtimecontract.ContextHeader, scope.token)
 	}
@@ -338,7 +342,7 @@ type refusal string
 func (r refusal) Error() string { return string(r) }
 
 // refuse closes r's body, as [http.RoundTripper] requires, and returns reason as the call's error.
-func refuse(r *http.Request, reason refusal) (*http.Response, error) {
+func refuse(r *http.Request, reason error) (*http.Response, error) {
 	if r.Body != nil {
 		r.Body.Close()
 	}
