@@ -257,8 +257,8 @@ func paramsOf[In, Out any](ctx context.Context, call func(context.Context, ToolC
 	return sent.params, nil
 }
 
-// holonCalls handles what Holon says in the _meta of a call: that it is a task's, which tasks/cancel can then end, or
-// that it asks an event source where now is. A call that has to become a task is refused, because an app keeps none.
+// holonCalls handles what Holon says in the _meta of a call: that it is a task's, which tasks/cancel can then end. A
+// call that has to become a task is refused, because an app keeps none.
 func (a *App) holonCalls(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		call, ok := req.GetParams().(*mcp.CallToolParamsRaw)
@@ -270,9 +270,6 @@ func (a *App) holonCalls(next mcp.MethodHandler) mcp.MethodHandler {
 				Code: jsonrpc.CodeInvalidParams, Message: call.Name + " cannot be started as a task here: only Holon keeps tasks",
 				Data: json.RawMessage(`{"reason":"` + notATask + `"}`),
 			}
-		}
-		if function, _ := a.functions.Load(call.Name); asksNow(call) && (function == nil || !function.(offered).now) {
-			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: call.Name + " is not an event source"}
 		}
 		if id, _ := call.Meta[runKey].(string); id != "" {
 			var cancel context.CancelFunc

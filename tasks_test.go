@@ -315,19 +315,11 @@ func TestStartIsCheckedAsACall(t *testing.T) {
 func TestCallsForHolon(t *testing.T) {
 	app := newReports()
 	session := connect(t, holontest.New(t, app.App))
-	refused := func(meta mcp.Meta, tool string) *jsonrpc.Error {
-		_, err := session.CallTool(t.Context(), &mcp.CallToolParams{Meta: meta, Name: tool, Arguments: shopIn{"sf"}})
-		answer, _ := errors.AsType[*jsonrpc.Error](err)
-		if answer == nil || answer.Code != jsonrpc.CodeInvalidParams {
-			t.Fatalf("%s with %v: %v", tool, meta, err)
-		}
-		return answer
+	_, err := session.CallTool(t.Context(), &mcp.CallToolParams{Meta: mcp.Meta{"sh.holon/task": true}, Name: "export", Arguments: shopIn{"sf"}})
+	refused, _ := errors.AsType[*jsonrpc.Error](err)
+	if refused == nil || refused.Code != jsonrpc.CodeInvalidParams || !sameJSON(string(refused.Data), `{"reason":"not_a_task"}`) {
+		t.Errorf("start at the app: %v", err)
 	}
-	if answer := refused(mcp.Meta{"sh.holon/task": true}, "export"); !sameJSON(string(answer.Data), `{"reason":"not_a_task"}`) {
-		t.Errorf("start at the app has data %s", answer.Data)
-	}
-	refused(mcp.Meta{"sh.holon/now": true}, "export")
-	refused(mcp.Meta{"sh.holon/now": true}, "unknown")
 	if len(app.started) != 0 {
 		t.Error("a refused call ran")
 	}

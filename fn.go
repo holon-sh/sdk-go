@@ -7,6 +7,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -97,8 +98,8 @@ func (f Fn) WriteConfirmed[In, Out any](
 
 // offered is what an app keeps of a function it offers.
 type offered struct {
-	inline int64 // the most bytes of files a call can hold
-	now    bool  // whether it has WithNow
+	inline int64        // the most bytes of files a call can hold
+	source *eventSource // set if it has WithNow
 }
 
 type config struct {
@@ -294,12 +295,6 @@ func offer[In, Out any](
 	if cfg.task {
 		marks["task"] = true
 	}
-	if cfg.nowType != nil {
-		if err := checkEventSource[In](cfg, inSchema, outSchema); err != nil {
-			fail("%s %w", name, err)
-		}
-		marks["now"] = true
-	}
 	meta[fnMetaKey] = marks
 	if cfg.page {
 		if app.frontend.files == nil {
@@ -328,32 +323,19 @@ func offer[In, Out any](
 	if cfg.effect != effectRead {
 		hints.DestructiveHint = new(cfg.effect == effectDestructive)
 	}
-	if _, taken := app.functions.LoadOrStore(name, offered{inline: int64(inline), now: cfg.now != nil}); taken {
-		fail("duplicate function name %q", name)
-	}
-	app.server.AddTool(&mcp.Tool{
-		Name:         name,
-		Title:        cfg.title,
-		Description:  strings.TrimSpace(description),
-		Annotations:  hints,
-		Meta:         meta,
-		InputSchema:  inSchema,
-		OutputSchema: outSchema,
-	}, handler(name, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		readable, unmarshalers := false, inputUnmarshalers
+	description = strings.TrimSpace(description)
+	decode := func(raw json.RawMessage, readable *bool) (In, error) {
+		unmarshalers := inputUnmarshalers
 		if inline > 0 {
-			unmarshalers = fileUnmarshalers(inputs, &readable)
+			unmarshalers = fileUnmarshalers(inputs, readable)
 		}
-		in, err := decodeAndValidate[In](validateRaw, req.Params.Arguments, unmarshalers)
+		return decodeAndValidate[In](validateRaw, raw, unmarshalers)
+	}
+	serve := handler(name, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		readable := false
+		in, err := decode(req.Params.Arguments, &readable)
 		if err != nil {
 			return nil, err
-		}
-		if asksNow(req.Params) {
-			at, err := cfg.now(context.WithValue(ctx, runningKey{}, running{name + "'s now", effectRead}), in)
-			if err != nil {
-				return nil, err
-			}
-			return positioned[Out](at, outputKind)
 		}
 		if cfg.confirms {
 			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
@@ -379,7 +361,38 @@ func offer[In, Out any](
 			return embedFile(ctx, returned, cfg.contentFn)
 		}
 		return packSuccess(out, outputKind, validateOut, cfg.contentFn)
-	}))
+	})
+	offers := offered{inline: int64(inline)}
+	if cfg.nowType != nil {
+		rows, row, err := checkEventSource[In](cfg, inSchema, outSchema)
+		if err != nil {
+			fail("%s %w", name, err)
+		}
+		takes := *inputs
+		takes.Properties = maps.Clone(inputs.Properties)
+		delete(takes.Properties, sinceField)
+		now := handler(name+"'s now", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			in, err := decode(req.Params.Arguments, new(bool))
+			if err != nil {
+				return nil, err
+			}
+			at, err := cfg.now(context.WithValue(ctx, runningKey{}, running{name + "'s now", effectRead}), in)
+			return &mcp.CallToolResult{StructuredContent: at}, err
+		})
+		offers.source = &eventSource{listedEvent{name, description, []string{"poll"}, &takes, row}, rows, now, serve}
+	}
+	if _, taken := app.functions.LoadOrStore(name, offers); taken {
+		fail("duplicate function name %q", name)
+	}
+	app.server.AddTool(&mcp.Tool{
+		Name:         name,
+		Title:        cfg.title,
+		Description:  description,
+		Annotations:  hints,
+		Meta:         meta,
+		InputSchema:  inSchema,
+		OutputSchema: outSchema,
+	}, serve)
 	return Func[In, Out]{name}
 }
 

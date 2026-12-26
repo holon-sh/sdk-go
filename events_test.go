@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -12,9 +14,6 @@ import (
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
-	"github.com/holon-sh/sdk-go/holontest"
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type page struct{ Result []row }
@@ -169,30 +168,56 @@ func TestSubscriptionStreams(t *testing.T) {
 	})
 }
 
-func TestNow(t *testing.T) {
+func TestEvents(t *testing.T) {
 	app := newShop()
-	session := connect(t, holontest.New(t, app.App))
-	ask := func(store string) (*mcp.CallToolResult, error) {
-		return session.CallTool(t.Context(), &mcp.CallToolParams{
-			Meta: mcp.Meta{"sh.holon/now": true}, Name: "placed", Arguments: after{Store: store},
-		})
+	_, p := behindHolon(t, app.App)
+	ask := func(method string, params object) message {
+		params["_meta"] = object{"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": object{}}
+		header := http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}, "Mcp-Protocol-Version": {"2026-07-28"}}
+		return p.forward(t.Context(), header, message{ID: 1, Method: method, Params: params})
 	}
-	for _, position := range []any{nil, "1"} {
-		result, err := ask("sf")
-		if err != nil {
-			t.Fatal(err)
+	extensions := ask("server/discover", object{}).Result["capabilities"].(object)["extensions"]
+	if want := (object{"io.modelcontextprotocol/events": object{}}); !reflect.DeepEqual(extensions, want) {
+		t.Errorf("extensions = %v, want %v", extensions, want)
+	}
+	listed, _ := json.Marshal(ask("events/list", object{}).Result["events"])
+	if want := `[{"name": "placed", "description": "Orders placed in a store, oldest first.", "delivery": ["poll"],
+		"inputSchema": {"type": "object", "properties": {"store": {"type": "string"}}, "additionalProperties": false},
+		"payloadSchema": {"type": "object", "properties": {"id": {"type": "integer", "minimum": -9223372036854776000, "maximum": 9223372036854776000}}, "required": ["id"], "additionalProperties": false}}]`; !sameJSON(string(listed), want) {
+		t.Errorf("events = %s, want %s", listed, want)
+	}
+
+	poll := func(params object) string {
+		answer := ask("events/poll", params)
+		if answer.Error != nil {
+			return fmt.Sprint(answer.Error.Code)
 		}
-		got, _ := json.Marshal([]any{result.Meta["sh.holon/now"], result.StructuredContent, result.IsError})
-		if want, _ := json.Marshal([]any{object{"position": position}, object{"result": []any{}}, false}); !sameJSON(string(got), string(want)) {
-			t.Errorf("now = %s, want %s", got, want)
+		ids := []any{}
+		for _, event := range answer.Result["events"].([]any) {
+			ids = append(ids, event.(object)["eventId"], event.(object)["data"].(object)["id"])
 		}
-		app.add()
+		return fmt.Sprintf("%v %v %v", ids, answer.Result["cursor"], answer.Result["hasMore"])
 	}
-	if refused, err := ask("secret"); err != nil || !refused.IsError || text(refused) != "You can't see this store." {
-		t.Errorf("refusing now: %+v, %v", refused, err)
+	if got := poll(object{"name": "placed"}); got != "[] start false" {
+		t.Errorf("without rows: %s", got)
 	}
-	_, err := ask("broken")
-	if crash, ok := errors.AsType[*jsonrpc.Error](err); !ok || crash.Code != jsonrpc.CodeInternalError {
-		t.Errorf("failing now: %v", err)
+	app.add()
+	app.add()
+	for _, tc := range []struct {
+		params object
+		want   string
+	}{
+		{object{"name": "placed", "cursor": nil, "arguments": nil}, "[] 2 false"},
+		{object{"name": "placed", "cursor": "start"}, "[1 1 2 2] 2 true"},
+		{object{"name": "placed", "cursor": "start", "maxEvents": 1}, "[1 1] 1 true"},
+		{object{"name": "placed", "cursor": "1", "arguments": object{"store": "sf"}}, "[2 2] 2 true"},
+		{object{"name": "placed", "cursor": "2"}, "[] 2 false"},
+		{object{"name": "place"}, "-32023"},
+		{object{"name": "placed", "arguments": object{"store": "secret"}}, "-32024"},
+		{object{"name": "placed", "arguments": object{"store": "broken"}}, "-32603"},
+	} {
+		if got := poll(tc.params); got != tc.want {
+			t.Errorf("%v: %s, want %s", tc.params, got, tc.want)
+		}
 	}
 }

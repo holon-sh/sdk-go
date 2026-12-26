@@ -111,7 +111,7 @@ func TestMarks(t *testing.T) {
 		"export": map[string]any{"effect": "destructive", "output": "object", "confirm": false, "task": true},
 		"wipe":   map[string]any{"effect": "destructive", "output": "object", "confirm": true, "task": true},
 		"hello":  map[string]any{"effect": "read", "output": "object", "confirm": false},
-		"f":      map[string]any{"effect": "read", "output": "object", "confirm": false, "now": true},
+		"f":      map[string]any{"effect": "read", "output": "object", "confirm": false},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("marks = %v, want %v", got, want)
