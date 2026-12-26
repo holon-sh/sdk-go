@@ -6,10 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -251,46 +249,6 @@ func started(function string, id any) *mcp.CallToolResult {
 
 func taskAt(id string, began int64, resultType string) *taskWire {
 	return &taskWire{ResultType: resultType, TaskID: id, Status: TaskWorking, CreatedAt: time.UnixMilli(began).UTC(), LastUpdatedAt: time.Now().UTC()}
-}
-
-// answerCalls refuses a client that does not support tasks before the function runs, and answers a call with the task that
-// it started. It also makes two checks that the MCP server makes for no custom method: that there are params, and that
-// the Mcp-Name header names what the body does, because Holon decides by the header whose access rule applies.
-func (a *App) answerCalls(next mcp.MethodHandler) mcp.MethodHandler {
-	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		if (method == "events/poll" || strings.HasPrefix(method, "tasks/")) && reflect.ValueOf(req.GetParams()).IsNil() {
-			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: method + " needs params"}
-		}
-		needsTasks, message, about := false, "The client does not support MCP tasks", ""
-		switch params := req.GetParams().(type) {
-		case *mcp.CallToolParamsRaw:
-			needsTasks = a.function(params.Name).task != nil
-			message = params.Name + " answers with a task, so it needs a client that supports MCP tasks"
-		case *taskParams:
-			needsTasks, about = true, params.TaskID
-		case *pollEventsParams:
-			about = params.Name
-		}
-		if http := req.GetExtra(); about != "" && http != nil && nameIn(http.Header) != about {
-			return nil, &jsonrpc.Error{Code: mcp.CodeHeaderMismatch, Message: "Mcp-Name header does not match the request's body"}
-		}
-		if needsTasks {
-			client := req.(interface {
-				ClientCapabilities() *mcp.ClientCapabilities
-			}).ClientCapabilities()
-			if client == nil || client.Extensions[tasksExtension] == nil {
-				required := json.RawMessage(`{"requiredCapabilities":{"extensions":{"` + tasksExtension + `":{}}}}`)
-				return nil, &jsonrpc.Error{Code: mcp.CodeMissingRequiredClientCapabilities, Message: message, Data: required}
-			}
-		}
-		result, err := next(ctx, method, req)
-		if answer, ok := result.(*mcp.CallToolResult); ok && err == nil {
-			if task, ok := answer.StructuredContent.(*taskWire); ok {
-				return task, nil
-			}
-		}
-		return result, err
-	}
 }
 
 type taskParams struct {

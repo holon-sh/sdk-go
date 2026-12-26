@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -191,7 +192,7 @@ func NewApp(cfg AppConfig) (*App, error) {
 		confirmWithin: within,
 	}
 	app.Fn = Fn{app}
-	srv.AddReceivingMiddleware(app.offerExtensions, app.answerCalls, listenOnly)
+	srv.AddReceivingMiddleware(app.middleware)
 	if err := errors.Join(
 		mcp.AddReceivingCustomMethod(srv, "tasks/get", app.getTask),
 		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelTask),
@@ -306,16 +307,73 @@ func applyServerDefaults(cfg *AppConfig) error {
 	return nil
 }
 
-func listenOnly(next mcp.MethodHandler) mcp.MethodHandler {
+func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		if method == "resources/subscribe" || method == "resources/unsubscribe" {
+		switch method {
+		case "resources/subscribe", "resources/unsubscribe":
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound}
+		case "events/poll", "tasks/get", "tasks/cancel":
+			if !mcp.HasParams(req) {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: method + " needs params"}
+			}
+		}
+		needsTasks, message, about := false, "The client does not support MCP tasks", ""
+		switch params := req.GetParams().(type) {
+		case *mcp.CallToolParamsRaw:
+			needsTasks = a.function(params.Name).task != nil
+			message = params.Name + " answers with a task, so it needs a client that supports MCP tasks"
+		case *taskParams:
+			needsTasks, about = true, params.TaskID
+		case *pollEventsParams:
+			about = params.Name
+		}
+		// Holon decides by the Mcp-Name header whose access rule applies.
+		if http := req.GetExtra(); about != "" && http != nil && nameIn(http.Header) != about {
+			return nil, &jsonrpc.Error{Code: mcp.CodeHeaderMismatch, Message: "Mcp-Name header does not match the request's body"}
+		}
+		if needsTasks {
+			client := req.(interface {
+				ClientCapabilities() *mcp.ClientCapabilities
+			}).ClientCapabilities()
+			if client == nil || client.Extensions[tasksExtension] == nil {
+				required := json.RawMessage(`{"requiredCapabilities":{"extensions":{"` + tasksExtension + `":{}}}}`)
+				return nil, &jsonrpc.Error{Code: mcp.CodeMissingRequiredClientCapabilities, Message: message, Data: required}
+			}
 		}
 		result, err := next(ctx, method, req)
-		if r, _ := result.(*mcp.InitializeResult); r != nil && r.Capabilities.Resources != nil {
-			r.Capabilities.Resources.Subscribe = false
+		if err != nil {
+			return nil, err
 		}
-		return result, err
+		switch r := result.(type) {
+		case *mcp.InitializeResult:
+			if r != nil && r.Capabilities.Resources != nil {
+				r.Capabilities.Resources.Subscribe = false
+			}
+		case *mcp.DiscoverResult:
+			if largest := a.maxInlineBytes(); largest > 0 {
+				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
+			}
+			for _, function := range a.functions.Range {
+				if function.(offered).task != nil {
+					r.Capabilities.AddExtension(tasksExtension, nil)
+				}
+				if function.(offered).source != nil {
+					r.Capabilities.AddExtension(eventsExtension, nil)
+				}
+			}
+		case *mcp.CallToolResult:
+			if task, ok := r.StructuredContent.(*taskWire); ok {
+				return task, nil
+			}
+		case *mcp.ListToolsResult:
+			if client := req.(*mcp.ListToolsRequest).ClientCapabilities(); client != nil {
+				if _, declared := file.Declared(client.Extensions); declared {
+					break
+				}
+			}
+			r.Tools = withoutFiles(r.Tools)
+		}
+		return result, nil
 	}
 }
 

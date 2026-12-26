@@ -143,37 +143,6 @@ func applyFileTags(sf reflect.StructField, prop *jsonschema.Schema, where string
 	return nil
 }
 
-func (a *App) offerExtensions(next mcp.MethodHandler) mcp.MethodHandler {
-	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		result, err := next(ctx, method, req)
-		if err != nil {
-			return nil, err
-		}
-		switch r := result.(type) {
-		case *mcp.DiscoverResult:
-			if largest := a.maxInlineBytes(); largest > 0 {
-				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
-			}
-			for _, function := range a.functions.Range {
-				if function.(offered).task != nil {
-					r.Capabilities.AddExtension(tasksExtension, nil)
-				}
-				if function.(offered).source != nil {
-					r.Capabilities.AddExtension(eventsExtension, nil)
-				}
-			}
-		case *mcp.ListToolsResult:
-			if client := req.(*mcp.ListToolsRequest).ClientCapabilities(); client != nil {
-				if _, declared := file.Declared(client.Extensions); declared {
-					break
-				}
-			}
-			r.Tools = withoutFiles(r.Tools)
-		}
-		return result, nil
-	}
-}
-
 func withoutFiles(tools []*mcp.Tool) []*mcp.Tool {
 	listed := []*mcp.Tool{}
 	for _, tool := range tools {
