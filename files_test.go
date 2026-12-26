@@ -280,6 +280,12 @@ func TestReturnedFile(t *testing.T) {
 	}
 }
 
+func TestAcceptRejectsParameters(t *testing.T) {
+	rejects(t, reading[struct {
+		Report files.File `json:"report" accept:"application/pdf;charset=utf-8" maxSize:"4"`
+	}](), "invalid `accept`")
+}
+
 func TestFilesBetweenApps(t *testing.T) {
 	app := orders("")
 	app.Fn.Read("Export orders.", exportOrders)

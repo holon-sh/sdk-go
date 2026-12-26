@@ -29,7 +29,7 @@ const fileKeyword = "x-mcp-file"
 
 var fileApps sync.Map
 
-var acceptEntry = regexp.MustCompile(`^(\.[^\s/]+|[^\s/*]+/(\*|[^\s/*]+))$`)
+var acceptEntry = regexp.MustCompile(`^(\.[^\s/]+|[^\s/*;]+/(\*|[^\s/*;]+))$`)
 
 type fileRules struct {
 	Accept  []string `json:"accept,omitempty"`
