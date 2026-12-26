@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -253,8 +254,12 @@ func paramsOf(invoke func(ToolCaller) error) (*mcp.CallToolParams, error) {
 
 // holonCalls handles what Holon says in the _meta of a call: that it is a task's, which tasks/cancel can then end. A
 // call that has to become a task is refused, because an app keeps none.
+// It also refuses a custom method without params, which the MCP server would pass on as nil.
 func (a *App) holonCalls(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		if (method == "events/poll" || method == "tasks/cancel") && reflect.ValueOf(req.GetParams()).IsNil() {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: method + " needs params"}
+		}
 		call, ok := req.GetParams().(*mcp.CallToolParamsRaw)
 		if !ok || call == nil {
 			return next(ctx, method, req)

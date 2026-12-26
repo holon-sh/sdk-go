@@ -187,6 +187,11 @@ func TestEvents(t *testing.T) {
 		t.Errorf("events = %s, want %s", listed, want)
 	}
 
+	for _, method := range []string{"events/poll", "tasks/cancel"} {
+		if answer := p.forward(t.Context(), http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}}, message{ID: 1, Method: method}); answer.Error == nil || answer.Error.Code != -32602 {
+			t.Errorf("%s without params: %+v", method, answer)
+		}
+	}
 	poll := func(params object) string {
 		answer := ask("events/poll", params)
 		if answer.Error != nil {
