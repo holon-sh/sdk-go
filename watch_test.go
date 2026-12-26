@@ -253,6 +253,32 @@ func TestWatchOutlastsTheApp(t *testing.T) {
 	}
 }
 
+func TestWatchHungListen(t *testing.T) {
+	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
+	synctest.Test(t, func(t *testing.T) {
+		app := newShop()
+		h := app.Handler(true)
+		session := inMemory(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Mcp-Method") == "subscriptions/listen" {
+				stream(w)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				return
+			}
+			h.ServeHTTP(w, r)
+		}))
+		ctx, stop := context.WithCancel(t.Context())
+		answers := watchList(ctx, session)
+		got := <-answers
+		if got.err != nil || got.rows != 0 || got.at != 0 {
+			t.Fatalf("initial read with hung listen: %+v", got)
+		}
+		stop()
+		for range answers {
+		}
+	})
+}
+
 func TestChangesResource(t *testing.T) {
 	session := connect(t, holontest.New(t, newShop().App))
 	found, err := session.Discover(t.Context(), nil)

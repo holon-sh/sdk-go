@@ -63,6 +63,7 @@ func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(contex
 		}
 		listening, stop := context.WithCancel(ctx)
 		changed := make(chan struct{}, 1)
+		changed <- struct{}{}
 		var listener sync.WaitGroup
 		listener.Go(func() { p.listen(listening, changed) })
 		defer listener.Wait()
@@ -114,8 +115,8 @@ func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(contex
 	}
 }
 
-// listen sends to changed when it is time to read again, until ctx ends: when it first listens to the app, or can't, and
-// then at each notice and whenever it listens anew. It returns early if the app has no notices to give.
+// listen sends to changed at each notice and whenever it listens anew, until ctx ends. It returns early if the app has
+// no notices to give.
 func (p *peer) listen(ctx context.Context, changed chan<- struct{}) {
 	tell := func() {
 		select {
@@ -123,12 +124,9 @@ func (p *peer) listen(ctx context.Context, changed chan<- struct{}) {
 		default:
 		}
 	}
-	for first, failures := true, 0; ; first = false {
+	for failures := 0; ; {
 		attempt := withStatus(ctx)
 		heard, err := p.hear(attempt, tell)
-		if first && !heard {
-			tell()
-		}
 		if heard {
 			failures = 0
 		}
