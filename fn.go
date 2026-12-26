@@ -324,7 +324,7 @@ func offer[In, Out any](
 	if inline > 0 {
 		fileApps.Store(app.server, app)
 	}
-	hints := &mcp.ToolAnnotations{ReadOnlyHint: cfg.effect == effectRead, IdempotentHint: cfg.idempotent}
+	hints := &mcp.ToolAnnotations{ReadOnlyHint: cfg.effect == effectRead, IdempotentHint: cfg.idempotent || cfg.effect == effectRead}
 	if cfg.effect != effectRead {
 		hints.DestructiveHint = new(cfg.effect == effectDestructive)
 	}
@@ -432,10 +432,7 @@ func packSuccess[Out any](out Out, outputKind string, validateOut func(json.RawM
 		text       string
 		structured any
 	)
-	switch outputKind {
-	case "text":
-		text = any(out).(string)
-	case "object", "value":
+	if outputKind != "void" {
 		// Output schemas declare maps as objects and non-pointer slices as arrays (or strings for []byte), so nil values are written as {}, [] or "" rather than null.
 		encoded, err := jsonv2.Marshal(out, json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
 		if err != nil {
@@ -449,6 +446,9 @@ func packSuccess[Out any](out Out, outputKind string, validateOut func(json.RawM
 			return nil, fmt.Errorf("output validation error: %w", err)
 		}
 		structured = json.RawMessage(encoded)
+		if bare, ok := any(out).(string); ok {
+			text = bare
+		}
 	}
 	if contentFn != nil {
 		text = contentFn(out)
