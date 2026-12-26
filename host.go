@@ -266,16 +266,18 @@ func WithFallback(resolve func(url.URL) Fallback) FrontendOption {
 	return func(c *frontendConfig) { c.fallback = resolve }
 }
 
+func makeFrontend(files fs.FS, opts []FrontendOption) frontendConfig {
+	cfg := frontendConfig{files: files}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return cfg
+}
+
 // WithFrontend serves dir, such as a built view, as the application's page: its files answer every GET and HEAD outside
 // the MCP endpoint. A relative dir is resolved against the working directory.
 func WithFrontend(dir string, opts ...FrontendOption) Option {
-	return func(o *options) {
-		cfg := frontendConfig{files: directory{root: dir}}
-		for _, opt := range opts {
-			opt(&cfg)
-		}
-		o.frontend = cfg
-	}
+	return func(o *options) { o.frontend = makeFrontend(directory{root: dir}, opts) }
 }
 
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
@@ -334,8 +336,9 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dir, file := path.Split(r.URL.Path)
+		escaped := r.URL.EscapedPath()
 		switch {
-		case r.URL.EscapedPath() == protocol.MCPPath || strings.HasPrefix(r.URL.EscapedPath(), protocol.MCPPathPrefix) && dir == protocol.MCPPathPrefix &&
+		case escaped == protocol.MCPPath || strings.HasPrefix(escaped, protocol.MCPPathPrefix) && dir == protocol.MCPPathPrefix &&
 			file != "" && file != "." && file != "..":
 			scope := &requestScope{}
 			if platform {
@@ -392,10 +395,7 @@ func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
 	switch {
 	case found:
 	case strings.HasSuffix(escaped, ".md"):
-		if source, ok := twinned(root, r.URL, cfg.fallback); ok {
-			defer source.file.Close()
-			file, found = markdownTwin(root, source)
-		}
+		file, found = twinned(root, r.URL, cfg.fallback)
 	case cfg.fallback != nil && !hiddenPath(r.URL.Path):
 		fb := cfg.fallback(*r.URL)
 		if fb.target != "" && fb.redirect != 0 {
@@ -444,12 +444,11 @@ func openRegular(root fs.FS, name string) (pageFile, bool) {
 		return pageFile{}, false
 	}
 	info, err := opened.Stat()
-	file, seekable := opened.(io.ReadSeekCloser)
-	if err != nil || !info.Mode().IsRegular() || !seekable {
-		opened.Close()
-		return pageFile{}, false
+	if file, ok := opened.(io.ReadSeekCloser); err == nil && info.Mode().IsRegular() && ok {
+		return pageFile{file: file, info: info, name: name}, true
 	}
-	return pageFile{file, info, name, false}, true
+	opened.Close()
+	return pageFile{}, false
 }
 
 func page(root fs.FS, urlPath string) (pageFile, bool) {
@@ -457,12 +456,12 @@ func page(root fs.FS, urlPath string) (pageFile, bool) {
 	if !fs.ValidPath(name) || hiddenPath(urlPath) || strings.Contains(name, `\`) {
 		return pageFile{}, false
 	}
-	if info, err := fs.Stat(root, name); err == nil && info.IsDir() {
-		file, ok := openRegular(root, path.Join(name, "index.html"))
-		file.index = true
-		return file, ok
+	if file, ok := openRegular(root, name); ok {
+		return file, true
 	}
-	return openRegular(root, name)
+	file, ok := openRegular(root, path.Join(name, "index.html"))
+	file.index = true
+	return file, ok
 }
 
 // fileType is a file's media type by its extension, with .md registered as Markdown's by [RFC 7763 §2].
@@ -495,11 +494,14 @@ func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (page
 		candidate.Path = base
 		source, found = fallback(candidate).open(root, base)
 	}
-	if found && (source.index != index || !hypertext(fileType(source.name))) {
-		source.file.Close()
+	if !found {
 		return pageFile{}, false
 	}
-	return source, found
+	defer source.file.Close()
+	if source.index != index || !hypertext(fileType(source.name)) {
+		return pageFile{}, false
+	}
+	return markdownTwin(root, source)
 }
 
 // prefersMarkdown reports whether a request's [Accept] prefers Markdown to HTML, by the quality of each one's most
@@ -522,8 +524,7 @@ func prefersMarkdown(accept []string) bool {
 		}
 	}
 	quality := func(name string) (float64, bool) {
-		major, _, _ := strings.Cut(name, "/")
-		for _, candidate := range []string{name, major + "/*", "*/*"} {
+		for _, candidate := range []string{name, "text/*", "*/*"} {
 			if q, found := ranges[candidate]; found {
 				return q, candidate == name
 			}
@@ -545,11 +546,9 @@ func missing(w http.ResponseWriter, r *http.Request, root fs.FS) {
 		return
 	}
 	next := ""
-	if root != nil {
-		if info, err := fs.Stat(root, "index.md"); err == nil && info.Mode().IsRegular() {
-			up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
-			next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
-		}
+	if root != nil && hasRegular(root, "index.md") {
+		up := cmp.Or(strings.Repeat("../", max(0, strings.Count(r.URL.EscapedPath(), "/")-1)), "./")
+		next = "\n\nThe home page is at [" + up + "index.md](" + up + "index.md)."
 	}
 	w.Header().Set("Content-Type", markdownType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")

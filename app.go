@@ -136,35 +136,35 @@ func NewApp(cfg AppConfig) (*App, error) {
 	if err := applyServerDefaults(&cfg); err != nil {
 		return nil, err
 	}
-	if len(cfg.Name) > 200 || !serverNameRe.MatchString(cfg.Name) {
-		return nil, fmt.Errorf("holon: AppConfig.Name %q must match namespace/name and be at most 200 bytes", cfg.Name)
-	}
-	if strings.TrimSpace(cfg.Version) == "" {
-		return nil, errors.New("holon: AppConfig.Version must be non-empty")
-	}
-	if n := utf8.RuneCountInString(cfg.Description); strings.TrimSpace(cfg.Description) == "" || n > 100 {
-		return nil, errors.New("holon: AppConfig.Description must be 1 to 100 runes")
-	}
-	if cfg.Page != nil && cfg.PageDir != "" {
-		return nil, errors.New("holon: set either AppConfig.Page or AppConfig.PageDir, not both")
-	}
 	within := cmp.Or(cfg.ConfirmWithin, defaultConfirmWithin)
-	if within < time.Second {
+	switch {
+	case len(cfg.Name) > 200 || !serverNameRe.MatchString(cfg.Name):
+		return nil, fmt.Errorf("holon: AppConfig.Name %q must match namespace/name and be at most 200 bytes", cfg.Name)
+	case strings.TrimSpace(cfg.Version) == "":
+		return nil, errors.New("holon: AppConfig.Version must be non-empty")
+	case strings.TrimSpace(cfg.Description) == "" || utf8.RuneCountInString(cfg.Description) > 100:
+		return nil, errors.New("holon: AppConfig.Description must be 1 to 100 runes")
+	case cfg.Page != nil && cfg.PageDir != "":
+		return nil, errors.New("holon: set either AppConfig.Page or AppConfig.PageDir, not both")
+	case within < time.Second:
 		return nil, errors.New("holon: AppConfig.ConfirmWithin must be at least 1s")
 	}
 
 	key := make([]byte, 32)
 	rand.Read(key)
 
-	var site frontendConfig
+	var pageFiles fs.FS
 	if cfg.Page != nil {
-		site.files = unwrapPageFS(cfg.Page)
+		pageFiles = cfg.Page
+		if !hasPage(cfg.Page) {
+			if dist, err := fs.Sub(cfg.Page, "dist"); err == nil && hasPage(dist) {
+				pageFiles = dist
+			}
+		}
 	} else if cfg.PageDir != "" {
-		site.files = directory{root: cfg.PageDir}
+		pageFiles = directory{root: cfg.PageDir}
 	}
-	for _, opt := range cfg.FrontendOptions {
-		opt(&site)
-	}
+	site := makeFrontend(pageFiles, cfg.FrontendOptions)
 
 	serverOpts := &mcp.ServerOptions{
 		Instructions: cfg.Instructions,
@@ -185,15 +185,14 @@ func NewApp(cfg AppConfig) (*App, error) {
 		Title:       cfg.Title,
 		WebsiteURL:  cfg.WebsiteURL,
 	}, serverOpts)
-	srv.AddReceivingMiddleware(listenOnly)
-
 	app := &App{
 		server:        srv,
 		frontend:      site,
 		hmacKey:       key,
 		confirmWithin: within,
 	}
-	srv.AddReceivingMiddleware(app.offerFiles, app.holonCalls)
+	app.Fn = Fn{app}
+	srv.AddReceivingMiddleware(app.offerFiles, app.holonCalls, listenOnly)
 	if err := errors.Join(
 		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelRun),
 		mcp.AddReceivingCustomMethod(srv, "events/list", app.listEvents),
@@ -202,12 +201,13 @@ func NewApp(cfg AppConfig) (*App, error) {
 		return nil, err
 	}
 
-	app.Fn = Fn{app}
-
 	if site.files != nil {
 		srv.AddResource(&mcp.Resource{URI: pageURI, Name: "Page", MIMEType: pageMIMEType},
 			func(ctx context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-				page, err := readPage(site.files)
+				page, err := fs.ReadFile(site.files, "mcp/index.html")
+				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+					page, err = fs.ReadFile(site.files, "index.html")
+				}
 				if err != nil {
 					message := "The app's page has not been built."
 					if !errors.Is(err, fs.ErrNotExist) {
@@ -238,8 +238,7 @@ var _, appSourceFile, _, _ = runtime.Caller(0)
 
 func callerSourceFile() string {
 	var pcs [16]uintptr
-	n := runtime.Callers(2, pcs[:])
-	frames := runtime.CallersFrames(pcs[:n])
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
 	for {
 		frame, more := frames.Next()
 		if frame.File != "" && frame.File != appSourceFile {
@@ -256,22 +255,16 @@ func isRegularFile(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-func hasModuleBoundary(dir string) bool {
-	for _, marker := range []string{"go.mod", ".git"} {
-		if _, err := os.Lstat(filepath.Join(dir, marker)); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
 func findServerJSON(cwd, callerFile string) string {
 	if filepath.IsAbs(callerFile) && isRegularFile(callerFile) {
 		for dir := filepath.Dir(callerFile); ; dir = filepath.Dir(dir) {
 			if candidate := filepath.Join(dir, "server.json"); isRegularFile(candidate) {
 				return candidate
 			}
-			if hasModuleBoundary(dir) || filepath.Dir(dir) == dir {
+			if _, err := os.Lstat(filepath.Join(dir, "go.mod")); err == nil {
+				break
+			}
+			if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil || filepath.Dir(dir) == dir {
 				break
 			}
 		}
@@ -346,32 +339,17 @@ func (a *App) Serve(ctx context.Context) error {
 	return Serve(ctx, a.server, func(o *options) { o.frontend = a.frontend })
 }
 
-func readPage(files fs.FS) ([]byte, error) {
-	page, err := fs.ReadFile(files, "mcp/index.html")
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return fs.ReadFile(files, "index.html")
-	}
-	return page, err
+func hasRegular(files fs.FS, name string) bool {
+	info, err := fs.Stat(files, name)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func hasPage(files fs.FS) bool {
-	for _, name := range []string{"mcp/index.html", "index.html"} {
-		if info, err := fs.Stat(files, name); err == nil && info.Mode().IsRegular() {
-			return true
-		}
+	if hasRegular(files, "mcp/index.html") || hasRegular(files, "index.html") {
+		return true
 	}
 	info, err := fs.Stat(files, "web")
 	return err == nil && info.IsDir()
-}
-
-func unwrapPageFS(files fs.FS) fs.FS {
-	if hasPage(files) {
-		return files
-	}
-	if dist, err := fs.Sub(files, "dist"); err == nil && hasPage(dist) {
-		return dist
-	}
-	return files
 }
 
 func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
@@ -396,9 +374,10 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, error) {
 	shown, ok := errors.AsType[*ToolError](err)
 	switch {
-	case ok && shown.Cause != nil:
-		slog.WarnContext(ctx, tool+" refused", "message", shown.Message, "cause", fmt.Sprintf("%.4096v", shown.Cause))
 	case ok:
+		if shown.Cause != nil {
+			slog.WarnContext(ctx, tool+" refused", "message", shown.Message, "cause", fmt.Sprintf("%.4096v", shown.Cause))
+		}
 	case ctx.Err() != nil:
 		shown = &ToolError{Message: tool + " was cancelled."}
 	default:
@@ -447,17 +426,10 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Qu
 		if strings.TrimSpace(question.typed) == "" {
 			return nil, fmt.Errorf("holon: %s confirm returned empty text to type", tool)
 		}
-		form = map[string]any{
-			"type":       "object",
-			"properties": map[string]any{"confirmation": map[string]any{"type": "string", "title": "Type " + question.typed + " to confirm"}},
-			"required":   []string{"confirmation"},
-		}
+		form["properties"] = map[string]any{"confirmation": map[string]any{"type": "string", "title": "Type " + question.typed + " to confirm"}}
+		form["required"] = []string{"confirmation"}
 	}
 	now := time.Now()
-	state, err := a.confirmSeal(ctx, now.Add(a.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments)
-	if err != nil {
-		return nil, err
-	}
 	if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil {
 		var until int64
 		fmt.Sscanf(req.Params.RequestState, "%d.", &until)
@@ -472,6 +444,10 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Qu
 	declared := req.ClientCapabilities()
 	if declared == nil || declared.Elicitation == nil || declared.Elicitation.Form == nil && declared.Elicitation.URL != nil {
 		return nil, &ToolError{Message: tool + " asks its caller to confirm first, which this client cannot do."}
+	}
+	state, err := a.confirmSeal(ctx, now.Add(a.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments)
+	if err != nil {
+		return nil, err
 	}
 	return &mcp.CallToolResult{
 		InputRequests: mcp.InputRequestMap{
