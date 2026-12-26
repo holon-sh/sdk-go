@@ -266,7 +266,7 @@ func hasModuleBoundary(dir string) bool {
 }
 
 func findServerJSON(cwd, callerFile string) string {
-	if callerFile != "" && filepath.IsAbs(callerFile) && isRegularFile(callerFile) {
+	if filepath.IsAbs(callerFile) && isRegularFile(callerFile) {
 		for dir := filepath.Dir(callerFile); ; dir = filepath.Dir(dir) {
 			if candidate := filepath.Join(dir, "server.json"); isRegularFile(candidate) {
 				return candidate

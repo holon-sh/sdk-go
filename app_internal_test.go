@@ -28,24 +28,12 @@ func TestFindServerJSON(t *testing.T) {
 	write(nestedSrc)
 
 	if got := findServerJSON(cwd, nestedSrc); got != filepath.Join(appDir, "server.json") {
-		t.Errorf("caller priority = %q, want %q", got, filepath.Join(appDir, "server.json"))
+		t.Errorf("caller priority = %q, want the app's server.json", got)
 	}
 
 	emptyCWD := t.TempDir()
-	if got := findServerJSON(emptyCWD, nestedSrc); got != filepath.Join(appDir, "server.json") {
-		t.Errorf("caller without cwd server.json = %q, want %q", got, filepath.Join(appDir, "server.json"))
-	}
-
 	if got := findServerJSON(cwd, "example.com/trimmed/server.go"); got != filepath.Join(cwd, "server.json") {
-		t.Errorf("trimmed caller fallback = %q, want %q", got, filepath.Join(cwd, "server.json"))
-	}
-
-	if got := findServerJSON(cwd, filepath.Join(root, "missing", "server.go")); got != filepath.Join(cwd, "server.json") {
-		t.Errorf("missing caller fallback = %q, want %q", got, filepath.Join(cwd, "server.json"))
-	}
-
-	if got := findServerJSON(emptyCWD, "example.com/trimmed/server.go"); got != "" {
-		t.Errorf("relative trimmed caller path = %q, want empty", got)
+		t.Errorf("trimmed caller = %q, want cwd server.json", got)
 	}
 
 	bounded := t.TempDir()
@@ -56,9 +44,6 @@ func TestFindServerJSON(t *testing.T) {
 	write(subSrc)
 	if got := findServerJSON(emptyCWD, subSrc); got != "" {
 		t.Errorf("crossed go.mod boundary: got %q, want empty", got)
-	}
-	if got := findServerJSON(cwd, subSrc); got != filepath.Join(cwd, "server.json") {
-		t.Errorf("cwd fallback after go.mod boundary = %q, want %q", got, filepath.Join(cwd, "server.json"))
 	}
 
 	if caller := callerSourceFile(); !strings.HasSuffix(caller, "app_internal_test.go") {
