@@ -1,6 +1,7 @@
 package holon
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -20,8 +21,8 @@ import (
 )
 
 const (
-	// appsURLEnv is where Holon answers for the apps that this app requires. Holon keeps their tasks and serves their
-	// events there, at /<app>/mcp, and plain calls go to the app itself.
+	// appsURLEnv is where Holon serves the events of the apps that this app requires, at /<app>/mcp. Everything else goes
+	// to the app itself.
 	appsURLEnv = "HOLON_APPS_URL"
 
 	codeResourceExhausted = -32025
@@ -56,10 +57,10 @@ type exchange struct{ mcp.Connection }
 
 // open sends a request to endpoint, which ends with ctx. name is what the method's Mcp-Name header holds, if it has one.
 func (p *peer) open(ctx context.Context, endpoint, method, name string, params map[string]any) (*exchange, error) {
-	meta := maps.Clone(p.openMeta)
-	if given, ok := params["_meta"].(map[string]any); ok {
-		maps.Copy(meta, given)
-	}
+	meta := map[string]any{}
+	given, _ := params["_meta"].(mcp.Meta)
+	maps.Copy(meta, given)
+	maps.Copy(meta, p.openMeta)
 	params = maps.Clone(params)
 	params["_meta"] = meta
 	raw, err := json.Marshal(params)
@@ -105,11 +106,11 @@ func (e *exchange) next(ctx context.Context) (*jsonrpc.Request, json.RawMessage,
 	}
 }
 
-// request sends a request to Holon's endpoint for the app and returns its result.
+// request sends a request to the app and returns its result.
 func (p *peer) request(ctx context.Context, method, name string, params map[string]any) (json.RawMessage, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sent, err := p.open(ctx, p.holon, method, name, params)
+	sent, err := p.open(ctx, p.endpoint, method, name, params)
 	if err != nil {
 		return nil, err
 	}
@@ -125,32 +126,22 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 	}
 }
 
-// start sends a call that has to be answered with a task. It returns the task's ID, or else the result that the call
-// ended with, such as the function's error.
+// start sends a call that can be answered with a task. It returns the task's ID, or else the result that the call ended
+// with, such as the function's error.
 func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mcp.CallToolParams) (string, *mcp.CallToolResult, error) {
-	params, err := p.outgoing(ctx, session, params)
-	if err != nil {
-		return "", nil, err
-	}
-	sent := map[string]any{"name": params.Name, "arguments": params.Arguments, "_meta": map[string]any{startKey: true}}
+	sent := map[string]any{"name": params.Name, "arguments": params.Arguments, "_meta": params.Meta}
 	for {
 		raw, err := p.request(ctx, "tools/call", "", sent)
 		if err != nil {
-			return "", nil, taskError(err)
+			return "", nil, err
 		}
-		var task struct {
-			ResultType string `json:"resultType"`
-			TaskID     string `json:"taskId"`
-		}
+		var task taskWire
 		var result mcp.CallToolResult
-		if err := json.Unmarshal(raw, &task); err != nil {
+		if err := cmp.Or(json.Unmarshal(raw, &task), json.Unmarshal(raw, &result)); err != nil {
 			return "", nil, fmt.Errorf("%s.%s: %w", p.name, params.Name, err)
 		}
-		if task.ResultType == "task" && task.TaskID != "" {
+		if task.ResultType == "task" {
 			return task.TaskID, nil, nil
-		}
-		if err := json.Unmarshal(raw, &result); err != nil {
-			return "", nil, fmt.Errorf("%s.%s: %w", p.name, params.Name, err)
 		}
 		if !result.NeedsInput() || p.elicit == nil {
 			return "", &result, nil

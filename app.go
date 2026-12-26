@@ -124,7 +124,6 @@ type App struct {
 	Fn            Fn
 	server        *mcp.Server
 	functions     sync.Map // offered by function name
-	runs          sync.Map // context.CancelFunc by the ID of the task a call is for
 	changes       notices
 	frontend      frontendConfig
 	hmacKey       []byte
@@ -193,9 +192,10 @@ func NewApp(cfg AppConfig) (*App, error) {
 		hmacKey:       key,
 		confirmWithin: within,
 	}
-	srv.AddReceivingMiddleware(app.offerFiles, app.holonCalls)
+	srv.AddReceivingMiddleware(app.offerExtensions, app.answerCalls)
 	if err := errors.Join(
-		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelRun),
+		mcp.AddReceivingCustomMethod(srv, "tasks/get", app.getTask),
+		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelTask),
 		mcp.AddReceivingCustomMethod(srv, "events/list", app.listEvents),
 		mcp.AddReceivingCustomMethod(srv, "events/poll", app.pollEvents),
 	); err != nil {
@@ -344,6 +344,12 @@ func (a *App) Handler(platform bool) http.Handler {
 // process receives SIGTERM.
 func (a *App) Serve(ctx context.Context) error {
 	return Serve(ctx, a.server, func(o *options) { o.frontend = a.frontend })
+}
+
+func (a *App) function(name string) offered {
+	function, _ := a.functions.Load(name)
+	found, _ := function.(offered)
+	return found
 }
 
 func readPage(files fs.FS) ([]byte, error) {

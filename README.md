@@ -75,7 +75,7 @@ Sessions can be shared across requests. Calls carry the requester's identity fro
 
 ## Tasks, watching and events
 
-A function is an ordinary function that returns its value. Two options say more about it. Here an app `reports` has one function of each kind; `allOrders`, `upload`, `ordersAfter`, `newestOrderID` and `countOpen` are its own database and storage code:
+Two options say more about a function. Here an app `reports` has one function of each kind; `addExport`, `findExport` and `stopExport` are its own table of exports, which its worker reads, and `ordersAfter`, `newestOrderID` and `countOpen` its own database code:
 
 ```go
 type InStore struct {
@@ -86,14 +86,23 @@ type Export struct {
 	URL string `json:"url"`
 }
 
-// exportOrders is an ordinary function. WithTask below lets a caller start it and collect the result later.
-func exportOrders(ctx holon.WriteContext, in InStore) (Export, error) {
-	orders, err := allOrders(ctx, in.Store) // stops when ctx ends, which a cancel does
-	if err != nil {
-		return Export{}, err
+// exportOrders adds a row for the worker, and returns its random ID. WithTask below makes the row an MCP task.
+func exportOrders(ctx holon.WriteContext, in InStore) (string, error) {
+	return addExport(ctx, in.Store, holon.Context(ctx).Principal)
+}
+
+// exportState says how an export is. Callers of exportOrders get the Value.
+func exportState(ctx context.Context, id string) (*holon.TaskState[Export], error) {
+	row, err := findExport(ctx, id, holon.Context(ctx).Principal)
+	if err != nil || row == nil {
+		return nil, err // nil: this caller has no such export
 	}
-	url, err := upload(ctx, orders)
-	return Export{URL: url}, err
+	// The worker sets Status to holon.TaskWorking, TaskCompleted or TaskFailed.
+	return &holon.TaskState[Export]{Status: row.Status, Message: row.Problem, Value: Export{URL: row.URL}}, nil
+}
+
+func cancelExport(ctx holon.WriteContext, id string) error {
+	return stopExport(ctx, id, holon.Context(ctx).Principal)
 }
 
 type OrdersSince struct {
@@ -123,7 +132,7 @@ func openOrders(ctx context.Context, in InStore) (Count, error) {
 
 func main() {
 	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/reports", Version: "0.1.0", Description: "Order reports"})
-	app.Fn.Write("Export a store's orders to a file.", exportOrders, holon.WithNonDestructive(), holon.WithTask())
+	app.Fn.Write("Export a store's orders to a file.", exportOrders, holon.WithNonDestructive(), holon.WithTask(exportState, cancelExport))
 	app.Fn.Read("Orders placed in a store, oldest first.", orderPlaced, holon.WithNow(newestOrder))
 	app.Fn.Read("How many orders a store has open.", openOrders)
 	if err := app.Serve(context.Background()); err != nil {
@@ -132,7 +141,9 @@ func main() {
 }
 ```
 
-`WithTask` adds a way to start the function and takes nothing away: a plain call still works, and waits for the answer. After a change that no write function made, such as in a webhook, call `app.Changed(ctx)`, so that watchers and subscribers read again.
+The task is the app's own: neither Holon nor this package keeps, retries or ends it. So the app decides who may ask about it, what a deploy does to the work, and when to forget it. MCP requires an ID that nobody can guess. The request is over while the work goes on, so the work calls other apps with `holon.ActAs` or `holon.AsApp`.
+
+After a change that no write function made, such as in a webhook, call `app.Changed(ctx)`, so that watchers and subscribers read again.
 
 An app `shop` lists `reports` under `requires`, and `holon types generate` writes the package `reports` with `Client`, `Tasks`, `Watches` and `Events`. They take the session that `shop` opens when it starts:
 
@@ -142,7 +153,7 @@ var session *mcp.ClientSession // session, err = holon.Connect(ctx, "reports") i
 
 ### Starting a task
 
-The ID of a task can go to the caller or into a database, and gives the task again later, in another request or process:
+A plain call, `reports.Client{Caller: session}.ExportOrders(ctx, in)`, starts the task and asks until it has ended. To come back later, in another request or process, start it and keep the ID:
 
 ```go
 type InStore struct {
@@ -178,9 +189,7 @@ func getExport(ctx context.Context, in ExportID) (ExportState, error) {
 }
 ```
 
-`Cancel` on the same task ends the `ctx` of `exportOrders`. The ID works for whoever started the task, through the same app.
-
-Holon runs a task once at most and keeps it in memory. A task ends with the function's own answer or with one of `holon.ErrTaskCancelled`, `ErrTaskInterrupted` (a crash or a deploy cut it, so what it did is unknown), `ErrTaskTimedOut`, `ErrTaskLimit` and `ErrTaskGone`. Work that has to survive a crash belongs in a job queue of the app.
+`Cancel` on the same task runs `cancelExport`. A failed export is the same error as a refused call. An MCP client that does not support tasks can't call `exportOrders`.
 
 ### Subscribing to events
 
@@ -234,7 +243,7 @@ func countOpenOrders(ctx context.Context) error {
 
 `shop` runs both in the background from when it starts, as itself and for no person: `go func() { log.Print(reserveNewOrders(holon.AsApp(ctx))) }()`. Don't exit there: `holon types generate` starts `shop` without its environment, where each call to `reports` returns `holon.ErrNotBound`.
 
-Tasks and events need Holon in front of the app: under a plain local run, a start returns `holon.ErrNotATask`.
+Events need Holon in front of the app.
 
 ## Community
 

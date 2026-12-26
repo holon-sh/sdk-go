@@ -187,13 +187,10 @@ func TestEvents(t *testing.T) {
 		t.Errorf("events = %s, want %s", listed, want)
 	}
 
-	for _, method := range []string{"events/poll", "tasks/cancel"} {
-		if answer := p.forward(t.Context(), http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}}, message{ID: 1, Method: method}); answer.Error == nil || answer.Error.Code != -32602 {
-			t.Errorf("%s without params: %+v", method, answer)
+	for _, method := range []string{"events/poll", "tasks/get", "tasks/cancel"} {
+		if answer := ask(method, "quiet", object{"name": "placed", "taskId": "placed:1:a"}); answer.Error == nil || answer.Error.Code != -32020 {
+			t.Errorf("%s with a header that names another function: %+v", method, answer)
 		}
-	}
-	if answer := ask("events/poll", "quiet", object{"name": "placed"}); answer.Error == nil || answer.Error.Code != -32020 {
-		t.Errorf("poll with a header that names another function: %+v", answer)
 	}
 	poll := func(params object) string {
 		answer := ask("events/poll", params["name"].(string), params)

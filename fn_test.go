@@ -279,7 +279,9 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[sample](holon.WithPage("user")), "invalid page visibility"},
 		{reading[after](holon.WithNow[after](nil)), "nil function"},
 		{reading[after](holon.WithNow(func(context.Context, sample) (holon.Cursor, error) { return "", nil })), "WithNow expects"},
-		{sourcing[after, []row](holon.WithTask()), "both WithNow and WithTask"},
+		{func(fn holon.Fn) {
+			fn.Write("T.", func(holon.WriteContext, sample) (sample, error) { return sample{}, nil }, holon.WithName("f"), holon.WithTask[sample](nil, nil))
+		}, "returns the id of the task"},
 		{sourcing[sample, []row](), "Since holon.Cursor"},
 		{sourcing[holon.NoInput, []row](), "Since holon.Cursor"},
 		{sourcing[textPlace, []row](), "Since holon.Cursor"},

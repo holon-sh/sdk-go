@@ -1,14 +1,17 @@
 package holon_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
@@ -56,267 +59,221 @@ type (
 	}
 )
 
-// reports is an app whose task functions end when the test says so.
+// reports is an app that keeps its exports by the ID of their tasks, and ends one when a test says so.
 type reports struct {
 	*holon.App
-	started chan string
-	finish  chan error
-	stopped chan error
+	export, wipe holon.Func[shopIn, string]
+	exports      sync.Map
 }
 
+type state = holon.TaskState[exported]
+
 func newReports() *reports {
-	r := &reports{
-		holon.MustNewApp(holon.AppConfig{Name: "com.example/shop", Version: "1", Description: "Exports orders"}),
-		make(chan string, 1), make(chan error, 1), make(chan error, 1),
-	}
-	run := func(ctx context.Context, in shopIn) (exported, error) {
-		who := "nobody"
-		if principal := holon.Context(ctx).Principal; principal != nil {
-			who = principal.Subject
+	r := &reports{App: holon.MustNewApp(holon.AppConfig{Name: "com.example/shop", Version: "1", Description: "Exports orders"})}
+	start := func(ctx holon.WriteContext, in shopIn) (string, error) {
+		if in.Store == "closed" {
+			return "", &holon.ToolError{Message: "The store is closed."}
 		}
-		r.started <- who
-		select {
-		case err := <-r.finish:
-			return exported{"/" + in.Store}, err
-		case <-ctx.Done():
-			r.stopped <- ctx.Err()
-			return exported{}, ctx.Err()
-		}
+		id := strings.TrimSpace(in.Store + " " + holon.Context(ctx).Principal.Subject)
+		r.exports.Store(id, &state{Status: holon.TaskWorking, Message: "Half done"})
+		return id, nil
 	}
-	r.Fn.Write("Export a store's orders.", func(ctx holon.WriteContext, in shopIn) (exported, error) { return run(ctx, in) },
-		holon.WithName("export"), holon.WithTask())
-	r.Fn.WriteConfirmed("Delete a store's orders.",
-		func(_ holon.WriteContext, in shopIn) (exported, error) { return exported{"/gone/" + in.Store}, nil },
-		func(_ context.Context, in shopIn) (holon.Question, error) {
-			return holon.Ask("Delete " + in.Store + "?"), nil
-		},
-		holon.WithName("wipe"), holon.WithTask())
+	get := func(ctx context.Context, id string) (*state, error) {
+		switch id {
+		case "secret":
+			return nil, &holon.ToolError{Message: "You can't see this store."}
+		case "broken":
+			panic("no database")
+		}
+		export, _ := r.exports.Load(id)
+		if found, ok := export.(*state); ok && strings.HasSuffix(id, holon.Context(ctx).Principal.Subject) {
+			return found, nil
+		}
+		return nil, nil
+	}
+	cancel := func(_ holon.WriteContext, id string) error {
+		r.exports.Store(id, &state{Status: holon.TaskCancelled})
+		return nil
+	}
+	r.export = r.Fn.Write("Export a store's orders.", start, holon.WithName("export"), holon.WithTask(get, cancel))
+	r.wipe = r.Fn.WriteConfirmed("Delete a store's orders.", start, func(_ context.Context, in shopIn) (holon.Question, error) {
+		return holon.Ask("Delete " + in.Store + "?"), nil
+	}, holon.WithName("wipe"), holon.WithTask(get, nil))
 	r.Fn.Read("Say hello.", func(context.Context, shopIn) (exported, error) { return exported{"/hello"}, nil }, holon.WithName("hello"))
 	return r
 }
 
 func TestTask(t *testing.T) {
-	app := newReports()
-	session, p := behindHolon(t, app.App)
-	export := holon.NewTaskFunc(session, call[shopIn, exported]("export"))
-
-	starting, hangUp := context.WithCancel(holon.ActAs(t.Context(), "alice", holon.WithActor("web")))
-	started, err := export.Start(starting, shopIn{"sf"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	receive(t, app.started)
-	hangUp()
-	if header := p.starts[0]; header.Get("X-Holon-Subject") != "alice" || header.Get("X-Holon-Actor") != "web" || header.Get("Authorization") != "" {
-		t.Errorf("start sent %v", header)
-	}
-	again := export.Get(started.ID())
-	if out, done, err := again.Poll(t.Context()); done || err != nil {
-		t.Errorf("poll of a running task: %v, %v, %v", out, done, err)
-	}
-	waiting, giveUp := context.WithTimeout(t.Context(), 30*time.Millisecond)
-	defer giveUp()
-	if _, err := again.Result(waiting); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("wait that gave up: %v", err)
-	}
-	app.finish <- nil
-	if out, err := again.Result(t.Context()); err != nil || out.URL != "/sf" {
-		t.Errorf("result: %v, %v", out, err)
-	}
-	if out, done, err := again.Poll(t.Context()); !done || err != nil || out.URL != "/sf" {
-		t.Errorf("poll of an ended task: %v, %v, %v", out, done, err)
-	}
-
-	refused, err := export.Start(t.Context(), shopIn{"la"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	receive(t, app.started)
-	app.finish <- &holon.ToolError{Message: "la is closed."}
-	if _, err := refused.Result(t.Context()); err == nil || err.Error() != "export: la is closed." {
-		t.Errorf("the function's own error: %v", err)
-	}
-
-	cancelled, err := export.Start(t.Context(), shopIn{"ny"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	receive(t, app.started)
-	if err := cancelled.Cancel(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := receive(t, app.stopped); !errors.Is(err, context.Canceled) {
-		t.Errorf("the function's ctx ended with %v", err)
-	}
-	if _, err := cancelled.Result(t.Context()); !errors.Is(err, holon.ErrTaskCancelled) {
-		t.Errorf("result of a cancelled task: %v", err)
-	}
-
-	for name, ask := range map[string]func(*holon.Task[exported]) error{
-		"result": func(unknown *holon.Task[exported]) error { _, err := unknown.Result(t.Context()); return err },
-		"poll":   func(unknown *holon.Task[exported]) error { _, _, err := unknown.Poll(t.Context()); return err },
-		"cancel": func(unknown *holon.Task[exported]) error { return unknown.Cancel(t.Context()) },
-	} {
-		if err := ask(export.Get("else's")); !errors.Is(err, holon.ErrTaskGone) {
-			t.Errorf("%s of an unknown task: %v", name, err)
+	synctest.Test(t, func(t *testing.T) {
+		app := newReports()
+		alice := holontest.New(t, app.App, holontest.As("alice"))
+		id, err := holontest.Call(t.Context(), alice, app.export, shopIn{"sf: 1é"})
+		if want := fmt.Sprintf("export:%d:sf: 1é alice", time.Now().UnixMilli()); id != want || err != nil {
+			t.Fatalf("start: %q, %v, want %q", id, err, want)
 		}
-	}
+		export := holontest.Task[exported](alice, id)
+		if out, done, err := export.Poll(t.Context()); done || err != nil {
+			t.Errorf("poll of a running task: %v, %v, %v", out, done, err)
+		}
+		waiting, giveUp := context.WithTimeout(t.Context(), 5*time.Second)
+		defer giveUp()
+		if _, err := export.Result(waiting); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("wait that gave up: %v", err)
+		}
+		time.AfterFunc(5*time.Second, func() {
+			app.exports.Store("sf: 1é alice", &state{Status: holon.TaskCompleted, Value: exported{"/sf"}})
+		})
+		if out, err := export.Result(t.Context()); err != nil || out.URL != "/sf" {
+			t.Errorf("result: %v, %v", out, err)
+		}
+		if out, done, err := export.Poll(t.Context()); !done || err != nil || out.URL != "/sf" {
+			t.Errorf("poll of an ended task: %v, %v, %v", out, done, err)
+		}
+		app.exports.Store("sf: 1é alice", &state{Status: holon.TaskFailed, Message: "The disk is full."})
+		if _, err := export.Result(t.Context()); fmt.Sprintf("%T %v", err, err) != "*holon.ToolError The disk is full." {
+			t.Errorf("result of a failed task: %T %v", err, err)
+		}
+		if err := export.Cancel(t.Context()); err != nil {
+			t.Error(err)
+		}
+		if _, done, err := export.Poll(t.Context()); !done || !errors.Is(err, holon.ErrTaskCancelled) {
+			t.Errorf("poll of a cancelled task: %v, %v", done, err)
+		}
+
+		for id, want := range map[string]string{
+			strings.Replace(id, "export", "wipe", 1) + "x": "-32602 Task not found",
+			"hello:1766700000000:sf alice":                 "-32602 Task not found",
+			"sf alice":                                     "-32602 Task not found",
+			"export:1766700000000:secret":                  "-32602 You can't see this store.",
+			"export:1766700000000:broken":                  "-32603 export's task failed.",
+		} {
+			_, done, err := holontest.Task[exported](alice, id).Poll(t.Context())
+			if answer, ok := errors.AsType[*jsonrpc.Error](err); done || !ok || !strings.HasPrefix(fmt.Sprint(answer.Code, " ", answer.Message), want) {
+				t.Errorf("poll of %s: %v, %v", id, done, err)
+			}
+		}
+		if _, _, err := holontest.Task[exported](alice.With(holontest.As("bob")), id).Poll(t.Context()); err == nil {
+			t.Error("bob sees alice's task")
+		}
+	})
 }
 
 func TestTaskThatAsksFirst(t *testing.T) {
-	session, _ := behindHolon(t, newReports().App)
-	wipe := call[shopIn, exported]("wipe")
-	_, err := holon.NewTaskFunc(session, wipe).Start(t.Context(), shopIn{"sf"})
-	if asked, ok := errors.AsType[*clientError](err); !ok || !asked.Result.NeedsInput() {
-		t.Errorf("start without an elicitation handler: %v", err)
-	}
-	for action, want := range map[string]string{"accept": "", "decline": "wipe: wipe was not confirmed, so it did nothing."} {
-		var question string
-		session, _ := behindHolon(t, newReports().App, holon.WithElicitation(func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-			question = r.Params.Message
-			return &mcp.ElicitResult{Action: action}, nil
-		}))
-		started, err := holon.NewTaskFunc(session, wipe).Start(t.Context(), shopIn{"sf"})
-		if question != "Delete sf?" || fmt.Sprint(err) != want && (err != nil || want != "") {
-			t.Errorf("%s of %q: %v", action, question, err)
-		}
-		if err == nil {
-			if out, err := started.Result(t.Context()); err != nil || out.URL != "/gone/sf" {
-				t.Errorf("result: %v, %v", out, err)
-			}
-		}
-	}
-}
-
-func TestTaskEndings(t *testing.T) {
-	session, p := behindHolon(t, newReports().App)
-	export := holon.NewTaskFunc(session, call[shopIn, exported]("export"))
-	ending := func(code int, data object) message {
-		return message{Result: object{"status": "failed", "error": rpcError{code, "It ended.", data}}}
-	}
-	for name, tc := range map[string]struct {
-		start, get message
-		want       error
-		not        error
-	}{
-		"interrupted":   {get: ending(-32603, object{"reason": "interrupted"}), want: holon.ErrTaskInterrupted, not: holon.ErrTaskTimedOut},
-		"timed out":     {get: ending(-32603, object{"reason": "timed_out"}), want: holon.ErrTaskTimedOut},
-		"also cut":      {get: ending(-32603, object{"reason": "timed_out"}), want: holon.ErrTaskInterrupted},
-		"large result":  {get: ending(-32025, object{"limit": "result"}), want: holon.ErrTaskLimit},
-		"own error":     {get: ending(-32602, nil), not: holon.ErrTaskGone},
-		"refused":       {get: ending(-32603, object{"reason": "refused", "status": 403}), not: holon.ErrTaskInterrupted},
-		"no error":      {get: message{Result: object{"status": "failed"}}},
-		"no result":     {get: message{Result: object{"status": "completed"}}},
-		"a question":    {get: message{Result: object{"status": "input_required"}}},
-		"too many":      {start: message{Error: &rpcError{-32025, "Too many.", object{"limit": "tasks"}}}, want: holon.ErrTaskLimit},
-		"not a task":    {start: message{Error: &rpcError{-32602, "Not a task.", object{"reason": "not_a_task"}}}, want: holon.ErrNotATask},
-		"bad arguments": {start: message{Error: &rpcError{-32602, "Bad.", nil}}, not: holon.ErrNotATask},
-		"plain result":  {start: message{Result: object{"content": []any{}, "structuredContent": object{"url": "/sf"}}}, want: holon.ErrNotATask},
-	} {
-		t.Run(name, func(t *testing.T) {
-			p.answer = func(w http.ResponseWriter, _ *http.Request, asked message) bool {
-				answer := tc.get
-				if asked.Method == "tools/call" {
-					answer = tc.start
-					if answer.Result == nil && answer.Error == nil {
-						answer = message{Result: object{"resultType": "task", "taskId": "1"}}
-					}
-				}
-				answer.ID = asked.ID
-				respond(w, answer)
-				return true
-			}
-			started, err := export.Start(t.Context(), shopIn{"sf"})
-			if err == nil {
-				_, err = started.Result(t.Context())
-			}
-			if err == nil || tc.want != nil && !errors.Is(err, tc.want) || tc.not != nil && errors.Is(err, tc.not) {
-				t.Errorf("ended with %v", err)
-			}
-		})
-	}
-}
-
-func TestTaskOutlastsLostAnswers(t *testing.T) {
 	app := newReports()
-	session, p := behindHolon(t, app.App)
-	started, err := holon.NewTaskFunc(session, call[shopIn, exported]("export")).Start(t.Context(), shopIn{"sf"})
+	client := holontest.New(t, app.App, holontest.As("alice"))
+	for _, expected := range []string{"", "Delete la?"} {
+		if id, err := holontest.CallConfirmed(t.Context(), client, app.wipe, shopIn{"sf"}, expected); err == nil {
+			t.Errorf("start that was declined: %v", id)
+		}
+	}
+	id, err := holontest.CallConfirmed(t.Context(), client, app.wipe, shopIn{"sf"}, "Delete sf?")
 	if err != nil {
 		t.Fatal(err)
 	}
-	receive(t, app.started)
-	app.finish <- nil
-	failures := []func(http.ResponseWriter){
-		func(w http.ResponseWriter) { http.Error(w, "restarting", http.StatusServiceUnavailable) },
-		func(http.ResponseWriter) { panic(http.ErrAbortHandler) },
+	wipe := holontest.Task[exported](client, id)
+	if err := wipe.Cancel(t.Context()); err != nil {
+		t.Errorf("cancel without a function for it: %v", err)
 	}
-	p.answer = func(w http.ResponseWriter, _ *http.Request, _ message) bool {
-		if len(failures) == 0 {
-			return false
-		}
-		fail := failures[0]
-		failures = failures[1:]
-		fail(w)
-		return true
-	}
-	if out, err := started.Result(t.Context()); err != nil || out.URL != "/sf" || len(failures) != 0 {
-		t.Errorf("result: %v, %v, with %d failures to come", out, err, len(failures))
-	}
-	p.answer = func(w http.ResponseWriter, _ *http.Request, _ message) bool {
-		http.Error(w, "no", http.StatusForbidden)
-		return true
-	}
-	if _, err := started.Result(t.Context()); err == nil || !strings.Contains(err.Error(), "Forbidden") {
-		t.Errorf("result that Holon refuses: %v", err)
+	if _, done, err := wipe.Poll(t.Context()); done || err != nil {
+		t.Errorf("poll after a cancel that did nothing: %v, %v", done, err)
 	}
 }
 
-func TestTasksNeedHolon(t *testing.T) {
-	served := httptest.NewServer(newReports().Handler(true))
-	defer served.Close()
-	t.Setenv("SHOP_MCP_URL", served.URL+"/mcp")
-	session := open(t, "shop")
-	_, err := holon.NewTaskFunc(session, call[shopIn, exported]("export")).Start(t.Context(), shopIn{"sf"})
-	if !errors.Is(err, holon.ErrNotATask) || !strings.Contains(err.Error(), "only Holon keeps tasks") {
-		t.Errorf("start at the app itself: %v", err)
+// caller connects to app as another app does. It asks answer first, which returns true if it answered in app's place.
+func caller(t *testing.T, app *holon.App, answer func(w http.ResponseWriter, r *http.Request, asked message) bool) *mcp.ClientSession {
+	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
+	return inMemory(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var asked message
+		if err := json.Unmarshal(body, &asked); err != nil {
+			t.Error(err)
+		}
+		if !answer(w, r, asked) {
+			r.Header.Set("X-Holon-Context", token(`{"principal":{"iss":"i","sub":"alice","client_id":"c","scope":""}}`))
+			app.Handler(true).ServeHTTP(w, r)
+		}
+	}))
+}
+
+func TestTaskBetweenApps(t *testing.T) {
+	app := newReports()
+	var asked []string
+	session := caller(t, app.App, func(_ http.ResponseWriter, r *http.Request, sent message) bool {
+		asked = append(asked, sent.Method+" "+r.Header.Get("Mcp-Name"))
+		if sent.Method == "tasks/get" {
+			app.exports.Store("sf alice", &state{Status: holon.TaskCompleted, Value: exported{"/sf"}})
+		}
+		return false
+	})
+	export, hello := call[shopIn, exported]("export"), call[shopIn, exported]("hello")
+	if out, err := export(t.Context(), session, shopIn{"sf"}); err != nil || out.URL != "/sf" {
+		t.Errorf("plain call: %v, %v", out, err)
 	}
-	other := connect(t, holontest.New(t, newReports().App))
-	_, err = holon.NewTaskFunc(other, call[shopIn, exported]("export")).Start(t.Context(), shopIn{"sf"})
-	if err == nil || !strings.Contains(err.Error(), "the session that holon.Connect opens") {
+	if len(asked) != 3 || asked[0] != "tools/call export" || asked[1] != asked[0] || !strings.HasPrefix(asked[2], "tasks/get export:") {
+		t.Errorf("the plain call sent %q", asked)
+	}
+	if out, err := export(t.Context(), session, shopIn{"closed"}); err == nil || err.Error() != "export: The store is closed." {
+		t.Errorf("plain call that is refused: %v, %v", out, err)
+	}
+	if _, err := holon.NewTaskFunc(session, hello).Start(t.Context(), shopIn{"sf"}); err == nil || err.Error() != "shop.hello ran, but not as a task" {
+		t.Errorf("start of a function that is no task: %v", err)
+	}
+	web := holon.MustNewApp(holon.AppConfig{Name: "com.example/web", Version: "1", Description: "Starts exports"})
+	reads := web.Fn.Read("Start an export.", func(ctx context.Context, in shopIn) (string, error) {
+		_, err := holon.NewTaskFunc(session, export).Start(ctx, in)
+		return "", &holon.ToolError{Message: fmt.Sprint(err)}
+	}, holon.WithName("reads"))
+	if _, err := holontest.Call(t.Context(), holontest.New(t, web), reads, shopIn{"la"}); !strings.Contains(err.Error(), "reads is declared read and called shop.export") {
+		t.Errorf("start from a read: %v", err)
+	}
+	discovered, err := session.Discover(t.Context(), nil)
+	if err != nil || discovered.Capabilities.Extensions["io.modelcontextprotocol/tasks"] == nil {
+		t.Errorf("discover: %v, %v", discovered, err)
+	}
+
+	other := connect(t, holontest.New(t, app.App))
+	_, err = other.CallTool(t.Context(), &mcp.CallToolParams{Name: "wipe", Arguments: shopIn{"ny"}})
+	if refused, _ := errors.AsType[*jsonrpc.Error](err); refused == nil || refused.Code != -32021 ||
+		refused.Message != "wipe answers with a task, so it needs a client that supports MCP tasks" ||
+		!sameJSON(string(refused.Data), `{"requiredCapabilities": {"extensions": {"io.modelcontextprotocol/tasks": {}}}}`) {
+		t.Errorf("call by a client without tasks: %+v", refused)
+	}
+	if _, err := holon.NewTaskFunc(other, export).Start(t.Context(), shopIn{"sf"}); err == nil || !strings.Contains(err.Error(), "the session that holon.Connect opens") {
 		t.Errorf("start with another session: %v", err)
 	}
 }
 
-func TestStartIsCheckedAsACall(t *testing.T) {
-	app := newReports()
-	session, p := behindHolon(t, app.App)
-	caller := holon.MustNewApp(holon.AppConfig{Name: "com.example/web", Version: "1", Description: "Starts exports"})
-	start := func(ctx context.Context, in shopIn) (string, error) {
-		_, err := holon.NewTaskFunc(session, call[shopIn, exported]("export")).Start(ctx, in)
-		if err != nil {
-			return "", &holon.ToolError{Message: err.Error()}
-		}
-		return "started", nil
-	}
-	reads := caller.Fn.Read("Start an export.", start, holon.WithName("reads"))
-	client := holontest.New(t, caller)
-	if _, err := holontest.Call(t.Context(), client, reads, shopIn{"sf"}); err == nil || !strings.Contains(err.Error(), "reads is declared read and called shop.export") {
-		t.Errorf("start from a read: %v", err)
-	}
-	if len(p.starts) != 0 {
-		t.Error("the start was sent")
-	}
-}
-
-func TestCallsForHolon(t *testing.T) {
-	app := newReports()
-	session := connect(t, holontest.New(t, app.App))
-	_, err := session.CallTool(t.Context(), &mcp.CallToolParams{Meta: mcp.Meta{"sh.holon/task": true}, Name: "export", Arguments: shopIn{"sf"}})
-	refused, _ := errors.AsType[*jsonrpc.Error](err)
-	if refused == nil || refused.Code != jsonrpc.CodeInvalidParams || !sameJSON(string(refused.Data), `{"reason":"not_a_task"}`) {
-		t.Errorf("start at the app: %v", err)
-	}
-	if len(app.started) != 0 {
-		t.Error("a refused call ran")
+func TestTaskAnswers(t *testing.T) {
+	for name, tc := range map[string]struct {
+		answers []any // each a status of the HTTP response, a task, or nil for a lost connection
+		want    string
+	}{
+		"lost answers": {[]any{503, nil, object{"status": "working", "pollIntervalMs": 5},
+			object{"status": "completed", "result": object{"content": []any{}, "structuredContent": object{"url": "/sf"}}}}, "/sf <nil>"},
+		"refused":        {[]any{403}, "rejected by transport"},
+		"protocol error": {[]any{object{"status": "failed", "error": rpcError{Code: -32000, Message: "It broke."}}}, "It broke."},
+		"no result":      {[]any{object{"status": "completed"}}, "nothing to go with it"},
+		"a question":     {[]any{object{"status": "input_required"}}, "nothing to go with it"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			session := caller(t, nil, func(w http.ResponseWriter, _ *http.Request, asked message) bool {
+				next := tc.answers[0]
+				tc.answers = tc.answers[1:]
+				switch next := next.(type) {
+				case int:
+					w.WriteHeader(next)
+				case object:
+					respond(w, message{ID: asked.ID, Result: next})
+				default:
+					panic(http.ErrAbortHandler)
+				}
+				return true
+			})
+			out, err := holon.NewTaskFunc(session, call[shopIn, exported]("export")).Get("1").Result(t.Context())
+			if got := fmt.Sprint(out.URL, " ", err); !strings.HasSuffix(got, tc.want) || len(tc.answers) != 0 {
+				t.Errorf("result: %s, with %d answers to come", got, len(tc.answers))
+			}
+		})
 	}
 }

@@ -64,8 +64,8 @@ func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 // endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
 // "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset, as when Holon starts the app to read
 // its functions, each call returns an error that wraps [ErrNotBound].
-// Holon keeps the tasks of an app and serves its events, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at
-// the endpoint if that is unset.
+// Holon serves the events of an app, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at the endpoint if that
+// is unset.
 //
 // The session can be shared across requests. Each call is made for the [Principal] of the request its ctx belongs to,
 // or as this app alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal
@@ -250,7 +250,16 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if err != nil {
 				return nil, err
 			}
-			request = &mcp.ClientRequest[*mcp.CallToolParams]{Session: session, Params: sent, ID: request.GetID()}
+			result, err := next(ctx, method, &mcp.ClientRequest[*mcp.CallToolParams]{Session: session, Params: sent, ID: request.GetID()})
+			if refused, ok := errors.AsType[*jsonrpc.Error](err); ok && refused.Code == mcp.CodeMissingRequiredClientCapabilities {
+				// The function answers with a task. The client can't say that it takes one, and start can.
+				id, answer, err := p.start(ctx, session, sent)
+				if id != "" {
+					return p.finished(ctx, id)
+				}
+				return answer, err
+			}
+			return result, err
 		case "subscriptions/listen":
 			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}

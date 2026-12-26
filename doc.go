@@ -9,7 +9,7 @@
 // unless it has [WithNonDestructive]. A function learns who called it from [Context]. Callers see an error a function
 // returns only if it is a [ToolError]; any other is redacted.
 //
-// A function with [WithTask] can be started and its result collected later, and a read with [WithNow] is an event source.
+// A write with [WithTask] starts work that callers see as an MCP task, and a read with [WithNow] is an event source.
 // Every read can be watched: a watcher reads again when a write ends or the app calls [App.Changed].
 //
 // [Connect] opens a session with an MCP server the app requires, and [ActAs] and [AsApp] choose whom its calls are
