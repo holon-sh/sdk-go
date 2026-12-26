@@ -74,28 +74,25 @@ type transport Client
 func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	if p := c.principal; p.Subject != "" {
-		payload, err := json.Marshal(map[string]any{"principal": struct {
-			Issuer   string                     `json:"iss"`
-			Subject  string                     `json:"sub"`
-			ClientID string                     `json:"client_id"`
-			Scope    string                     `json:"scope"`
-			Claims   map[string]json.RawMessage `json:"claims,omitempty"`
-			Actor    json.RawMessage            `json:"act,omitempty"`
-		}{
-			Issuer:   cmp.Or(p.Issuer, "https://issuer.test"),
-			Subject:  p.Subject,
-			ClientID: cmp.Or(p.ClientID, "holon-testing"),
-			Scope:    strings.Join(p.Scopes, " "),
-			Claims:   p.Claims,
-			Actor:    p.Actor,
-		}})
+		claims := map[string]any{
+			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": p.Subject},
+			"client_id": cmp.Or(p.ClientID, "holon-testing"),
+			"scope":     strings.Join(p.Scopes, " "),
+		}
+		if len(p.Claims) > 0 {
+			claims["tctx"] = map[string]any{"claims": p.Claims}
+		}
+		if len(p.Actor) > 0 {
+			claims["act"] = p.Actor
+		}
+		payload, err := json.Marshal(claims)
 		if err != nil {
 			if r.Body != nil {
 				r.Body.Close()
 			}
 			return nil, err
 		}
-		r.Header.Set(runtimecontract.ContextHeader, unsignedJWTHeader+"."+base64.RawURLEncoding.EncodeToString(payload)+".test")
+		r.Header.Set("Txn-Token", unsignedJWTHeader+"."+base64.RawURLEncoding.EncodeToString(payload)+".test")
 	}
 	if c.caller != (holon.Caller{}) {
 		r.Header.Set(runtimecontract.CallerHeader, runtimecontract.FormatCallerHeader(c.caller.Session, c.caller.App))

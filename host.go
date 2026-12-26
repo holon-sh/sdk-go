@@ -35,6 +35,7 @@ const (
 	markdownType = "text/markdown; charset=utf-8"
 	// shutdownTimeout is what Holon leaves a pod after SIGTERM, 55 of its 60 seconds, less the time to exit.
 	shutdownTimeout = 50 * time.Second
+	txnTokenHeader  = "Txn-Token" // https://datatracker.ietf.org/doc/html/draft-ietf-oauth-transaction-tokens-11#section-12.1
 )
 
 // Principal is the signed-in person or service that made a request.
@@ -116,7 +117,7 @@ func RequireCaller(ctx context.Context) (Caller, error) {
 }
 
 var (
-	contextForm = regexp.MustCompile(`^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$`)
+	tokenForm = regexp.MustCompile(`^[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$`)
 	// qvalue is at most three decimals between 0 and 1 ([RFC 9110 §12.4.2]).
 	//
 	// [RFC 9110 §12.4.2]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2
@@ -124,25 +125,27 @@ var (
 )
 
 func admit(r *http.Request) (*requestScope, bool) {
-	contexts, callers := r.Header.Values(runtimecontract.ContextHeader), r.Header.Values(runtimecontract.CallerHeader)
-	if len(contexts) > 1 || len(callers) > 1 {
+	tokens, callers := r.Header.Values(txnTokenHeader), r.Header.Values(runtimecontract.CallerHeader)
+	if len(tokens) > 1 || len(callers) > 1 {
 		return nil, false
 	}
 	var claims *struct {
-		Exp       float64 `json:"exp"`
-		Principal *struct {
-			Issuer   string                     `json:"iss"`
-			Subject  string                     `json:"sub"`
-			ClientID string                     `json:"client_id"`
-			Scope    string                     `json:"scope"`
-			Claims   map[string]json.RawMessage `json:"claims"`
-			Actor    jsontext.Value             `json:"act"`
-		} `json:"principal"`
+		Exp       float64         `json:"exp"`
+		ClientID  string          `json:"client_id"`
+		Scope     string          `json:"scope"`
+		Actor     *jsontext.Value `json:"act"`
+		SubjectID *struct {
+			Issuer  string `json:"iss"`
+			Subject string `json:"sub"`
+		} `json:"sub_id"`
+		Context struct {
+			Claims map[string]json.RawMessage `json:"claims"`
+		} `json:"tctx"`
 	}
 	scope := &requestScope{}
-	if len(contexts) == 1 {
-		scope.token = contexts[0]
-		form := contextForm.FindStringSubmatch(scope.token)
+	if len(tokens) == 1 {
+		scope.token = tokens[0]
+		form := tokenForm.FindStringSubmatch(scope.token)
 		if form == nil {
 			return nil, false
 		}
@@ -161,21 +164,17 @@ func admit(r *http.Request) (*requestScope, bool) {
 		}
 		scope.identity.Caller = &Caller{App: app, Session: session}
 	}
-	if claims != nil && claims.Principal != nil {
-		p := claims.Principal
-		if p.Issuer == "" || p.Subject == "" {
+	if claims != nil && claims.SubjectID != nil {
+		id, actor := claims.SubjectID, claims.Actor
+		if id.Issuer == "" || id.Subject == "" || actor != nil && actor.Kind() != jsontext.KindBeginObject {
 			return nil, false
 		}
 		scope.identity.Principal = &Principal{
-			Issuer: p.Issuer, Subject: p.Subject, ClientID: p.ClientID, Claims: p.Claims,
-			Scopes: strings.FieldsFunc(p.Scope, func(char rune) bool { return char == ' ' }),
+			Issuer: id.Issuer, Subject: id.Subject, ClientID: claims.ClientID, Claims: claims.Context.Claims,
+			Scopes: strings.FieldsFunc(claims.Scope, func(char rune) bool { return char == ' ' }),
 		}
-		switch p.Actor.Kind() {
-		case jsontext.KindBeginObject:
-			scope.identity.Principal.Actor = p.Actor
-		case jsontext.KindInvalid, jsontext.KindNull: // An absent claim has no kind.
-		default:
-			return nil, false
+		if actor != nil {
+			scope.identity.Principal.Actor = *actor
 		}
 	}
 	return scope, true
@@ -350,7 +349,7 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 			defer scope.ended.Store(true)
 			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
 			for name := range r.Header {
-				if strings.EqualFold(name, protocol.HeaderAuthorization) || strings.HasPrefix(strings.ToLower(name), "x-holon-") {
+				if strings.EqualFold(name, protocol.HeaderAuthorization) || strings.EqualFold(name, txnTokenHeader) || strings.HasPrefix(strings.ToLower(name), "x-holon-") {
 					delete(r.Header, name)
 				}
 			}
