@@ -143,8 +143,16 @@ func (t *Task[Out]) Poll(ctx context.Context) (out Out, done bool, err error) {
 // Cancel asks the function to stop, by ending its ctx. The task has ended only once the function has returned: with
 // [ErrTaskCancelled], or with its result if it finished anyway.
 func (t *Task[Out]) Cancel(ctx context.Context) error {
-	p, _, err := peerOf(t.caller)
+	verifyWrite(ctx)
+	p, session, err := peerOf(t.caller)
 	if err != nil {
+		return err
+	}
+	params, err := paramsOf(func(c ToolCaller) error { _, err := t.run(ctx, c); return err })
+	if err != nil {
+		return err
+	}
+	if err := p.check(ctx, session, params.Name); err != nil {
 		return err
 	}
 	_, err = p.request(ctx, "tasks/cancel", t.id, map[string]any{"taskId": t.id})

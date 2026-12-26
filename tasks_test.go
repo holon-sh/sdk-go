@@ -287,24 +287,39 @@ func TestTasksNeedHolon(t *testing.T) {
 	}
 }
 
-func TestStartIsCheckedAsACall(t *testing.T) {
-	app := newReports()
-	session, p := behindHolon(t, app.App)
+func TestStartAndCancelAreCheckedAsCalls(t *testing.T) {
+	session, p := behindHolon(t, newReports().App)
+	export := holon.NewTaskFunc(session, call[shopIn, exported]("export"))
+	hello := holon.NewTaskFunc(session, call[shopIn, exported]("hello"))
+
 	caller := holon.MustNewApp(holon.AppConfig{Name: "com.example/web", Version: "1", Description: "Starts exports"})
-	start := func(ctx context.Context, in shopIn) (string, error) {
-		_, err := holon.NewTaskFunc(session, call[shopIn, exported]("export")).Start(ctx, in)
-		if err != nil {
-			return "", &holon.ToolError{Message: err.Error()}
-		}
-		return "started", nil
+	report := func(err error) (string, error) { return "", &holon.ToolError{Message: fmt.Sprint(err)} }
+	checks := []struct {
+		fn   holon.Func[holon.NoInput, string]
+		want string
+	}{
+		{caller.Fn.Read("Start.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+			_, err := export.Start(ctx, shopIn{"sf"})
+			return report(err)
+		}, holon.WithName("readsStart")), "readsStart is declared read and called shop.export"},
+		{caller.Fn.Read("Cancel export.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+			return report(export.Get("1").Cancel(ctx))
+		}, holon.WithName("readsCancel")), "readsCancel is declared read and called shop.export"},
+		{caller.Fn.Write("Cancel export.", func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
+			return report(export.Get("1").Cancel(ctx))
+		}, holon.WithName("writeCancel"), holon.WithNonDestructive()), "writeCancel is declared non-destructive and called shop.export"},
+		{caller.Fn.Read("Cancel hello.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+			return report(hello.Get("1").Cancel(ctx))
+		}, holon.WithName("readsCancelRead")), holon.ErrTaskGone.Error()},
 	}
-	reads := caller.Fn.Read("Start an export.", start, holon.WithName("reads"))
 	client := holontest.New(t, caller)
-	if _, err := holontest.Call(t.Context(), client, reads, shopIn{"sf"}); err == nil || !strings.Contains(err.Error(), "reads is declared read and called shop.export") {
-		t.Errorf("start from a read: %v", err)
+	for _, tc := range checks {
+		if _, err := holontest.Call(t.Context(), client, tc.fn, holon.NoInput{}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want %q", tc.fn.Name(), err, tc.want)
+		}
 	}
 	if len(p.starts) != 0 {
-		t.Error("the start was sent")
+		t.Error("a refused start was sent")
 	}
 }
 
