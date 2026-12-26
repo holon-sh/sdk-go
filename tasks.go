@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -250,41 +249,6 @@ func paramsOf(invoke func(ToolCaller) error) (*mcp.CallToolParams, error) {
 		return nil, errors.Join(errors.New("holon: the client did not call its tool"), err)
 	}
 	return sent, nil
-}
-
-// holonCalls handles what Holon says in the _meta of a call: that it is a task's, which tasks/cancel can then end. A
-// call that has to become a task is refused, because an app keeps none.
-// It also refuses a custom method without params, which the MCP server would pass on as nil, and a poll whose Mcp-Name
-// header names another function than its body, because Holon decides by the header whose access rule applies.
-func (a *App) holonCalls(next mcp.MethodHandler) mcp.MethodHandler {
-	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		if (method == "events/poll" || method == "tasks/cancel") && reflect.ValueOf(req.GetParams()).IsNil() {
-			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: method + " needs params"}
-		}
-		poll, polls := req.GetParams().(*pollEventsParams)
-		if http := req.GetExtra(); polls && http != nil && nameIn(http.Header) != poll.Name {
-			return nil, &jsonrpc.Error{Code: mcp.CodeHeaderMismatch, Message: "Mcp-Name header does not match the request's body"}
-		}
-		call, ok := req.GetParams().(*mcp.CallToolParamsRaw)
-		if !ok || call == nil {
-			return next(ctx, method, req)
-		}
-		if must, _ := call.Meta[startKey].(bool); must {
-			return nil, &jsonrpc.Error{
-				Code: jsonrpc.CodeInvalidParams, Message: call.Name + " cannot be started as a task here: only Holon keeps tasks",
-				Data: json.RawMessage(`{"reason":"` + notATask + `"}`),
-			}
-		}
-		if id, _ := call.Meta[runKey].(string); id != "" {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithCancel(ctx)
-			defer cancel()
-			if _, taken := a.runs.LoadOrStore(id, cancel); !taken {
-				defer a.runs.Delete(id)
-			}
-		}
-		return next(ctx, method, req)
-	}
 }
 
 type cancelParams struct {

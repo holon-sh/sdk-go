@@ -26,6 +26,7 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -192,7 +193,7 @@ func NewApp(cfg AppConfig) (*App, error) {
 		confirmWithin: within,
 	}
 	app.Fn = Fn{app}
-	srv.AddReceivingMiddleware(app.offerFiles, app.holonCalls, listenOnly)
+	srv.AddReceivingMiddleware(app.middleware)
 	if err := errors.Join(
 		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelRun),
 		mcp.AddReceivingCustomMethod(srv, "events/list", app.listEvents),
@@ -306,16 +307,64 @@ func applyServerDefaults(cfg *AppConfig) error {
 	return nil
 }
 
-func listenOnly(next mcp.MethodHandler) mcp.MethodHandler {
+func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		if method == "resources/subscribe" || method == "resources/unsubscribe" {
+		switch method {
+		case "resources/subscribe", "resources/unsubscribe":
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound}
+		case "events/poll", "tasks/cancel":
+			if !mcp.HasParams(req) {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: method + " needs params"}
+			}
+			// Holon decides by the Mcp-Name header whose access rule applies.
+			if poll, ok := req.GetParams().(*pollEventsParams); ok && req.GetExtra() != nil && nameIn(req.GetExtra().Header) != poll.Name {
+				return nil, &jsonrpc.Error{Code: mcp.CodeHeaderMismatch, Message: "Mcp-Name header does not match the request's body"}
+			}
+		case "tools/call":
+			call, ok := req.GetParams().(*mcp.CallToolParamsRaw)
+			if !ok || call == nil {
+				break
+			}
+			if must, _ := call.Meta[startKey].(bool); must {
+				return nil, &jsonrpc.Error{
+					Code: jsonrpc.CodeInvalidParams, Message: call.Name + " cannot be started as a task here: only Holon keeps tasks",
+					Data: json.RawMessage(`{"reason":"` + notATask + `"}`),
+				}
+			}
+			if id, _ := call.Meta[runKey].(string); id != "" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				if _, taken := a.runs.LoadOrStore(id, cancel); !taken {
+					defer a.runs.Delete(id)
+				}
+			}
 		}
 		result, err := next(ctx, method, req)
-		if r, _ := result.(*mcp.InitializeResult); r != nil && r.Capabilities.Resources != nil {
-			r.Capabilities.Resources.Subscribe = false
+		if err != nil {
+			return nil, err
 		}
-		return result, err
+		switch r := result.(type) {
+		case *mcp.InitializeResult:
+			if r.Capabilities.Resources != nil {
+				r.Capabilities.Resources.Subscribe = false
+			}
+		case *mcp.DiscoverResult:
+			if largest := a.maxInlineBytes(); largest > 0 {
+				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
+			}
+			if len(a.events()) > 0 {
+				r.Capabilities.AddExtension(eventsExtension, nil)
+			}
+		case *mcp.ListToolsResult:
+			if client := req.(*mcp.ListToolsRequest).ClientCapabilities(); client != nil {
+				if _, declared := file.Declared(client.Extensions); declared {
+					break
+				}
+			}
+			r.Tools = withoutFiles(r.Tools)
+		}
+		return result, nil
 	}
 }
 
