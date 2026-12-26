@@ -266,3 +266,33 @@ func TestChangesResource(t *testing.T) {
 		t.Errorf("holon://changes was read: %v", err)
 	}
 }
+
+func TestWatchNilResult(t *testing.T) {
+	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
+	app := newShop()
+	session := inMemory(t, app.Handler(true))
+	calls := 0
+	var got []int
+	for out, err := range holon.Watch(t.Context(), session, func(ctx context.Context, c holon.ToolCaller, _ holon.NoInput) (int, error) {
+		calls++
+		if calls == 1 {
+			if _, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "list"}); err != nil {
+				return 0, err
+			}
+		}
+		return calls, nil
+	}, holon.NoInput{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, out)
+		if out == 1 {
+			app.Changed(t.Context())
+			continue
+		}
+		break
+	}
+	if !slices.Equal(got, []int{1, 2}) {
+		t.Errorf("nil-result watch yielded %v, want [1 2]", got)
+	}
+}

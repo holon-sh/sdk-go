@@ -93,7 +93,7 @@ func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(contex
 			switch {
 			case err == nil:
 				failures = 0
-				if last != nil && reflect.DeepEqual(last.Content, got.Content) &&
+				if last != nil && got != nil && reflect.DeepEqual(last.Content, got.Content) &&
 					reflect.DeepEqual(last.StructuredContent, got.StructuredContent) {
 					continue
 				}
