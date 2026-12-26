@@ -145,7 +145,10 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 	if err != nil {
 		return "", nil, err
 	}
-	sent := map[string]any{"name": params.Name, "arguments": params.Arguments, "_meta": map[string]any{startKey: true}}
+	meta := map[string]any{}
+	maps.Copy(meta, params.Meta)
+	meta[startKey] = true
+	sent := map[string]any{"name": params.Name, "arguments": params.Arguments, "_meta": meta}
 	for {
 		raw, err := p.request(ctx, "tools/call", "", sent)
 		if err != nil {

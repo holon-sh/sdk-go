@@ -163,6 +163,26 @@ func TestTask(t *testing.T) {
 	}
 }
 
+func TestStartPreservesMeta(t *testing.T) {
+	session, p := behindHolon(t, newReports().App)
+	var seenMeta object
+	origMeta := mcp.Meta{"trace": "abc"}
+	p.answer = func(w http.ResponseWriter, _ *http.Request, asked message) bool {
+		seenMeta, _ = asked.Params["_meta"].(object)
+		respond(w, message{ID: asked.ID, Result: object{"resultType": "task", "taskId": "1"}})
+		return true
+	}
+	if _, err := holon.NewTaskFunc(session, func(ctx context.Context, caller holon.ToolCaller, in shopIn) (exported, error) {
+		_, err := caller.CallTool(ctx, &mcp.CallToolParams{Name: "export", Arguments: in, Meta: origMeta})
+		return exported{}, err
+	}).Start(t.Context(), shopIn{"sf"}); err != nil {
+		t.Fatal(err)
+	}
+	if seenMeta["trace"] != "abc" || seenMeta["sh.holon/task"] != true || origMeta["sh.holon/task"] != nil {
+		t.Errorf("start meta: seen=%v orig=%v", seenMeta, origMeta)
+	}
+}
+
 func TestTaskThatAsksFirst(t *testing.T) {
 	session, _ := behindHolon(t, newReports().App)
 	wipe := call[shopIn, exported]("wipe")
