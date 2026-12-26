@@ -100,7 +100,7 @@ func (p *platform) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.mu.Lock()
 			found.state["cancelled"] = true
 			p.mu.Unlock()
-			if told := p.forward(r.Context(), r.Header, message{ID: 1, Method: "tasks/cancel", Params: asked.Params}); told.Error != nil {
+			if told := p.forward(r.Context(), r.Header, message{ID: 1, Method: "tasks/cancel", Params: asked.Params})(); told.Error != nil {
 				p.t.Errorf("tasks/cancel at the app: %+v", told.Error)
 				found.cancel()
 			}
@@ -124,7 +124,7 @@ func (p *platform) stream(w http.ResponseWriter, r *http.Request, asked message)
 		meta["io.modelcontextprotocol/clientCapabilities"] = object{}
 		return p.forward(r.Context(), r.Header, message{
 			ID: 1, Method: "tools/call", Params: object{"name": asked.Params["name"], "arguments": arguments, "_meta": meta},
-		})
+		})()
 	}
 	position, resumed := asked.Params["cursor"].(string)
 	position = strings.TrimPrefix(position, "opaque ")
@@ -164,16 +164,18 @@ func (p *platform) stream(w http.ResponseWriter, r *http.Request, asked message)
 func (p *platform) start(w http.ResponseWriter, r *http.Request, asked message) {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	p.mu.Lock()
-	if p.tasks == nil {
-		p.tasks = map[string]*task{}
-	}
 	id := fmt.Sprintf("tâche-%d", len(p.tasks)+1)
 	started := &task{object{"resultType": "complete", "taskId": id, "status": "working", "pollIntervalMs": 10}, cancel}
 	p.starts = append(p.starts, r.Header)
 	p.mu.Unlock()
-	asked.Params["_meta"].(object)["sh.holon/run"] = id
-	asked.Params["_meta"].(object)["progressToken"] = id
-	settle := func(ended message) {
+	maps.Copy(asked.Params["_meta"].(object), object{"sh.holon/run": id, "progressToken": id})
+	next := p.forward(ctx, r.Header, asked)
+	if first := next(); first.Method == "" { // It was answered before its function began.
+		respond(w, first)
+		return
+	}
+	go func() {
+		ended := next()
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		switch {
@@ -184,59 +186,35 @@ func (p *platform) start(w http.ResponseWriter, r *http.Request, asked message) 
 		default:
 			started.state["status"], started.state["result"] = "completed", ended.Result
 		}
-	}
-	first := make(chan message, 1) // the notice that the function began, or an answer that came before it
-	go func() {
-		began := false
-		ended := p.forward(ctx, r.Header, asked, func(notice message) {
-			if meta, _ := notice.Params["_meta"].(object); meta["sh.holon/began"] == true {
-				began = true
-				first <- notice
-			}
-		})
-		if began {
-			settle(ended)
-		} else {
-			first <- ended
-		}
 	}()
-	if answered := <-first; answered.Method == "" {
-		answered.ID = asked.ID
-		respond(w, answered)
-		return
-	}
 	p.mu.Lock()
 	p.tasks[id] = started
 	p.mu.Unlock()
 	respond(w, message{ID: asked.ID, Result: object{"resultType": "task", "taskId": id, "status": "working"}})
 }
 
-func (p *platform) forward(ctx context.Context, header http.Header, asked message, noticed ...func(message)) message {
+// forward sends a request to the app and returns what reads the next message of the answer.
+func (p *platform) forward(ctx context.Context, header http.Header, asked message) func() message {
 	body, _ := json.Marshal(object{"jsonrpc": "2.0", "id": asked.ID, "method": asked.Method, "params": asked.Params})
 	r, _ := http.NewRequestWithContext(ctx, http.MethodPost, p.app, bytes.NewReader(body))
 	r.Header = header.Clone()
 	r.Header.Set("Mcp-Method", asked.Method)
 	r.Header.Del("Content-Length")
+	cut := message{Error: &rpcError{Code: -32603, Message: "cut", Data: object{"reason": "interrupted"}}}
 	response, err := http.DefaultClient.Do(r)
 	if err != nil {
-		return message{Error: &rpcError{Code: -32603, Message: "cut", Data: object{"reason": "interrupted"}}}
+		return func() message { return cut }
 	}
-	defer response.Body.Close()
+	p.t.Cleanup(func() { response.Body.Close() })
 	lines := bufio.NewScanner(response.Body)
-	lines.Buffer(nil, 1<<20)
-	for lines.Scan() {
-		var got message
-		if json.Unmarshal(bytes.TrimPrefix(lines.Bytes(), []byte("data: ")), &got) != nil {
-			continue
+	return func() (got message) {
+		for lines.Scan() {
+			if json.Unmarshal(bytes.TrimPrefix(lines.Bytes(), []byte("data: ")), &got) == nil {
+				return got
+			}
 		}
-		if got.Method == "" {
-			return got
-		}
-		for _, tell := range noticed {
-			tell(got)
-		}
+		return cut
 	}
-	return message{Error: &rpcError{Code: -32603, Message: "cut", Data: object{"reason": "interrupted"}}}
 }
 
 func respond(w http.ResponseWriter, answer message) {
@@ -265,7 +243,7 @@ func behindHolon(t *testing.T, app *holon.App, opts ...holon.ConnectOption) (*mc
 	t.Helper()
 	direct := httptest.NewServer(app.Handler(true))
 	t.Cleanup(direct.Close)
-	p := &platform{t: t, app: direct.URL + "/mcp", cut: make(chan struct{})}
+	p := &platform{t: t, app: direct.URL + "/mcp", tasks: map[string]*task{}, cut: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.Handle("POST /shop/mcp", p)
 	endpoint := httptest.NewServer(mux)

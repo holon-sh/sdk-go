@@ -380,11 +380,8 @@ func offer[In, Out any](
 				return asked, err
 			}
 		}
-		if id, _ := req.Params.Meta[runKey].(string); id != "" {
-			began := &mcp.ProgressNotificationParams{ProgressToken: id, Meta: mcp.Meta{beganKey: true}}
-			if err := req.Session.NotifyProgress(ctx, began); err != nil {
-				return nil, err
-			}
+		if token := req.Params.GetProgressToken(); token != nil { // Holon answers a start with a task at the first progress.
+			_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{ProgressToken: token})
 		}
 		readable = true
 		if does != effectRead {

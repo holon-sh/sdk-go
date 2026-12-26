@@ -17,9 +17,6 @@ const (
 	startKey = "sh.holon/task"
 	// runKey holds the ID of the task that Holon makes a call for, which tasks/cancel names.
 	runKey = "sh.holon/run"
-	// beganKey is in a progress notice about that call, right before its function runs. Holon answers the start with a
-	// task then, and with what the app answers if that comes first.
-	beganKey = "sh.holon/began"
 
 	notATask = "not_a_task"
 
@@ -65,9 +62,8 @@ func NewTaskFunc[In, Out any](caller ToolCaller, call func(context.Context, Tool
 	return TaskFunc[In, Out]{caller, call}
 }
 
-// Start starts the function and returns its task once it has begun, without waiting for the result. The work then goes on
-// when ctx ends. A function that asks its caller first asks as it does in a plain call. If the caller declines or the
-// arguments are wrong, the function does not begin, and Start returns the error of a plain call.
+// Start starts the function and returns its task once it has begun. The work then goes on when ctx ends. Until then this
+// is a plain call: it asks what the function asks its caller first, and a refusal is the error that a call returns.
 //
 // The task belongs to whoever ctx makes calls for, as for a plain call, and only they can use its ID. If Start fails
 // without an answer, such as when the connection is lost, the function may still have started.
