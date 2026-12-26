@@ -88,7 +88,7 @@ func Declared(extensions map[string]any) (Settings, bool) {
 
 func Inline(ctx context.Context, arguments any, discover func() (*mcp.ServerCapabilities, error)) (any, error) {
 	var server Settings
-	var total int64
+	var total float64
 	sent := 0
 	raw, err := jsonv2.Marshal(arguments, json.DefaultOptionsV1(), jsonv2.WithMarshalers(
 		jsonv2.MarshalToFunc(func(e *jsontext.Encoder, f File) error {
@@ -105,9 +105,13 @@ func Inline(ctx context.Context, arguments any, discover func() (*mcp.ServerCapa
 					return errors.New("files: the server does not take files")
 				}
 			}
-			if total += f.Size; float64(total) > server.MaxInlineBytes {
-				return fmt.Errorf("files: %d bytes of files are over the %.0f the server takes in one call", total, server.MaxInlineBytes)
+			switch {
+			case f.Size < 0:
+				return errors.New("files: the file's size is unknown")
+			case float64(f.Size) > server.MaxInlineBytes-total:
+				return fmt.Errorf("files: %.0f bytes of files are over the %.0f the server takes in one call", total+float64(f.Size), server.MaxInlineBytes)
 			}
+			total += float64(f.Size)
 			data, err := Read(ctx, f)
 			if err != nil {
 				return err

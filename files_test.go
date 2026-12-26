@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"math"
 	"net/url"
 	"path/filepath"
 	"reflect"
@@ -335,6 +336,16 @@ func TestFilesBetweenApps(t *testing.T) {
 	}
 	if _, err := file(0, "jpeg", "webp", "g"); err == nil || !strings.Contains(err.Error(), "1048584") {
 		t.Errorf("over the inline limit = %v", err)
+	}
+	for _, tc := range []struct {
+		size int64
+		want string
+	}{{math.MaxInt64, "over the 1048584"}, {-1, "size is unknown"}} {
+		var opened atomic.Bool
+		bad := files.Reader("b.png", "image/png", tc.size, &closing{ReadCloser: io.NopCloser(strings.NewReader("")), close: func() { opened.Store(true) }})
+		if _, err := reports.CallTool(t.Context(), &mcp.CallToolParams{Name: "file", Arguments: filing{Folder: "q", Report: report, Photos: []files.File{bad}}}); err == nil || !strings.Contains(err.Error(), tc.want) || opened.Load() {
+			t.Errorf("size %d = %v, opened %t", tc.size, err, opened.Load())
+		}
 	}
 
 	other := orders("")
