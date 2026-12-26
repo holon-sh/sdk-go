@@ -210,6 +210,8 @@ func fileUnmarshalers(schema *jsonschema.Schema, readable *bool) *jsonv2.Unmarsh
 			return errors.New("the file has no data, and files are taken only inline")
 		case int64(len(sent.Data)) != sent.Size:
 			return fmt.Errorf("data holds %d bytes, and size says %d", len(sent.Data), sent.Size)
+		case sent.Digest != nil && *sent.Digest != file.SHA256(sent.Data):
+			return errors.New("digest does not match the file's data")
 		}
 		seen[sent.ID] = true
 		*dst = file.New(sent.Name, sent.MIMEType, sent.Size, func(context.Context) (io.ReadCloser, error) {

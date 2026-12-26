@@ -88,8 +88,22 @@ func connectApp(t *testing.T, app *holon.App, opts ...holon.ConnectOption) *mcp.
 
 var undeclared = mcp.Meta{mcp.MetaKeyClientCapabilities: map[string]any{}}
 
-func sent(id, name, mimeType string, size int, data any) map[string]any {
-	return map[string]any{"id": id, "name": name, "mimeType": mimeType, "size": size, "data": data}
+func sent(id, name, mimeType string, size int, data ...any) map[string]any {
+	m := map[string]any{"id": id, "name": name, "mimeType": mimeType, "size": size}
+	if len(data) > 0 {
+		m["data"] = data[0]
+	}
+	return m
+}
+
+func sha256Value(data []byte) string {
+	sum := sha256.Sum256(data)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func withDigest(file map[string]any, algorithm, value string) map[string]any {
+	file["digest"] = map[string]any{"algorithm": algorithm, "value": value}
+	return file
 }
 
 func text(result *mcp.CallToolResult) string {
@@ -169,6 +183,7 @@ func TestFileArguments(t *testing.T) {
 		}, holon.WithName("file"))
 	session := connect(t, holontest.New(t, app))
 	pdf, photo := []byte("%PDF"), sent("p", "a.png", "image/png", 4, []byte("\x89PNG"))
+	// Invalid digest rows alongside existing argument checks.
 	for _, tc := range []struct {
 		name   string
 		report map[string]any
@@ -178,12 +193,15 @@ func TestFileArguments(t *testing.T) {
 		{"media type", sent("r", "q3", "application/pdf; version=2", 4, pdf), []any{photo}, ""},
 		{"the most it takes", sent("r", "q3.pdf", "application/pdf", 1<<20, []byte(content(1<<20))), []any{photo, sent("q", "b.png", "image/png", 4, pdf)}, ""},
 		{"extension", sent("r", "Q3.PDF", "application/octet-stream", 4, pdf), nil, ""},
-		{"empty", map[string]any{"id": "r", "name": "q3.pdf", "mimeType": "application/pdf", "size": 0}, nil, ""},
+		{"empty", sent("r", "q3.pdf", "application/pdf", 0), nil, ""},
+		{"valid digest", withDigest(sent("r", "q3.pdf", "application/pdf", 4, pdf), "sha-256", sha256Value(pdf)), nil, ""},
+		{"wrong digest", withDigest(sent("r", "q3.pdf", "application/pdf", 4, pdf), "sha-256", "wrong"), nil, "digest"},
+		{"wrong digest algorithm", withDigest(sent("r", "q3.pdf", "application/pdf", 4, pdf), "sha-512", sha256Value(pdf)), nil, "sha-256"},
 		{"neither type nor extension", sent("r", "q3.txt", "text/plain", 4, pdf), nil, "/report"},
 		{"wrong type in a list", sent("r", "q3.pdf", "application/pdf", 4, pdf), []any{photo, sent("t", "a.txt", "text/plain", 4, pdf)}, "/photos/1"},
-		{"over maxSize", map[string]any{"id": "r", "name": "q3.pdf", "mimeType": "application/pdf", "size": 1<<20 + 1}, nil, "1048576"},
+		{"over maxSize", sent("r", "q3.pdf", "application/pdf", 1<<20+1), nil, "1048576"},
 		{"too many", sent("r", "q3.pdf", "application/pdf", 4, pdf), []any{photo, photo, photo}, "/photos"},
-		{"no data", map[string]any{"id": "r", "name": "q3.pdf", "mimeType": "application/pdf", "size": 4}, nil, "inline"},
+		{"no data", sent("r", "q3.pdf", "application/pdf", 4), nil, "inline"},
 		{"same id", sent("p", "q3.pdf", "application/pdf", 4, pdf), []any{photo}, `"p"`},
 		{"null data", sent("r", "q3.pdf", "application/pdf", 4, nil), nil, "/report/data"},
 		{"data that is not base64", sent("r", "q3.pdf", "application/pdf", 4, "JVBE\nRg=="), nil, "/report/data"},
@@ -283,8 +301,7 @@ func TestReturnedFile(t *testing.T) {
 func TestFilesBetweenApps(t *testing.T) {
 	app := orders("")
 	app.Fn.Read("Export orders.", exportOrders)
-	sum := sha256.Sum256([]byte(content(1 << 20)))
-	digest := `"digest":{"algorithm":"sha-256","value":"` + base64.RawURLEncoding.EncodeToString(sum[:]) + `"}`
+	digest := `"digest":{"algorithm":"sha-256","value":"` + sha256Value([]byte(content(1<<20))) + `"}`
 	app.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
 			if call, ok := request.GetParams().(*mcp.CallToolParamsRaw); ok && call.Name == "file" && !strings.Contains(string(call.Arguments), digest) {

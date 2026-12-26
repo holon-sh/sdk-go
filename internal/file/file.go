@@ -72,6 +72,11 @@ type Digest struct {
 	Value     string `json:"value"`
 }
 
+func SHA256(data []byte) Digest {
+	sum := sha256.Sum256(data)
+	return Digest{"sha-256", base64.RawURLEncoding.EncodeToString(sum[:])}
+}
+
 type Settings struct {
 	MaxInlineBytes float64 `json:"maxInlineBytes"`
 	Revision       *string `json:"revision"`
@@ -112,10 +117,9 @@ func Inline(ctx context.Context, arguments any, discover func() (*mcp.ServerCapa
 			if err != nil {
 				return err
 			}
-			sum := sha256.Sum256(data)
 			return jsonv2.MarshalEncode(e, Input{
 				ID: "file-" + strconv.Itoa(sent), Name: f.Name, MIMEType: f.MIMEType, Size: f.Size,
-				Digest: &Digest{"sha-256", base64.RawURLEncoding.EncodeToString(sum[:])}, Data: data,
+				Digest: new(SHA256(data)), Data: data,
 			})
 		})))
 	switch {
