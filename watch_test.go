@@ -83,12 +83,7 @@ func (s *shop) add() {
 func inMemory(t *testing.T, handler http.Handler) *mcp.ClientSession {
 	t.Helper()
 	next := httptest.NewTestServer(t, handler).Client().Transport
-	session, err := holon.Connect(t.Context(), "shop", holon.WithTransport(func(http.RoundTripper) http.RoundTripper { return next }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { session.Close() })
-	return session
+	return open(t, "shop", holon.WithTransport(func(http.RoundTripper) http.RoundTripper { return next }))
 }
 
 type answered struct {
@@ -233,11 +228,7 @@ func TestWatchOutlastsTheApp(t *testing.T) {
 	}))
 	defer served.Close()
 	t.Setenv("SHOP_MCP_URL", served.URL+"/mcp")
-	session, err := holon.Connect(t.Context(), "shop")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	session := open(t, "shop")
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	answers := watchList(ctx, session)

@@ -258,10 +258,5 @@ func behindHolon(t *testing.T, app *holon.App, opts ...holon.ConnectOption) (*mc
 	t.Setenv("SHOP_MCP_URL", direct.URL+"/mcp")
 	t.Setenv("SHOP_MCP_TOKEN", "secret")
 	t.Setenv("HOLON_APPS_URL", endpoint.URL)
-	session, err := holon.Connect(t.Context(), "shop", opts...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { session.Close() })
-	return session, p
+	return open(t, "shop", opts...), p
 }
