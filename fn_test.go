@@ -78,10 +78,10 @@ func reading[In any](opts ...holon.ReadOption) func(holon.Fn) {
 	}
 }
 
-func sourcing[In, Out any](opts ...holon.ReadOption) func(holon.Fn) {
+func sourcing[In, Out any]() func(holon.Fn) {
 	now := func(context.Context, In) (holon.Cursor, error) { return "", nil }
 	return func(fn holon.Fn) {
-		fn.Read("T.", func(context.Context, In) (Out, error) { return *new(Out), nil }, append(opts, holon.WithName("f"), holon.WithNow(now))...)
+		fn.Read("T.", func(context.Context, In) (Out, error) { return *new(Out), nil }, holon.WithName("f"), holon.WithNow(now))
 	}
 }
 
