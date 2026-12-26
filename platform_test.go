@@ -149,7 +149,7 @@ func stream(w http.ResponseWriter) func(message) {
 }
 
 // behindHolon serves app, puts a platform in front of it, and connects to it as another app does.
-func behindHolon(t *testing.T, app *holon.App, opts ...holon.ConnectOption) (*mcp.ClientSession, *platform) {
+func behindHolon(t *testing.T, app *holon.App) (*mcp.ClientSession, *platform) {
 	t.Helper()
 	direct := httptest.NewServer(app.Handler(true))
 	t.Cleanup(direct.Close)
@@ -161,5 +161,5 @@ func behindHolon(t *testing.T, app *holon.App, opts ...holon.ConnectOption) (*mc
 	t.Setenv("SHOP_MCP_URL", direct.URL+"/mcp")
 	t.Setenv("SHOP_MCP_TOKEN", "secret")
 	t.Setenv("HOLON_APPS_URL", endpoint.URL)
-	return open(t, "shop", opts...), p
+	return open(t, "shop"), p
 }

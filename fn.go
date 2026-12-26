@@ -367,7 +367,7 @@ func offer[In, Out any](
 	})
 	offers := offered{inline: int64(inline), task: cfg.task, output: output}
 	if cfg.nowType != nil {
-		rows, row, err := checkEventSource[In](cfg, inSchema, output.schema)
+		rows, row, err := checkEventSource[In](cfg, inputs, output.schema)
 		if err != nil {
 			fail("%s %w", name, err)
 		}

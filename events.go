@@ -57,7 +57,7 @@ func WithNow[In any](now func(context.Context, In) (Cursor, error)) ReadOption {
 }
 
 // checkEventSource returns the field of the function's result that holds the rows, and the schema of a row.
-func checkEventSource[In any](cfg config, input, output any) (string, *jsonschema.Schema, error) {
+func checkEventSource[In any](cfg config, inputs *jsonschema.Schema, output any) (string, *jsonschema.Schema, error) {
 	in := reflect.TypeFor[In]()
 	switch {
 	case cfg.now == nil:
@@ -65,7 +65,6 @@ func checkEventSource[In any](cfg config, input, output any) (string, *jsonschem
 	case cfg.nowType != in:
 		return "", nil, fmt.Errorf("WithNow expects %v, got %v", in, cfg.nowType)
 	}
-	inputs, _ := input.(*jsonschema.Schema)
 	takesPlace := slices.ContainsFunc(reflect.VisibleFields(in), func(field reflect.StructField) bool {
 		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 		return name == sinceField && field.Type == reflect.TypeFor[Cursor]()
