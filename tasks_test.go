@@ -165,6 +165,9 @@ func TestTask(t *testing.T) {
 
 func TestTaskThatAsksFirst(t *testing.T) {
 	session, _ := behindHolon(t, newReports().App)
+	if _, err := holon.NewTaskFunc(session, call[object, exported]("export")).Start(t.Context(), object{"store": 3}); err == nil || !strings.Contains(err.Error(), "store") {
+		t.Errorf("start with bad arguments: %v", err)
+	}
 	wipe := call[shopIn, exported]("wipe")
 	_, err := holon.NewTaskFunc(session, wipe).Start(t.Context(), shopIn{"sf"})
 	if asked, ok := errors.AsType[*clientError](err); !ok || !asked.Result.NeedsInput() {

@@ -1,6 +1,7 @@
 package holon_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -171,8 +172,7 @@ func (p *platform) start(w http.ResponseWriter, r *http.Request, asked message) 
 	p.starts = append(p.starts, r.Header)
 	p.mu.Unlock()
 	asked.Params["_meta"].(object)["sh.holon/run"] = id
-	ended := make(chan message, 1)
-	go func() { ended <- p.forward(ctx, r.Header, asked) }()
+	asked.Params["_meta"].(object)["progressToken"] = id
 	settle := func(ended message) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -185,16 +185,25 @@ func (p *platform) start(w http.ResponseWriter, r *http.Request, asked message) 
 			started.state["status"], started.state["result"] = "completed", ended.Result
 		}
 	}
-	if asked.Params["name"] == "wipe" {
-		if answered := <-ended; answered.Result["resultType"] == "input_required" || answered.Result["isError"] == true {
-			answered.ID = asked.ID
-			respond(w, answered)
-			return
+	first := make(chan message, 1) // the notice that the function began, or an answer that came before it
+	go func() {
+		began := false
+		ended := p.forward(ctx, r.Header, asked, func(notice message) {
+			if meta, _ := notice.Params["_meta"].(object); meta["sh.holon/began"] == true {
+				began = true
+				first <- notice
+			}
+		})
+		if began {
+			settle(ended)
 		} else {
-			settle(answered)
+			first <- ended
 		}
-	} else {
-		go func() { settle(<-ended) }()
+	}()
+	if answered := <-first; answered.Method == "" {
+		answered.ID = asked.ID
+		respond(w, answered)
+		return
 	}
 	p.mu.Lock()
 	p.tasks[id] = started
@@ -202,7 +211,7 @@ func (p *platform) start(w http.ResponseWriter, r *http.Request, asked message) 
 	respond(w, message{ID: asked.ID, Result: object{"resultType": "task", "taskId": id, "status": "working"}})
 }
 
-func (p *platform) forward(ctx context.Context, header http.Header, asked message) message {
+func (p *platform) forward(ctx context.Context, header http.Header, asked message, noticed ...func(message)) message {
 	body, _ := json.Marshal(object{"jsonrpc": "2.0", "id": asked.ID, "method": asked.Method, "params": asked.Params})
 	r, _ := http.NewRequestWithContext(ctx, http.MethodPost, p.app, bytes.NewReader(body))
 	r.Header = header.Clone()
@@ -213,15 +222,21 @@ func (p *platform) forward(ctx context.Context, header http.Header, asked messag
 		return message{Error: &rpcError{Code: -32603, Message: "cut", Data: object{"reason": "interrupted"}}}
 	}
 	defer response.Body.Close()
-	answer, _ := io.ReadAll(response.Body)
-	if _, data, streamed := bytes.Cut(answer, []byte("data: ")); streamed {
-		answer = data
+	lines := bufio.NewScanner(response.Body)
+	lines.Buffer(nil, 1<<20)
+	for lines.Scan() {
+		var got message
+		if json.Unmarshal(bytes.TrimPrefix(lines.Bytes(), []byte("data: ")), &got) != nil {
+			continue
+		}
+		if got.Method == "" {
+			return got
+		}
+		for _, tell := range noticed {
+			tell(got)
+		}
 	}
-	var got message
-	if err := json.Unmarshal(answer, &got); err != nil {
-		return message{Error: &rpcError{Code: -32603, Message: "cut", Data: object{"reason": "interrupted"}}}
-	}
-	return got
+	return message{Error: &rpcError{Code: -32603, Message: "cut", Data: object{"reason": "interrupted"}}}
 }
 
 func respond(w http.ResponseWriter, answer message) {

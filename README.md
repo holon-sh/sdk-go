@@ -178,6 +178,8 @@ func getExport(ctx context.Context, in ExportID) (ExportState, error) {
 }
 ```
 
+When `Start` returns a task, the function has begun. Until then `Start` is like a call: it asks what a confirmed function asks, and it returns the call's error when the person declines or the arguments are wrong, and there is no task.
+
 `Cancel` on the same task ends the `ctx` of `exportOrders`. The ID works for whoever started the task, through the same app.
 
 Holon runs a task once at most and keeps it in memory. A task ends with the function's own answer or with one of `holon.ErrTaskCancelled`, `ErrTaskInterrupted` (a crash or a deploy cut it, so what it did is unknown), `ErrTaskTimedOut`, `ErrTaskLimit` and `ErrTaskGone`. Work that has to survive a crash belongs in a job queue of the app.

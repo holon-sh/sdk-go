@@ -380,6 +380,12 @@ func offer[In, Out any](
 				return asked, err
 			}
 		}
+		if id, _ := req.Params.Meta[runKey].(string); id != "" {
+			began := &mcp.ProgressNotificationParams{ProgressToken: id, Meta: mcp.Meta{beganKey: true}}
+			if err := req.Session.NotifyProgress(ctx, began); err != nil {
+				return nil, err
+			}
+		}
 		readable = true
 		if does != effectRead {
 			defer app.Changed(ctx)
