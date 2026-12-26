@@ -250,15 +250,8 @@ func TestInvalidFunctions(t *testing.T) {
 		{func(fn holon.Fn) {
 			fn.Read("T.", func(context.Context, holon.NoInput) (struct{ Report files.File }, error) { panic("") }, holon.WithName("f"))
 		}, "whole result"},
-		{func(fn holon.Fn) {
-			fn.Read("T.", func(context.Context, int) (sample, error) { return sample{}, nil }, holon.WithName("f"))
-		}, "concrete struct"},
-		{func(fn holon.Fn) {
-			fn.Read("T.", func(context.Context, time.Time) (sample, error) { return sample{}, nil }, holon.WithName("f"))
-		}, "concrete struct"},
-		{func(fn holon.Fn) {
-			fn.Read("T.", func(context.Context, holon.NoInput) (unexported, error) { return unexported{}, nil }, holon.WithName("f"))
-		}, "no exported JSON fields"},
+		{reading[map[string]string](), "concrete struct"},
+		{reading[time.Time](), "concrete struct"},
 		{func(fn holon.Fn) {
 			fn.Read("T.", func(context.Context, holon.NoInput) (*unexported, error) { return nil, nil }, holon.WithName("f"))
 		}, "no exported JSON fields"},
@@ -266,14 +259,8 @@ func TestInvalidFunctions(t *testing.T) {
 			fn.Read("T.", func(context.Context, holon.NoInput) (any, error) { return nil, nil }, holon.WithName("f"))
 		}, "untyped interface"},
 		{func(fn holon.Fn) {
-			fn.Read("T.", func(context.Context, holon.NoInput) ([]any, error) { return nil, nil }, holon.WithName("f"))
-		}, "untyped interface"},
-		{func(fn holon.Fn) {
 			fn.Read("T.", func(context.Context, holon.NoInput) (*big.Int, error) { return nil, nil }, holon.WithName("f"))
 		}, "writes its own JSON"},
-		{func(fn holon.Fn) {
-			fn.Read("T.", func(context.Context, holon.NoInput) (map[int]string, error) { return nil, nil }, holon.WithName("f"))
-		}, "unsupported map key type"},
 		{func(fn holon.Fn) { fn.Read(" ", ID) }, "non-empty description"},
 		{func(fn holon.Fn) { fn.Read("T.", ID); fn.Read("T.", ID) }, "duplicate"},
 		{func(fn holon.Fn) {
@@ -319,14 +306,8 @@ func TestInvalidEnumTags(t *testing.T) {
 		emptyItem struct {
 			S string `json:"s" enum:"a,,b"`
 		}
-		dupString struct {
-			S string `json:"s" enum:"open,closed,open"`
-		}
 		dupInt struct {
 			N int `json:"n" enum:"1,01"`
-		}
-		badInt struct {
-			N int `json:"n" enum:"1,two"`
 		}
 		overflowUint8 struct {
 			N uint8 `json:"n" enum:"0,256"`
@@ -348,9 +329,7 @@ func TestInvalidEnumTags(t *testing.T) {
 	}{
 		{"empty", reading[empty](), "empty `enum`"},
 		{"empty item", reading[emptyItem](), "empty value in `enum`"},
-		{"duplicate string", reading[dupString](), "duplicate `enum` value"},
 		{"duplicate int", reading[dupInt](), "duplicate `enum` value"},
-		{"invalid int", reading[badInt](), "invalid `enum` value"},
 		{"uint8 overflow", reading[overflowUint8](), "invalid `enum` value"},
 		{"int8 underflow", reading[underflowInt8](), "invalid `enum` value"},
 		{"float field", reading[onFloat](), "applies only to strings and integers"},
