@@ -33,7 +33,7 @@ func TestSubscribe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sub.Cursor() != "2" {
+	if sub.Cursor() != "opaque 2" {
 		t.Errorf("cursor at the start: %q", sub.Cursor())
 	}
 	var got []string
@@ -44,7 +44,7 @@ func TestSubscribe(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want := holon.Cursor(event.ID); sub.Cursor() != want {
+			if want := holon.Cursor("opaque " + event.ID); sub.Cursor() != want {
 				t.Errorf("cursor at event %s: %q", event.ID, sub.Cursor())
 			}
 			got = append(got, event.ID)
@@ -69,7 +69,7 @@ func TestSubscribe(t *testing.T) {
 		t.Errorf("event after the stream was cut: %v", got)
 	}
 
-	later, err := subscribe(ctx, session, after{Since: "1"})
+	later, err := subscribe(ctx, session, after{Since: "opaque 1"})
 	if err != nil {
 		t.Fatal(err)
 	}
