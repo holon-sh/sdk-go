@@ -460,10 +460,8 @@ func packSuccess[Out any](out Out, outputKind string, validateOut func(json.RawM
 		if err := validateOut(structured.(json.RawMessage)); err != nil {
 			return nil, fmt.Errorf("output validation error: %w", err)
 		}
-		if encoded[0] == '"' {
-			if err := json.Unmarshal(encoded, &text); err != nil {
-				return nil, err
-			}
+		if bare, ok := any(out).(string); ok {
+			text = bare
 		}
 	}
 	if contentFn != nil {

@@ -320,10 +320,10 @@ func TestNonStructOutputs(t *testing.T) {
 
 	listed := tools(t, client)
 	for _, tc := range []struct{ name, kind, schema string }{
-		{"list", "value", `{"additionalProperties":false,"properties":{"result":{"items":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"title":"order","type":"object"},"type":"array"}},"required":["result"],"type":"object"}`},
-		{"byID", "object", `{"additionalProperties":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"title":"order","type":"object"},"type":"object"}`},
+		{"list", "value", `{"additionalProperties":false,"properties":{"result":{"items":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"type":"array"}},"required":["result"],"type":"object"}`},
+		{"byID", "object", `{"additionalProperties":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"type":"object"}`},
 		{"count", "value", `{"additionalProperties":false,"properties":{"result":{"maximum":9223372036854776000,"minimum":-9223372036854776000,"type":"integer"}},"required":["result"],"type":"object"}`},
-		{"maybe", "value", `{"additionalProperties":false,"properties":{"result":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"title":"order","type":["null","object"]}},"required":["result"],"type":"object"}`},
+		{"maybe", "value", `{"additionalProperties":false,"properties":{"result":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":["null","object"]}},"required":["result"],"type":"object"}`},
 		{"when", "value", `{"additionalProperties":false,"properties":{"result":{"format":"date-time","type":"string"}},"required":["result"],"type":"object"}`},
 	} {
 		fnMeta, _ := listed[tc.name].Meta["sh.holon/fn"].(map[string]any)
@@ -344,7 +344,7 @@ func TestNonStructOutputs(t *testing.T) {
 		{"count", nil, `{"content":[{"type":"text","text":"9007199254740993"}],"structuredContent":{"result":9007199254740993}}`},
 		{"maybe", order{ID: "7"}, `{"content":[{"type":"text","text":"{\"id\":\"7\"}"}],"structuredContent":{"result":{"id":"7"}}}`},
 		{"maybe", order{}, `{"content":[{"type":"text","text":"null"}],"structuredContent":{"result":null}}`},
-		{"when", nil, `{"content":[{"type":"text","text":"2026-12-24T15:00:00Z"}],"structuredContent":{"result":"2026-12-24T15:00:00Z"}}`},
+		{"when", nil, `{"content":[{"type":"text","text":"\"2026-12-24T15:00:00Z\""}],"structuredContent":{"result":"2026-12-24T15:00:00Z"}}`},
 	} {
 		result := raw(t, client, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})
 		got, _ := json.Marshal(map[string]any{"content": result.Content, "structuredContent": result.StructuredContent})

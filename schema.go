@@ -116,9 +116,6 @@ func buildSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error)
 	if err := enrichType(rt, schema, where, isOutput); err != nil {
 		return nil, err
 	}
-	if schema.Type == "object" {
-		schema.Title = "" // a generated client names this type after the function
-	}
 	elem := rt
 	for elem.Kind() == reflect.Pointer {
 		elem = elem.Elem()
@@ -133,9 +130,6 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutp
 	pointer := rt.Kind() == reflect.Pointer
 	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()
-	}
-	if rt == reflect.TypeFor[Cursor]() && schema.Description == "" {
-		schema.Description = "The id of the last row the caller has"
 	}
 	switch {
 	case defaultForOptions.TypeSchemas[rt] != nil:
@@ -185,7 +179,6 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutp
 		}
 		return enrichType(rt.Elem(), schema.Items, where+"[]", isOutput)
 	case reflect.Struct:
-		schema.Title = rt.Name() // generated clients name the type after it
 		for _, sf := range reflect.VisibleFields(rt) {
 			name, opts, _ := strings.Cut(sf.Tag.Get("json"), ",")
 			name = cmp.Or(name, sf.Name)
