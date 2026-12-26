@@ -337,7 +337,7 @@ func (s *Subscription[Row]) read(ctx context.Context, tell func(*Event[Row]) boo
 	if cursor := s.Cursor(); cursor != "" {
 		params["cursor"] = cursor
 	}
-	stream, err := s.peer.open(ctx, s.peer.holon, "events/stream", s.name, params)
+	stream, err := s.peer.open(ctx, true, "events/stream", s.name, params)
 	if err != nil {
 		return err
 	}

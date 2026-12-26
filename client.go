@@ -106,7 +106,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	openCaps.AddExtension(tasksExtension, map[string]any{})
 	openCaps.AddExtension(eventsExtension, map[string]any{})
 	p := &peer{
-		name: name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit,
+		name: name, endpoint: endpoint, http: httpClient, elicit: options.elicit,
 		openMeta: map[string]any{
 			mcp.MetaKeyProtocolVersion:    protocolVersion,
 			mcp.MetaKeyClientInfo:         implementation,
@@ -138,7 +138,7 @@ type connectingKey struct{}
 type peer struct {
 	name     string
 	endpoint string // the app itself
-	holon    string // Holon's endpoint for the app, or endpoint itself if the environment names none
+	holon    string // Holon's endpoint for the app, or empty if HOLON_APPS_URL is unset
 	http     *http.Client
 	elicit   func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 	openMeta map[string]any

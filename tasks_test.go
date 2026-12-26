@@ -276,14 +276,28 @@ func TestTasksNeedHolon(t *testing.T) {
 	defer served.Close()
 	t.Setenv("SHOP_MCP_URL", served.URL+"/mcp")
 	session := open(t, "shop")
-	_, err := holon.NewTaskFunc(session, call[shopIn, exported]("export")).Start(t.Context(), shopIn{"sf"})
-	if !errors.Is(err, holon.ErrNotATask) || !strings.Contains(err.Error(), "only Holon keeps tasks") {
+	export := holon.NewTaskFunc(session, call[shopIn, exported]("export"))
+	if _, err := export.Start(t.Context(), shopIn{"sf"}); !errors.Is(err, holon.ErrNotATask) || !strings.Contains(err.Error(), "only Holon keeps tasks") {
 		t.Errorf("start at the app itself: %v", err)
 	}
 	other := connect(t, holontest.New(t, newReports().App))
-	_, err = holon.NewTaskFunc(other, call[shopIn, exported]("export")).Start(t.Context(), shopIn{"sf"})
-	if err == nil || !strings.Contains(err.Error(), "the session that holon.Connect opens") {
+	if _, err := holon.NewTaskFunc(other, call[shopIn, exported]("export")).Start(t.Context(), shopIn{"sf"}); err == nil || !strings.Contains(err.Error(), "the session that holon.Connect opens") {
 		t.Errorf("start with another session: %v", err)
+	}
+
+	// When HOLON_APPS_URL/<name>/mcp equals <NAME>_MCP_URL, Holon-bound calls still omit the peer bearer token.
+	var gotAuth string
+	same := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		respond(w, message{ID: 1, Error: &rpcError{Code: jsonrpc.CodeMethodNotFound, Message: "no such method"}})
+	}))
+	defer same.Close()
+	t.Setenv("SHOP_MCP_URL", same.URL+"/shop/mcp")
+	t.Setenv("SHOP_MCP_TOKEN", "peer-secret")
+	t.Setenv("HOLON_APPS_URL", same.URL)
+	_, err := holon.NewTaskFunc(open(t, "shop"), call[shopIn, exported]("export")).Start(t.Context(), shopIn{"sf"})
+	if err == nil || gotAuth != "" {
+		t.Errorf("same-URL holon call: auth=%q err=%v", gotAuth, err)
 	}
 }
 

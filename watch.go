@@ -147,7 +147,7 @@ func (p *peer) listen(ctx context.Context, changed chan<- struct{}) {
 func (p *peer) hear(ctx context.Context, tell func()) (agreed bool, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stream, err := p.open(ctx, p.endpoint, "subscriptions/listen", "", map[string]any{
+	stream, err := p.open(ctx, false, "subscriptions/listen", "", map[string]any{
 		"notifications": mcp.NotificationSubscriptions{ResourceSubscriptions: []string{changesURI}},
 	})
 	if err != nil {

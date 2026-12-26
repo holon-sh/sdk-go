@@ -1,6 +1,7 @@
 package holon
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -54,8 +55,9 @@ func (f toolCallerFunc) CallTool(ctx context.Context, params *mcp.CallToolParams
 // task, and its subscriptions are the session's and not a caller's.
 type exchange struct{ mcp.Connection }
 
-// open sends a request to endpoint, which ends with ctx. name is what the method's Mcp-Name header holds, if it has one.
-func (p *peer) open(ctx context.Context, endpoint, method, name string, params map[string]any) (*exchange, error) {
+// open sends a request to Holon's endpoint for the app, or to the app itself when toHolon is false. It ends with ctx.
+// name is what the method's Mcp-Name header holds, if it has one.
+func (p *peer) open(ctx context.Context, toHolon bool, method, name string, params map[string]any) (*exchange, error) {
 	meta := maps.Clone(p.openMeta)
 	if given, ok := params["_meta"].(map[string]any); ok {
 		maps.Copy(meta, given)
@@ -66,7 +68,9 @@ func (p *peer) open(ctx context.Context, endpoint, method, name string, params m
 	if err != nil {
 		return nil, err
 	}
-	if endpoint != p.endpoint {
+	endpoint := p.endpoint
+	if toHolon {
+		endpoint = cmp.Or(p.holon, p.endpoint)
 		ctx = context.WithValue(ctx, holonKey{}, true)
 	}
 	if name != "" {
@@ -109,7 +113,7 @@ func (e *exchange) next(ctx context.Context) (*jsonrpc.Request, json.RawMessage,
 func (p *peer) request(ctx context.Context, method, name string, params map[string]any) (json.RawMessage, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sent, err := p.open(ctx, p.holon, method, name, params)
+	sent, err := p.open(ctx, true, method, name, params)
 	if err != nil {
 		return nil, err
 	}
