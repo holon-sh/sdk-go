@@ -13,6 +13,7 @@ import (
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -171,28 +172,27 @@ func TestSubscriptionStreams(t *testing.T) {
 func TestNow(t *testing.T) {
 	app := newShop()
 	session := connect(t, holontest.New(t, app.App))
-	ask := func(store string) *mcp.CallToolResult {
-		t.Helper()
-		result, err := session.CallTool(t.Context(), &mcp.CallToolParams{
+	ask := func(store string) (*mcp.CallToolResult, error) {
+		return session.CallTool(t.Context(), &mcp.CallToolParams{
 			Meta: mcp.Meta{"sh.holon/now": true}, Name: "placed", Arguments: after{Store: store},
 		})
+	}
+	for _, position := range []any{nil, "1"} {
+		result, err := ask("sf")
 		if err != nil {
 			t.Fatal(err)
 		}
-		return result
-	}
-	for _, position := range []any{nil, "1"} {
-		result := ask("sf")
 		got, _ := json.Marshal([]any{result.Meta["sh.holon/now"], result.StructuredContent, result.IsError})
 		if want, _ := json.Marshal([]any{object{"position": position}, object{"result": []any{}}, false}); !sameJSON(string(got), string(want)) {
 			t.Errorf("now = %s, want %s", got, want)
 		}
 		app.add()
 	}
-	if refused := ask("secret"); !refused.IsError || text(refused) != "You can't see this store." || refused.Meta["sh.holon/failed"] != nil {
-		t.Errorf("refusing now: %+v", refused)
+	if refused, err := ask("secret"); err != nil || !refused.IsError || text(refused) != "You can't see this store." {
+		t.Errorf("refusing now: %+v, %v", refused, err)
 	}
-	if failed := ask("broken"); !failed.IsError || failed.Meta["sh.holon/failed"] != true {
-		t.Errorf("failing now: %+v", failed)
+	_, err := ask("broken")
+	if crash, ok := errors.AsType[*jsonrpc.Error](err); !ok || crash.Code != jsonrpc.CodeInternalError {
+		t.Errorf("failing now: %v", err)
 	}
 }
