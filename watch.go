@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
-	"log/slog"
 	"reflect"
 	"slices"
 	"sync"
@@ -105,9 +104,6 @@ func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(contex
 				yield(*new(Out), ctx.Err())
 				return
 			case read.failed() || read.result == nil && !final(attempt, err):
-				if failures == 0 {
-					slog.WarnContext(ctx, "watching "+p.name+" failed and is tried again until it works", "error", err)
-				}
 				failures++
 			default:
 				yield(*new(Out), err)
