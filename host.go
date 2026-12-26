@@ -87,10 +87,15 @@ type RequestContext struct {
 type scopeKey struct{}
 
 type requestScope struct {
-	token     string
-	identity  RequestContext
+	caller   atomic.Pointer[callerToken] // nil if Holon sent none
+	identity RequestContext
+	ended    atomic.Bool
+}
+
+// callerToken is what a request's calls to other apps carry to act for its caller.
+type callerToken struct {
+	value     string
 	expiresAt time.Time
-	ended     atomic.Bool
 }
 
 // Context returns who made the request a function is running for. It returns the zero [RequestContext] if ctx does not
@@ -141,8 +146,7 @@ func admit(r *http.Request) (*requestScope, bool) {
 	}
 	scope := &requestScope{}
 	if len(contexts) == 1 {
-		scope.token = contexts[0]
-		form := contextForm.FindStringSubmatch(scope.token)
+		form := contextForm.FindStringSubmatch(contexts[0])
 		if form == nil {
 			return nil, false
 		}
@@ -150,9 +154,11 @@ func admit(r *http.Request) (*requestScope, bool) {
 		if err != nil || jsonv2.Unmarshal(payload, &claims) != nil || claims == nil {
 			return nil, false
 		}
+		caller := &callerToken{value: contexts[0]}
 		if claims.Exp != 0 {
-			scope.expiresAt = time.Unix(int64(claims.Exp), 0)
+			caller.expiresAt = time.Unix(int64(claims.Exp), 0)
 		}
+		scope.caller.Store(caller)
 	}
 	if len(callers) == 1 {
 		session, app, ok := runtimecontract.ParseCallerHeader(callers[0])

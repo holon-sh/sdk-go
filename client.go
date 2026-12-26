@@ -314,18 +314,19 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		if as.actor != "" {
 			r.Header.Set(runtimecontract.ActorHeader, as.actor)
 		}
-	case scope != nil && scope.token != "":
+	case scope != nil && scope.caller.Load() != nil:
 		if scope.ended.Load() {
 			if scope.identity.Principal != nil {
 				return refuse(r, refusal("the request this call began in has ended; pass holon.ActAs or holon.AsApp"))
 			}
 			break
 		}
-		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
+		caller := scope.caller.Load()
+		if !caller.expiresAt.IsZero() && !time.Now().Before(caller.expiresAt) {
 			return refuse(r, &ToolError{Message: "The caller's identity has expired, so this can no longer call other apps for them. " +
-				"Work that takes longer calls them with holon.ActAs or holon.AsApp."})
+				"Work that takes longer runs as a task, or calls them with holon.ActAs or holon.AsApp."})
 		}
-		r.Header.Set(runtimecontract.ContextHeader, scope.token)
+		r.Header.Set(runtimecontract.ContextHeader, caller.value)
 	}
 	if t.token != "" && ctx.Value(holonKey{}) == nil {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)

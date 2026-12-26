@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -279,12 +283,55 @@ func (a *App) holonCalls(next mcp.MethodHandler) mcp.MethodHandler {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithCancel(ctx)
 			defer cancel()
+			if scope, _ := ctx.Value(scopeKey{}).(*requestScope); scope != nil {
+				go scope.keepCaller(ctx)
+			}
 			if _, taken := a.runs.LoadOrStore(id, cancel); !taken {
 				defer a.runs.Delete(id)
 			}
 		}
 		return next(ctx, method, req)
 	}
+}
+
+// keepCaller keeps the identity of whoever a task runs for until ctx ends with the task. Holon signs one for a few minutes,
+// and exchanges it for the next as long as the task runs ([RFC 8693 §2.1]).
+//
+// [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
+func (s *requestScope) keepCaller(ctx context.Context) {
+	apps := strings.TrimSuffix(os.Getenv(appsURLEnv), "/")
+	for caller := s.caller.Load(); apps != "" && caller != nil && time.Now().Before(caller.expiresAt); caller = s.caller.Load() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(max(time.Second, time.Until(caller.expiresAt)/2)): // Halfway, which leaves time to ask again.
+		}
+		if next, err := caller.exchange(apps + "/auth/token"); err == nil {
+			s.caller.Store(next)
+		}
+	}
+}
+
+func (c *callerToken) exchange(endpoint string) (*callerToken, error) {
+	client := http.Client{Transport: direct, Timeout: 10 * time.Second}
+	response, err := client.PostForm(endpoint, url.Values{
+		"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+		"subject_token":      {c.value},
+		"subject_token_type": {"urn:ietf:params:oauth:token-type:jwt"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, errors.New(response.Status)
+	}
+	var issued struct {
+		Token     string        `json:"access_token"`
+		ExpiresIn time.Duration `json:"expires_in"`
+	}
+	err = json.NewDecoder(response.Body).Decode(&issued)
+	return &callerToken{issued.Token, time.Now().Add(issued.ExpiresIn * time.Second)}, err
 }
 
 type cancelParams struct {
