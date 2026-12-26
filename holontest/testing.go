@@ -144,8 +144,7 @@ func Task[Out any](c *Client, id string) *holon.Task[Out] {
 // peer connects as another app does, which can have tasks.
 func (c *Client) peer(elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) *mcp.ClientSession {
 	c.t.Helper()
-	direct := func(http.RoundTripper) http.RoundTripper { return (*transport)(c) }
-	session, err := holon.Connect(c.t.Context(), "app", holon.WithTransport(direct), holon.WithElicitation(elicit))
+	session, err := holon.Connect(c.t.Context(), "app", holon.WithElicitation(elicit), holon.WithTransport(func(http.RoundTripper) http.RoundTripper { return (*transport)(c) }))
 	if err != nil {
 		c.t.Fatal(err)
 	}

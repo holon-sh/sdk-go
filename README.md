@@ -193,7 +193,7 @@ func getExport(ctx context.Context, in ExportID) (ExportState, error) {
 
 ### Subscribing to events
 
-Holon keeps no place for a subscriber, so `shop` saves its own. `loadCursor`, `saveCursor` and `reserveStock` are its own database code:
+Events need Holon in front of the app. It keeps no place for a subscriber, so `shop` saves its own. `loadCursor`, `saveCursor` and `reserveStock` are its own database code:
 
 ```go
 // reserveNewOrders handles every order once it is placed, and goes on where it was after a restart.
@@ -242,8 +242,6 @@ func countOpenOrders(ctx context.Context) error {
 ```
 
 `shop` runs both in the background from when it starts, as itself and for no person: `go func() { log.Print(reserveNewOrders(holon.AsApp(ctx))) }()`. Don't exit there: `holon types generate` starts `shop` without its environment, where each call to `reports` returns `holon.ErrNotBound`.
-
-Events need Holon in front of the app.
 
 ## Community
 

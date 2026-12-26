@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -274,10 +276,13 @@ func taskAt(id string, began int64, resultType string) *taskWire {
 }
 
 // answerCalls refuses a client that does not support tasks before the function runs, and answers a call with the task that
-// it started. It also refuses a request whose Mcp-Name header does not name what its body does, which the MCP server
-// checks for no custom method, because Holon decides by the header whose access rule applies.
+// it started. It also makes two checks that the MCP server makes for no custom method: that there are params, and that
+// the Mcp-Name header names what the body does, because Holon decides by the header whose access rule applies.
 func (a *App) answerCalls(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		if (method == "events/poll" || strings.HasPrefix(method, "tasks/")) && reflect.ValueOf(req.GetParams()).IsNil() {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: method + " needs params"}
+		}
 		needsTasks, message, about := false, "The client does not support MCP tasks", ""
 		switch params := req.GetParams().(type) {
 		case *mcp.CallToolParamsRaw:

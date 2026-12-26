@@ -191,6 +191,9 @@ func TestEvents(t *testing.T) {
 		if answer := ask(method, "quiet", object{"name": "placed", "taskId": "placed:1:a"}); answer.Error == nil || answer.Error.Code != -32020 {
 			t.Errorf("%s with a header that names another function: %+v", method, answer)
 		}
+		if answer := p.forward(t.Context(), http.Header{"Content-Type": {"application/json"}, "Accept": {"*/*"}}, message{ID: 1, Method: method}); answer.Error == nil || answer.Error.Code != -32602 {
+			t.Errorf("%s without params: %+v", method, answer)
+		}
 	}
 	poll := func(params object) string {
 		answer := ask("events/poll", params["name"].(string), params)
