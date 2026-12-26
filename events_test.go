@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"reflect"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type page struct{ Result []row }
@@ -90,7 +92,7 @@ func TestSubscribe(t *testing.T) {
 
 func TestSubscriptionStreams(t *testing.T) {
 	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
-	active := func(ms int, cursor any) message {
+	active := func(ms int64, cursor any) message {
 		return message{Method: "notifications/events/active", Params: object{"heartbeatMs": ms, "cursor": cursor}}
 	}
 	event := func(id string, data any) message {
@@ -102,16 +104,21 @@ func TestSubscriptionStreams(t *testing.T) {
 	for name, tc := range map[string]struct {
 		streams [][]message // the messages of each stream, the first of which is sent twice: to Subscribe and to All
 		cursors []any       // what each stream was asked to go on from
-		events  int
+		ids     []string
 		err     string
 	}{
-		"terminated":      {[][]message{{active(1000, "a"), failing, event("1", row{1}), ended}}, []any{nil, "a"}, 1, "No longer allowed."},
-		"heartbeat moves": {[][]message{{active(1000, "a"), heartbeat}, {active(1000, "b"), ended}}, []any{nil, "a", "h"}, 0, "No longer allowed."},
-		"null cursor":     {[][]message{{active(1000, "a"), event("1", row{1})}, {active(1000, nil), ended}}, []any{nil, "a", "1"}, 1, "No longer allowed."},
-		"wrong row":       {[][]message{{active(1000, "a"), event("1", "text")}}, []any{nil, "a"}, 0, `shop.placed: event "1"`},
-		"later refusal": {[][]message{{active(1000, "a")}, {{ID: 1, Error: &rpcError{Code: -32023, Message: "No such event."}}}}, []any{nil, "a", "a"}, 0,
+		"terminated":            {[][]message{{active(1000, "a"), failing, event("1", row{1}), ended}}, []any{nil, "a"}, []string{"1"}, "No longer allowed."},
+		"terminated null error": {[][]message{{active(1000, "a"), {Method: "notifications/events/terminated", Params: object{"error": nil}}}}, []any{nil, "a"}, nil, "terminated"},
+		"terminated no params":  {[][]message{{active(1000, "a"), {Method: "notifications/events/terminated"}}}, []any{nil, "a"}, nil, "terminated"},
+		"malformed params":      {[][]message{{active(1000, "a"), {Method: "notifications/events/heartbeat", Params: object{"heartbeatMs": "bad"}}}}, []any{nil, "a"}, nil, "heartbeat"},
+		"empty result":          {[][]message{{active(1000, "a"), {ID: 1, Result: object{}}}}, []any{nil, "a"}, nil, "ended unexpectedly"},
+		"pre-active event":      {[][]message{{event("0", row{1}), active(1000, "a"), event("1", row{2}), ended}}, []any{nil, "a"}, []string{"0", "1"}, "No longer allowed."},
+		"heartbeat moves":       {[][]message{{active(1000, "a"), heartbeat}, {active(1000, "b"), ended}}, []any{nil, "a", "h"}, nil, "No longer allowed."},
+		"null cursor":           {[][]message{{active(1000, "a"), event("1", row{1})}, {active(1000, nil), ended}}, []any{nil, "a", "1"}, []string{"1"}, "No longer allowed."},
+		"wrong row":             {[][]message{{active(1000, "a"), event("1", "text")}}, []any{nil, "a"}, nil, `shop.placed: event "1"`},
+		"later refusal": {[][]message{{active(1000, "a")}, {{ID: 1, Error: &rpcError{Code: -32023, Message: "No such event."}}}}, []any{nil, "a", "a"}, nil,
 			"No such event."},
-		"away": {[][]message{{{ID: 1, Error: &rpcError{Code: -32603, Message: "Try again."}}}, {active(1000, "a")}, {ended}}, []any{nil, nil, nil, "a"}, 0,
+		"away": {[][]message{{{ID: 1, Error: &rpcError{Code: -32603, Message: "Try again."}}}, {active(1000, "a")}, {ended}}, []any{nil, nil, nil, "a"}, nil,
 			"No longer allowed."},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -120,8 +127,8 @@ func TestSubscriptionStreams(t *testing.T) {
 				session := inMemory(t, &platform{t: t, answer: func(w http.ResponseWriter, _ *http.Request, m message) bool {
 					asked = append(asked, m.Params["cursor"])
 					send := stream(w)
-					for _, message := range tc.streams[max(len(asked)-2, 0)] {
-						send(message)
+					for _, msg := range tc.streams[max(len(asked)-2, 0)] {
+						send(msg)
 					}
 					return true
 				}})
@@ -129,29 +136,35 @@ func TestSubscriptionStreams(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				events := 0
-				for _, err = range sub.All() {
+				var ids []string
+				for ev, err2 := range sub.All() {
+					err = err2
 					if err == nil {
-						events++
+						ids = append(ids, ev.ID)
 					}
 				}
-				if err == nil || !strings.Contains(err.Error(), tc.err) || events != tc.events || !slices.Equal(asked, tc.cursors) {
-					t.Errorf("%d events from cursors %v, then %v", events, asked, err)
+				if err == nil || !strings.Contains(err.Error(), tc.err) || !slices.Equal(ids, tc.ids) || !slices.Equal(asked, tc.cursors) {
+					t.Errorf("events %v from cursors %v, then %v", ids, asked, err)
 				}
 			})
 		})
 	}
+
+	// Silent stream reconnects after 3 heartbeats; Subscribe leaves no stream open; huge heartbeatMs clamps without overflow.
 	synctest.Test(t, func(t *testing.T) {
 		opened, open := 0, 0
 		session := inMemory(t, &platform{t: t, answer: func(w http.ResponseWriter, r *http.Request, _ message) bool {
 			send := stream(w)
-			send(active(1, "a"))
 			if opened++; opened < 3 {
+				send(active(1, "a"))
 				open++
 				<-r.Context().Done()
 				open--
 				return true
 			}
+			send(active(math.MaxInt64, "b"))
+			time.Sleep(10 * time.Second)
+			send(event("1", row{1}))
 			send(ended)
 			return true
 		}})
@@ -160,10 +173,48 @@ func TestSubscriptionStreams(t *testing.T) {
 			t.Fatalf("%d streams are open before a loop: %v", open, err)
 		}
 		started := time.Now()
-		for range sub.All() {
+		var ids []string
+		for ev, err2 := range sub.All() {
+			err = err2
+			if err == nil {
+				ids = append(ids, ev.ID)
+			}
 		}
-		if waited := time.Since(started); waited < 3*time.Second || waited > 4*time.Second {
-			t.Errorf("a silent stream was left after %v", waited)
+		if waited := time.Since(started); waited < 13*time.Second || waited > 15*time.Second || !slices.Equal(ids, []string{"1"}) || err == nil {
+			t.Errorf("waited %v, ids=%v, err=%v", waited, ids, err)
+		}
+	})
+
+	// Repeated heartbeats before active cannot extend openTimeout past 1 minute, and nil arguments are normalized to {}.
+	synctest.Test(t, func(t *testing.T) {
+		var sawArgs any
+		attempts := 0
+		session := inMemory(t, &platform{t: t, answer: func(w http.ResponseWriter, r *http.Request, m message) bool {
+			sawArgs = m.Params["arguments"]
+			send := stream(w)
+			if attempts++; attempts > 1 {
+				send(active(1000, "a"))
+				return true
+			}
+			for {
+				send(heartbeat)
+				select {
+				case <-r.Context().Done():
+					return true
+				case <-time.After(15 * time.Second):
+				}
+			}
+		}})
+		started := time.Now()
+		_, err := holon.Subscribe[row](t.Context(), session, func(ctx context.Context, caller holon.ToolCaller, _ holon.NoInput) (page, error) {
+			_, err := caller.CallTool(ctx, &mcp.CallToolParams{Name: "placed"})
+			return page{}, err
+		}, holon.NoInput{})
+		if err != nil || attempts != 2 || time.Since(started) < time.Minute || time.Since(started) > time.Minute+2*time.Second {
+			t.Errorf("stalled open: attempts=%d err=%v after %v", attempts, err, time.Since(started))
+		}
+		if args, ok := sawArgs.(object); !ok || args == nil {
+			t.Errorf("nil arguments sent as %#v, want empty object", sawArgs)
 		}
 	})
 }

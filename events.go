@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
 	"log/slog"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -32,6 +32,7 @@ const (
 	openTimeout = time.Minute
 	// deadHeartbeats is how many heartbeats in a row a stream can miss before it counts as lost.
 	deadHeartbeats = 3
+	maxHeartbeatMs = math.MaxInt64 / int64(deadHeartbeats*time.Millisecond)
 )
 
 // Cursor is a place among the rows of an event source: the id of the last row that a caller has, or empty if it has none.
@@ -268,6 +269,9 @@ func Subscribe[Row, In, Out any](ctx context.Context, caller ToolCaller, call fu
 	if err := json.Unmarshal(encoded, &arguments); err != nil {
 		return nil, fmt.Errorf("%s.%s: %w", p.name, params.Name, err)
 	}
+	if arguments == nil {
+		arguments = map[string]json.RawMessage{}
+	}
 	s := &Subscription[Row]{ctx: ctx, peer: p, name: params.Name}
 	if since, ok := arguments[sinceField]; ok {
 		if err := json.Unmarshal(since, &s.cursor); err != nil {
@@ -276,7 +280,7 @@ func Subscribe[Row, In, Out any](ctx context.Context, caller ToolCaller, call fu
 		delete(arguments, sinceField)
 	}
 	s.params = map[string]any{"name": params.Name, "arguments": arguments}
-	if err := s.follow(func(*Event[Row]) bool { return false }); err != nil {
+	if err := s.follow(nil); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -290,26 +294,32 @@ func (s *Subscription[Row]) Cursor() Cursor {
 	return s.cursor
 }
 
+func (s *Subscription[Row]) move(to *Cursor) {
+	if to == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cursor = *to
+	s.mu.Unlock()
+}
+
 // All yields the events as they come. It connects again by itself, after growing waits, and goes on at the cursor. An
 // error is the last thing it yields: a refusal, or ctx.Err() once the ctx given to [Subscribe] has ended. A loop that
 // breaks closes the stream, and another over All goes on at the cursor. Use All from one goroutine at a time.
 func (s *Subscription[Row]) All() iter.Seq2[Event[Row], error] {
 	return func(yield func(Event[Row], error) bool) {
-		if err := s.follow(func(event *Event[Row]) bool { return event == nil || yield(*event, nil) }); err != nil {
+		if err := s.follow(yield); err != nil {
 			yield(Event[Row]{}, err)
 		}
 	}
 }
 
-// follow gives tell each event, and nil for a notice that only confirms the subscription, until tell returns false. It
-// opens another stream at the cursor when one is lost.
-func (s *Subscription[Row]) follow(tell func(*Event[Row]) bool) error {
+// follow confirms the subscription (when yield is nil) or yields each event until yield returns false. It opens another
+// stream at the cursor when one is lost.
+func (s *Subscription[Row]) follow(yield func(Event[Row], error) bool) error {
 	for failures := 0; ; failures++ {
 		attempt := withStatus(s.ctx)
-		err := s.read(attempt, func(event *Event[Row]) bool {
-			failures = 0
-			return tell(event)
-		})
+		err := s.read(attempt, yield, func() { failures = 0 })
 		if err == nil || s.ctx.Err() == nil && final(attempt, err) {
 			return err
 		}
@@ -330,7 +340,7 @@ type eventNotice struct {
 }
 
 // read opens one stream at the cursor and reads it for [Subscription.follow].
-func (s *Subscription[Row]) read(ctx context.Context, tell func(*Event[Row]) bool) error {
+func (s *Subscription[Row]) read(ctx context.Context, yield func(Event[Row], error) bool, active func()) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	params := maps.Clone(s.params)
@@ -342,45 +352,61 @@ func (s *Subscription[Row]) read(ctx context.Context, tell func(*Event[Row]) boo
 		return err
 	}
 	defer stream.Close()
-	for silence := openTimeout; ; {
-		waiting, stop := context.WithTimeout(ctx, silence)
+	openDeadline := time.Now().Add(openTimeout)
+	for silence := time.Duration(0); ; {
+		var waiting context.Context
+		var stop context.CancelFunc
+		if silence == 0 {
+			waiting, stop = context.WithDeadline(ctx, openDeadline)
+		} else {
+			waiting, stop = context.WithTimeout(ctx, silence)
+		}
 		message, _, err := stream.next(waiting)
 		stop()
-		if err == nil && message == nil {
-			err = io.ErrUnexpectedEOF
-		}
-		var notice eventNotice
-		if err == nil {
-			err = json.Unmarshal(message.Params, &notice)
-		}
 		if err != nil {
 			return fmt.Errorf("%s.%s: %w", s.peer.name, s.name, err)
 		}
-		var event *Event[Row]
+		if message == nil {
+			return refusal{fmt.Errorf("%s.%s: events/stream ended unexpectedly", s.peer.name, s.name)}
+		}
+		var notice eventNotice
+		if len(message.Params) > 0 {
+			if err := json.Unmarshal(message.Params, &notice); err != nil {
+				return refusal{fmt.Errorf("%s.%s: %s: %w", s.peer.name, s.name, message.Method, err)}
+			}
+		}
 		switch message.Method {
 		case "notifications/events/active":
 			if notice.Truncated {
 				slog.WarnContext(ctx, s.peer.name+"."+s.name+" no longer has the events after the cursor, so some were missed")
 			}
-			silence = deadHeartbeats * time.Duration(max(notice.HeartbeatMs, 1000)) * time.Millisecond
+			silence = time.Duration(min(max(notice.HeartbeatMs, 1000), maxHeartbeatMs)) * (deadHeartbeats * time.Millisecond)
+			s.move(notice.Cursor)
+			active()
+			if yield == nil {
+				return nil
+			}
 		case "notifications/events/heartbeat":
+			if silence > 0 {
+				s.move(notice.Cursor)
+			}
 		case "notifications/events/event":
-			event = &Event[Row]{ID: notice.EventID}
+			if yield == nil {
+				continue
+			}
+			event := Event[Row]{ID: notice.EventID}
 			if err := json.Unmarshal(notice.Data, &event.Data); err != nil {
 				return refusal{fmt.Errorf("%s.%s: event %q: %w", s.peer.name, s.name, notice.EventID, err)}
 			}
+			s.move(notice.Cursor)
+			if !yield(event, nil) {
+				return nil
+			}
 		case "notifications/events/terminated":
-			return refusal{notice.Error}
-		default:
-			continue
-		}
-		if notice.Cursor != nil {
-			s.mu.Lock()
-			s.cursor = *notice.Cursor
-			s.mu.Unlock()
-		}
-		if !tell(event) {
-			return nil
+			if notice.Error != nil {
+				return refusal{notice.Error}
+			}
+			return refusal{errors.New("the event stream was terminated")}
 		}
 	}
 }
