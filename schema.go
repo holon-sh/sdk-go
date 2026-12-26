@@ -59,7 +59,7 @@ func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, err
 	var schema any = noInputSchemaJSON
 	if reflect.TypeFor[In]() != reflect.TypeFor[NoInput]() {
 		var err error
-		if schema, err = buildStructSchema[In](where, false); err != nil {
+		if schema, err = buildStructSchema[In](where); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -94,19 +94,15 @@ func outputSchema[Out any](toolName string) (string, any, func(json.RawMessage) 
 	return kind, schema, validate, err
 }
 
-func buildStructSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error) {
+func buildStructSchema[T any](where string) (*jsonschema.Schema, error) {
 	rt := reflect.TypeFor[T]()
-	if rt.Kind() != reflect.Struct {
-		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
+	if rt.Kind() == reflect.Struct {
+		schema, err := buildSchema[T](where, false)
+		if err != nil || schema.Type == "object" {
+			return schema, err
+		}
 	}
-	schema, err := buildSchema[T](where, isOutput)
-	if err != nil {
-		return nil, err
-	}
-	if schema.Type != "object" {
-		return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
-	}
-	return schema, nil
+	return nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
 }
 
 func buildSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error) {
