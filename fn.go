@@ -206,10 +206,8 @@ func verifyWrite(ctx context.Context) {
 	}
 }
 
-type callContext = context.Context
-
 type writing struct {
-	callContext
+	context.Context
 	ended atomic.Bool
 }
 
@@ -240,7 +238,7 @@ func (q Question) Typed(text string) Question {
 
 func writes[In, Out any](function func(WriteContext, In) (Out, error)) func(context.Context, In) (Out, error) {
 	return func(ctx context.Context, in In) (Out, error) {
-		w := &writing{callContext: ctx}
+		w := &writing{Context: ctx}
 		defer w.ended.Store(true)
 		return function(w, in)
 	}

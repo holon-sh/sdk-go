@@ -145,8 +145,8 @@ type occurrence struct {
 	Data      json.RawMessage `json:"data"`
 }
 
-// events lists the functions that have WithNow, as events/list does, https://modelcontextprotocol.io/seps/3415.
-func (a *App) events() []listedEvent {
+// listEvents answers events/list with the functions that have WithNow, https://modelcontextprotocol.io/seps/3415.
+func (a *App) listEvents(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
 	listed := []listedEvent{}
 	for _, function := range a.functions.Range {
 		if source := function.(offered).source; source != nil {
@@ -154,11 +154,7 @@ func (a *App) events() []listedEvent {
 		}
 	}
 	slices.SortFunc(listed, func(a, b listedEvent) int { return cmp.Compare(a.Name, b.Name) })
-	return listed
-}
-
-func (a *App) listEvents(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
-	return &listEventsResult{ResultType: "complete", Events: a.events()}, nil
+	return &listEventsResult{ResultType: "complete", Events: listed}, nil
 }
 
 // pollEvents answers events/poll with the rows after a cursor, or without one with the cursor of the newest row.
