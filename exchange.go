@@ -31,8 +31,9 @@ const (
 )
 
 var (
-	oneID, _ = jsonrpc.MakeID(1.0)
-	peers    sync.Map // *peer by weak.Pointer[mcp.ClientSession]
+	oneID, _    = jsonrpc.MakeID(1.0)
+	errRecorded = errors.New("holon: recorded")
+	peers       sync.Map // *peer by weak.Pointer[mcp.ClientSession]
 )
 
 func peerOf(caller ToolCaller) (*peer, *mcp.ClientSession, error) {
@@ -48,6 +49,23 @@ type toolCallerFunc func(context.Context, *mcp.CallToolParams) (*mcp.CallToolRes
 
 func (f toolCallerFunc) CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
 	return f(ctx, params)
+}
+
+func prepareCall[In, Out any](ctx context.Context, caller ToolCaller, call func(context.Context, ToolCaller, In) (Out, error), in In) (*peer, *mcp.ClientSession, *mcp.CallToolParams, error) {
+	p, session, err := peerOf(caller)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var sent *mcp.CallToolParams
+	_, err = call(ctx, toolCallerFunc(func(_ context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+		sent = params
+		return nil, errRecorded
+	}), in)
+	if !errors.Is(err, errRecorded) {
+		return nil, nil, nil, errors.Join(errors.New("holon: the client did not call its tool"), err)
+	}
+	sent, err = p.outgoing(ctx, session, sent)
+	return p, session, sent, err
 }
 
 // exchange is one request and the messages that answer it. The MCP client can't send these itself: it drops the ID of a
@@ -128,10 +146,6 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 // start sends a call that has to be answered with a task. It returns the task's ID, or else the result that the call
 // ended with, such as the function's error.
 func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mcp.CallToolParams) (string, *mcp.CallToolResult, error) {
-	params, err := p.outgoing(ctx, session, params)
-	if err != nil {
-		return "", nil, err
-	}
 	sent := map[string]any{"name": params.Name, "arguments": params.Arguments, "_meta": map[string]any{startKey: true}}
 	for {
 		raw, err := p.request(ctx, "tools/call", "", sent)
