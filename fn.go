@@ -100,6 +100,8 @@ func (f Fn) WriteConfirmed[In, Out any](
 type offered struct {
 	inline int64        // the most bytes of files a call can hold
 	source *eventSource // set if it has WithNow
+	task   *taskFuncs   // set if it has WithTask
+	output output
 }
 
 type config struct {
@@ -113,7 +115,7 @@ type config struct {
 	contentFn      func(any) string
 	meta           map[string]any
 	confirms       bool
-	task           bool
+	task           *taskFuncs
 	nowType        reflect.Type
 	now            func(context.Context, any) (Cursor, error)
 }
@@ -168,14 +170,6 @@ func WithContent[Out any](format func(Out) string) FnOption {
 func WithMeta(meta map[string]any) FnOption {
 	return fnOption(func(c *config) { c.meta = meta })
 }
-
-// WithTask marks a function whose work a caller can start and collect the result of later, as an MCP [task]. The function
-// stays an ordinary one that returns its value: Holon runs it once, keeps the task and its result, and answers for it. The
-// ctx of a started function ends when a caller cancels the task or Holon cuts the run, and not when the caller leaves. A
-// function without WithTask is never a task, and a plain call of one with it still waits for the result.
-//
-// [task]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
-func WithTask() FnOption { return fnOption(func(c *config) { c.task = true }) }
 
 // WithIdempotent marks a Write function as idempotent. It cannot be passed to Read.
 func WithIdempotent() MutatingOption {
@@ -273,14 +267,22 @@ func offer[In, Out any](
 		fail("%s was given a nil function", name)
 	case strings.TrimSpace(description) == "":
 		fail("%s requires a non-empty description", name)
-	case cfg.contentType != nil && cfg.contentType != reflect.TypeFor[Out]():
-		fail("%s WithContent expects %v, got %v", name, reflect.TypeFor[Out](), cfg.contentType)
+	case cfg.task != nil && cfg.nowType != nil:
+		fail("%s has WithNow, so it returns rows at once and not the id of a task", name)
+	case cfg.task != nil && reflect.TypeFor[Out]() != reflect.TypeFor[string]():
+		fail("%s has WithTask, so it returns the id of the task that it started, a string, and not %v", name, reflect.TypeFor[Out]())
+	case cfg.task != nil && cfg.task.get == nil:
+		fail("%s has WithTask with a nil get", name)
 	}
 	inSchema, validateRaw, err := inputSchema[In](name)
 	if err != nil {
 		panic(err)
 	}
-	outputKind, outSchema, validateOut, err := outputSchema[Out](name)
+	describe := outputOf[Out]
+	if cfg.task != nil {
+		describe = cfg.task.output
+	}
+	output, err := describe(name, cfg)
 	if err != nil {
 		panic(err)
 	}
@@ -291,8 +293,8 @@ func offer[In, Out any](
 		}
 		meta[k] = v
 	}
-	marks := map[string]any{"effect": cfg.effect.String(), "output": outputKind, "confirm": cfg.confirms}
-	if cfg.task {
+	marks := map[string]any{"effect": cfg.effect.String(), "output": output.kind, "confirm": cfg.confirms}
+	if cfg.task != nil {
 		marks["task"] = true
 	}
 	if cfg.nowType != nil {
@@ -360,14 +362,14 @@ func offer[In, Out any](
 		if err != nil {
 			return nil, err
 		}
-		if returned, ok := any(out).(file.File); ok {
-			return embedFile(ctx, returned, cfg.contentFn)
+		if cfg.task != nil {
+			return started(name, out), nil
 		}
-		return packSuccess(out, outputKind, validateOut, cfg.contentFn)
+		return output.pack(ctx, out)
 	})
-	offers := offered{inline: int64(inline)}
+	offers := offered{inline: int64(inline), task: cfg.task, output: output}
 	if cfg.nowType != nil {
-		rows, row, err := checkEventSource[In](cfg, inSchema, outSchema)
+		rows, row, err := checkEventSource[In](cfg, inSchema, output.schema)
 		if err != nil {
 			fail("%s %w", name, err)
 		}
@@ -394,7 +396,7 @@ func offer[In, Out any](
 		Annotations:  hints,
 		Meta:         meta,
 		InputSchema:  inSchema,
-		OutputSchema: outSchema,
+		OutputSchema: output.schema,
 	}, serve)
 	return Func[In, Out]{name}
 }
@@ -433,34 +435,45 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 	return in, err
 }
 
-func packSuccess[Out any](out Out, outputKind string, validateOut func(json.RawMessage) error, contentFn func(any) string) (*mcp.CallToolResult, error) {
-	if outputKind == "void" && contentFn == nil {
+// output is how callers get a value that a function returns.
+type output struct {
+	kind     string
+	schema   any
+	validate func(json.RawMessage) error
+	content  func(any) string
+}
+
+func (o output) pack(ctx context.Context, out any) (*mcp.CallToolResult, error) {
+	if returned, ok := out.(file.File); ok {
+		return embedFile(ctx, returned, o.content)
+	}
+	if o.kind == "void" && o.content == nil {
 		return &mcp.CallToolResult{Content: []mcp.Content{}}, nil
 	}
 	var (
 		text       string
 		structured any
 	)
-	if outputKind != "void" {
+	if o.kind != "void" {
 		// Output schemas declare maps as objects and non-pointer slices as arrays (or strings for []byte), so nil values are written as {}, [] or "" rather than null.
 		encoded, err := jsonv2.Marshal(out, json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
 		if err != nil {
 			return nil, err
 		}
 		text = string(encoded)
-		if outputKind == "value" {
+		if o.kind == "value" {
 			encoded = []byte(`{"result":` + text + `}`)
 		}
-		if err := validateOut(encoded); err != nil {
+		if err := o.validate(encoded); err != nil {
 			return nil, fmt.Errorf("output validation error: %w", err)
 		}
 		structured = json.RawMessage(encoded)
-		if bare, ok := any(out).(string); ok {
+		if bare, ok := out.(string); ok {
 			text = bare
 		}
 	}
-	if contentFn != nil {
-		text = contentFn(out)
+	if o.content != nil {
+		text = o.content(out)
 	}
 	return &mcp.CallToolResult{
 		Content:           []mcp.Content{&mcp.TextContent{Text: text}},

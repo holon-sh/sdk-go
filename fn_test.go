@@ -103,6 +103,7 @@ func TestMarks(t *testing.T) {
 	want := map[string]any{
 		"export": map[string]any{"effect": "destructive", "output": "object", "confirm": false, "task": true},
 		"wipe":   map[string]any{"effect": "destructive", "output": "object", "confirm": true, "task": true},
+		"audit":  map[string]any{"effect": "read", "output": "object", "confirm": false, "task": true},
 		"hello":  map[string]any{"effect": "read", "output": "object", "confirm": false},
 		"f":      map[string]any{"effect": "read", "output": "object", "confirm": false, "now": true},
 	}
@@ -217,7 +218,9 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[sample](holon.WithPage("user")), "invalid page visibility"},
 		{reading[after](holon.WithNow[after](nil)), "nil function"},
 		{reading[after](holon.WithNow(func(context.Context, sample) (holon.Cursor, error) { return "", nil })), "WithNow expects"},
-		{sourcing[after, []row](holon.WithTask()), "both WithNow and WithTask"},
+		{reading[sample](holon.WithTask[sample](nil, nil)), "returns the id of the task"},
+		{func(fn holon.Fn) { fn.Read("T.", health, holon.WithTask[sample](nil, nil)) }, "WithTask with a nil get"},
+		{reading[string](holon.WithTask[sample](nil, nil), holon.WithNow[string](nil)), "rows at once and not the id of a task"},
 		{sourcing[sample, []row](), "Since holon.Cursor"},
 		{sourcing[holon.NoInput, []row](), "Since holon.Cursor"},
 		{sourcing[struct {

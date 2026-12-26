@@ -125,7 +125,6 @@ type App struct {
 	Fn            Fn
 	server        *mcp.Server
 	functions     sync.Map // offered by function name
-	runs          sync.Map // context.CancelFunc by the ID of the task a call is for
 	changes       notices
 	frontend      frontendConfig
 	hmacKey       []byte
@@ -195,7 +194,8 @@ func NewApp(cfg AppConfig) (*App, error) {
 	app.Fn = Fn{app}
 	srv.AddReceivingMiddleware(app.middleware)
 	if err := errors.Join(
-		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelRun),
+		mcp.AddReceivingCustomMethod(srv, "tasks/get", app.getTask),
+		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelTask),
 		mcp.AddReceivingCustomMethod(srv, "events/list", app.listEvents),
 		mcp.AddReceivingCustomMethod(srv, "events/poll", app.pollEvents),
 	); err != nil {
@@ -312,32 +312,32 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		switch method {
 		case "resources/subscribe", "resources/unsubscribe":
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound}
-		case "events/poll", "tasks/cancel":
+		case "events/poll", "tasks/get", "tasks/cancel":
 			if !mcp.HasParams(req) {
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: method + " needs params"}
 			}
-			// Holon decides by the Mcp-Name header whose access rule applies.
-			if poll, ok := req.GetParams().(*pollEventsParams); ok && req.GetExtra() != nil && nameIn(req.GetExtra().Header) != poll.Name {
-				return nil, &jsonrpc.Error{Code: mcp.CodeHeaderMismatch, Message: "Mcp-Name header does not match the request's body"}
-			}
-		case "tools/call":
-			call, ok := req.GetParams().(*mcp.CallToolParamsRaw)
-			if !ok || call == nil {
-				break
-			}
-			if must, _ := call.Meta[startKey].(bool); must {
-				return nil, &jsonrpc.Error{
-					Code: jsonrpc.CodeInvalidParams, Message: call.Name + " cannot be started as a task here: only Holon keeps tasks",
-					Data: json.RawMessage(`{"reason":"` + notATask + `"}`),
-				}
-			}
-			if id, _ := call.Meta[runKey].(string); id != "" {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithCancel(ctx)
-				defer cancel()
-				if _, taken := a.runs.LoadOrStore(id, cancel); !taken {
-					defer a.runs.Delete(id)
-				}
+		}
+		needsTasks, message, about := false, "The client does not support MCP tasks", ""
+		switch params := req.GetParams().(type) {
+		case *mcp.CallToolParamsRaw:
+			needsTasks = a.function(params.Name).task != nil
+			message = params.Name + " answers with a task, so it needs a client that supports MCP tasks"
+		case *taskParams:
+			needsTasks, about = true, params.TaskID
+		case *pollEventsParams:
+			about = params.Name
+		}
+		// Holon decides by the Mcp-Name header whose access rule applies.
+		if http := req.GetExtra(); about != "" && http != nil && nameIn(http.Header) != about {
+			return nil, &jsonrpc.Error{Code: mcp.CodeHeaderMismatch, Message: "Mcp-Name header does not match the request's body"}
+		}
+		if needsTasks {
+			client := req.(interface {
+				ClientCapabilities() *mcp.ClientCapabilities
+			}).ClientCapabilities()
+			if client == nil || client.Extensions[tasksExtension] == nil {
+				required := json.RawMessage(`{"requiredCapabilities":{"extensions":{"` + tasksExtension + `":{}}}}`)
+				return nil, &jsonrpc.Error{Code: mcp.CodeMissingRequiredClientCapabilities, Message: message, Data: required}
 			}
 		}
 		result, err := next(ctx, method, req)
@@ -353,8 +353,17 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if largest := a.maxInlineBytes(); largest > 0 {
 				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
 			}
-			if len(a.events()) > 0 {
-				r.Capabilities.AddExtension(eventsExtension, nil)
+			for _, function := range a.functions.Range {
+				if function.(offered).task != nil {
+					r.Capabilities.AddExtension(tasksExtension, nil)
+				}
+				if function.(offered).source != nil {
+					r.Capabilities.AddExtension(eventsExtension, nil)
+				}
+			}
+		case *mcp.CallToolResult:
+			if task, ok := r.StructuredContent.(*taskWire); ok {
+				return task, nil
 			}
 		case *mcp.ListToolsResult:
 			if client := req.(*mcp.ListToolsRequest).ClientCapabilities(); client != nil {
@@ -386,6 +395,12 @@ func (a *App) Handler(platform bool) http.Handler {
 // process receives SIGTERM.
 func (a *App) Serve(ctx context.Context) error {
 	return Serve(ctx, a.server, func(o *options) { o.frontend = a.frontend })
+}
+
+func (a *App) function(name string) offered {
+	function, _ := a.functions.Load(name)
+	found, _ := function.(offered)
+	return found
 }
 
 func hasRegular(files fs.FS, name string) bool {

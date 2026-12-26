@@ -3,15 +3,12 @@ package holon_test
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -33,18 +30,11 @@ type (
 		Result object    `json:"result,omitempty"`
 		Error  *rpcError `json:"error,omitempty"`
 	}
-	task struct {
-		state  object
-		cancel context.CancelFunc
-	}
-	// platform stands in for Holon's endpoint in front of one app. It keeps tasks and passes other calls through.
+	// platform stands in for Holon's endpoint in front of one app, which serves its events.
 	platform struct {
-		t      *testing.T
-		app    string
-		mu     sync.Mutex
-		tasks  map[string]*task
-		starts []http.Header
-		cut    chan struct{} // ends one stream
+		t   *testing.T
+		app string
+		cut chan struct{} // ends one stream
 		// answer, if it returns true, has answered the request in the endpoint's place.
 		answer func(w http.ResponseWriter, r *http.Request, asked message) bool
 	}
@@ -56,55 +46,11 @@ func (p *platform) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := json.Unmarshal(body, &asked); err != nil {
 		p.t.Error(err)
 	}
-	p.mu.Lock()
-	answer := p.answer
-	p.mu.Unlock()
-	meta, _ := asked.Params["_meta"].(object)
-	wantName := map[string]any{"tools/call": asked.Params["name"], "events/stream": asked.Params["name"]}[asked.Method]
-	if strings.HasPrefix(asked.Method, "tasks/") {
-		wantName = asked.Params["taskId"]
+	if r.Header.Get("Mcp-Name") != asked.Params["name"] || r.Header.Get("Mcp-Method") != asked.Method {
+		p.t.Errorf("%s of %v has headers %q", asked.Method, asked.Params["name"], r.Header)
 	}
-	got := r.Header.Get("Mcp-Name")
-	if encoded, ok := strings.CutPrefix(got, "=?base64?"); ok {
-		decoded, _ := base64.StdEncoding.DecodeString(strings.TrimSuffix(encoded, "?="))
-		got = string(decoded)
-	}
-	if got != wantName || r.Header.Get("Mcp-Method") != asked.Method {
-		p.t.Errorf("%s of %v has headers %q", asked.Method, wantName, r.Header)
-	}
-	switch id, _ := asked.Params["taskId"].(string); {
-	case answer != nil && answer(w, r, asked):
-	case asked.Method == "tools/call" && meta["sh.holon/task"] == true:
-		extensions := meta["io.modelcontextprotocol/clientCapabilities"].(object)["extensions"].(object)
-		if extensions["io.modelcontextprotocol/tasks"] == nil {
-			p.t.Errorf("start without the extension: %v", extensions)
-		}
-		delete(extensions, "io.modelcontextprotocol/tasks")
-		delete(meta, "sh.holon/task")
-		p.start(w, r, asked)
-	case asked.Method == "tasks/get" || asked.Method == "tasks/cancel":
-		p.mu.Lock()
-		found := p.tasks[id]
-		var state object
-		if found != nil {
-			state = maps.Clone(found.state)
-		}
-		p.mu.Unlock()
-		if found == nil {
-			respond(w, message{ID: asked.ID, Error: &rpcError{Code: -32602, Message: "Task not found"}})
-			return
-		}
-		if asked.Method == "tasks/cancel" {
-			state = object{"resultType": "complete"}
-			p.mu.Lock()
-			found.state["cancelled"] = true
-			p.mu.Unlock()
-			if told := p.forward(r.Context(), r.Header, message{ID: 1, Method: "tasks/cancel", Params: asked.Params}); told.Error != nil {
-				p.t.Errorf("tasks/cancel at the app: %+v", told.Error)
-				found.cancel()
-			}
-		}
-		respond(w, message{ID: asked.ID, Result: state})
+	switch {
+	case p.answer != nil && p.answer(w, r, asked):
 	case asked.Method == "events/stream":
 		p.stream(w, r, asked)
 	default:
@@ -159,49 +105,6 @@ func (p *platform) stream(w http.ResponseWriter, r *http.Request, asked message)
 	}
 }
 
-// start holds a plain call at the app for a new task, as Holon does.
-func (p *platform) start(w http.ResponseWriter, r *http.Request, asked message) {
-	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
-	p.mu.Lock()
-	if p.tasks == nil {
-		p.tasks = map[string]*task{}
-	}
-	id := fmt.Sprintf("tâche-%d", len(p.tasks)+1)
-	started := &task{object{"resultType": "complete", "taskId": id, "status": "working", "pollIntervalMs": 10}, cancel}
-	p.starts = append(p.starts, r.Header)
-	p.mu.Unlock()
-	asked.Params["_meta"].(object)["sh.holon/run"] = id
-	ended := make(chan message, 1)
-	go func() { ended <- p.forward(ctx, r.Header, asked) }()
-	settle := func(ended message) {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		switch {
-		case ended.Error != nil:
-			started.state["status"], started.state["error"] = "failed", ended.Error
-		case started.state["cancelled"] == true && ended.Result["isError"] == true:
-			started.state["status"] = "cancelled"
-		default:
-			started.state["status"], started.state["result"] = "completed", ended.Result
-		}
-	}
-	if asked.Params["name"] == "wipe" {
-		if answered := <-ended; answered.Result["resultType"] == "input_required" || answered.Result["isError"] == true {
-			answered.ID = asked.ID
-			respond(w, answered)
-			return
-		} else {
-			settle(answered)
-		}
-	} else {
-		go func() { settle(<-ended) }()
-	}
-	p.mu.Lock()
-	p.tasks[id] = started
-	p.mu.Unlock()
-	respond(w, message{ID: asked.ID, Result: object{"resultType": "task", "taskId": id, "status": "working"}})
-}
-
 func (p *platform) forward(ctx context.Context, header http.Header, asked message) message {
 	r, _ := http.NewRequestWithContext(ctx, http.MethodPost, p.app, bytes.NewReader(encodeRPC(asked)))
 	r.Header = header.Clone()
@@ -209,7 +112,7 @@ func (p *platform) forward(ctx context.Context, header http.Header, asked messag
 	r.Header.Del("Content-Length")
 	response, err := http.DefaultClient.Do(r)
 	if err != nil {
-		return message{Error: &rpcError{Code: -32603, Message: "cut", Data: object{"reason": "interrupted"}}}
+		return message{Error: &rpcError{Code: -32603, Message: "cut"}}
 	}
 	defer response.Body.Close()
 	answer, _ := io.ReadAll(response.Body)
@@ -218,7 +121,7 @@ func (p *platform) forward(ctx context.Context, header http.Header, asked messag
 	}
 	var got message
 	if err := json.Unmarshal(answer, &got); err != nil {
-		return message{Error: &rpcError{Code: -32603, Message: "cut", Data: object{"reason": "interrupted"}}}
+		return message{Error: &rpcError{Code: -32603, Message: "cut"}}
 	}
 	return got
 }

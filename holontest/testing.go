@@ -2,7 +2,7 @@
 // sends, so a test sees a function's schema, validation, confirmation and errors as a caller does.
 //
 // [New] serves the app in memory, as the platform would, until the test ends. [Call] and [CallConfirmed] call one of
-// its functions.
+// its functions, and [Task] is a task that one started.
 package holontest
 
 import (
@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -49,6 +50,7 @@ func FromCaller(session, app string) Option {
 
 // Client calls an *holon.App over HTTP with the headers the Holon platform sends.
 type Client struct {
+	t         testing.TB
 	app       http.RoundTripper
 	principal holon.Principal
 	caller    holon.Caller
@@ -57,7 +59,7 @@ type Client struct {
 // New serves app until the test ends and returns a client of it.
 func New(t testing.TB, app *holon.App, opts ...Option) *Client {
 	t.Helper()
-	return (&Client{app: httptest.NewTestServer(t, app.Handler(true)).Client().Transport}).With(opts...)
+	return (&Client{t: t, app: httptest.NewTestServer(t, app.Handler(true)).Client().Transport}).With(opts...)
 }
 
 // With returns a copy of the client with opts applied.
@@ -73,6 +75,7 @@ type transport Client
 
 func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
+	r.URL = &url.URL{Scheme: "http", Host: "app.test", Path: "/mcp"}
 	if p := c.principal; p.Subject != "" {
 		claims := map[string]any{
 			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": p.Subject},
@@ -100,10 +103,14 @@ func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return c.app.RoundTrip(r)
 }
 
-func (c *Client) connect(ctx context.Context, opts *mcp.ClientOptions) (*mcp.ClientSession, error) {
-	opts.Capabilities = &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}}}
-	opts.Capabilities.AddExtension(file.Extension, map[string]any{})
-	mc := mcp.NewClient(&mcp.Implementation{Name: "holon-testing", Version: "0.1.0"}, opts)
+// RawSession connects an MCP ClientSession with automatic multi-round-trip disabled for low-level wire assertions.
+func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
+	capabilities := &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{Form: &mcp.FormElicitationCapabilities{}}}
+	capabilities.AddExtension(file.Extension, map[string]any{})
+	mc := mcp.NewClient(&mcp.Implementation{Name: "holon-testing", Version: "0.1.0"}, &mcp.ClientOptions{
+		Capabilities:   capabilities,
+		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
+	})
 	return mc.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             "http://app.test/mcp",
 		HTTPClient:           &http.Client{Transport: (*transport)(c)},
@@ -113,13 +120,9 @@ func (c *Client) connect(ctx context.Context, opts *mcp.ClientOptions) (*mcp.Cli
 	}, nil)
 }
 
-// RawSession connects an MCP ClientSession with automatic multi-round-trip disabled for low-level wire assertions.
-func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
-	return c.connect(ctx, &mcp.ClientOptions{MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true}})
-}
-
 // Call invokes a typed Holon function and decodes its typed output. A tool error is returned as a *holon.ToolError. If
-// the function asks its caller first, Call returns an error and the function does not run; use [CallConfirmed].
+// the function asks its caller first, Call returns an error and the function does not run; use [CallConfirmed]. If it has
+// [holon.WithTask], Call returns the id by which callers know the task that it started; see [Task].
 func Call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In) (Out, error) {
 	return call(ctx, c, tool, in, nil, nil)
 }
@@ -130,54 +133,66 @@ func CallConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Func[
 	return call(ctx, c, tool, in, &expectedQuestion, typed)
 }
 
-func call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In, expectedQuestion *string, typed []string) (Out, error) {
-	var zero Out
-	asked := false
-	cs, err := c.connect(ctx, &mcp.ClientOptions{
-		ElicitationHandler: func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-			asked = true
-			switch {
-			case expectedQuestion == nil:
-				return nil, fmt.Errorf("confirmation required: %s", req.Params.Message)
-			case req.Params.Message != *expectedQuestion:
-				return nil, fmt.Errorf("%s asked %q, expected %q", tool.Name(), req.Params.Message, *expectedQuestion)
-			}
-			content := map[string]any{}
-			if len(typed) > 0 {
-				content["confirmation"] = typed[0]
-			}
-			return &mcp.ElicitResult{Action: "accept", Content: content}, nil
-		},
-	})
-	if err != nil {
-		return zero, err
-	}
-	defer cs.Close()
-
-	arguments, err := file.Inline(ctx, in, func() (*mcp.ServerCapabilities, error) {
-		return cs.InitializeResult().Capabilities, nil
-	})
-	if err != nil {
-		return zero, err
-	}
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool.Name(), Arguments: arguments})
-	if err != nil {
-		return zero, err
-	}
-	if res.IsError {
-		return zero, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
-	}
-	if expectedQuestion != nil && !asked {
-		return zero, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
-	}
-	return decodeOutput[Out](res)
+// Task returns the task whose id [Call] returned, as c sees it. Out is the type of its value.
+func Task[Out any](c *Client, id string) *holon.Task[Out] {
+	c.t.Helper()
+	return holon.NewTaskFunc(c.peer(nil), func(ctx context.Context, caller holon.ToolCaller, _ holon.NoInput) (Out, error) {
+		return decodeOutput[Out](caller.CallTool(ctx, nil))
+	}).Get(id)
 }
 
-func decodeOutput[Out any](res *mcp.CallToolResult) (Out, error) {
-	var out Out
+// peer connects as another app does, which can have tasks.
+func (c *Client) peer(elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) *mcp.ClientSession {
+	c.t.Helper()
+	session, err := holon.Connect(c.t.Context(), "app", holon.WithElicitation(elicit), holon.WithTransport(func(http.RoundTripper) http.RoundTripper { return (*transport)(c) }))
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.t.Cleanup(func() { session.Close() })
+	return session
+}
+
+func call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In, expectedQuestion *string, typed []string) (out Out, err error) {
+	plain, asked := false, false
+	session := c.peer(func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		asked = true
+		switch {
+		case expectedQuestion == nil:
+			return nil, fmt.Errorf("confirmation required: %s", req.Params.Message)
+		case req.Params.Message != *expectedQuestion:
+			return nil, fmt.Errorf("%s asked %q, expected %q", tool.Name(), req.Params.Message, *expectedQuestion)
+		}
+		content := map[string]any{}
+		if len(typed) > 0 {
+			content["confirmation"] = typed[0]
+		}
+		return &mcp.ElicitResult{Action: "accept", Content: content}, nil
+	})
+	started, err := holon.NewTaskFunc(session, func(ctx context.Context, caller holon.ToolCaller, in In) (Out, error) {
+		out, err = decodeOutput[Out](caller.CallTool(ctx, &mcp.CallToolParams{Name: tool.Name(), Arguments: in}))
+		plain = err == nil
+		return out, err
+	}).Start(ctx, in)
+	switch {
+	case (plain || err == nil) && expectedQuestion != nil && !asked:
+		return out, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
+	case plain: // Start's error says only that the function has no task.
+		return out, nil
+	case err == nil:
+		return any(started.ID()).(Out), nil
+	}
+	return out, err
+}
+
+func decodeOutput[Out any](res *mcp.CallToolResult, err error) (out Out, _ error) {
+	if err != nil {
+		return out, err
+	}
+	if res.IsError {
+		return out, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
+	}
 	rt := reflect.TypeFor[Out]()
-	switch rt {
-	case reflect.TypeFor[files.File]():
+	if rt == reflect.TypeFor[files.File]() {
 		returned := files.Downloads(res)
 		if len(returned) != 1 {
 			return out, fmt.Errorf("the result holds %d files, not one", len(returned))

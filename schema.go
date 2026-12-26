@@ -80,17 +80,20 @@ func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, err
 	return schema, validate, err
 }
 
-func outputSchema[Out any](toolName string) (string, any, func(json.RawMessage) error, error) {
+func outputOf[Out any](toolName string, cfg config) (output, error) {
+	if cfg.contentType != nil && cfg.contentType != reflect.TypeFor[Out]() {
+		return output{}, fmt.Errorf("holon: %s WithContent expects %v, got %v", toolName, reflect.TypeFor[Out](), cfg.contentType)
+	}
 	switch reflect.TypeFor[Out]() {
 	case reflect.TypeFor[NoOutput]():
-		return "void", nil, nil, nil
+		return output{kind: "void", content: cfg.contentFn}, nil
 	case reflect.TypeFor[file.File]():
-		return "file", nil, nil, nil
+		return output{kind: "file", content: cfg.contentFn}, nil
 	}
 	where, kind := toolName+" output", "object"
 	schema, err := buildSchema[Out](where, true)
 	if err != nil {
-		return "", nil, nil, err
+		return output{}, err
 	}
 	if schema.Type != "object" {
 		kind, schema = "value", &jsonschema.Schema{
@@ -101,7 +104,7 @@ func outputSchema[Out any](toolName string) (string, any, func(json.RawMessage) 
 		}
 	}
 	validate, err := compileSchema(schema, where, "holon://"+toolName+"/out.json")
-	return kind, schema, validate, err
+	return output{kind, schema, validate, cfg.contentFn}, err
 }
 
 func buildSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error) {

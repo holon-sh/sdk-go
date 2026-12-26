@@ -64,8 +64,6 @@ func checkEventSource[In any](cfg config, input, output any) (string, *jsonschem
 		return "", nil, errors.New("WithNow was given a nil function")
 	case cfg.nowType != in:
 		return "", nil, fmt.Errorf("WithNow expects %v, got %v", in, cfg.nowType)
-	case cfg.task:
-		return "", nil, errors.New("cannot have both WithNow and WithTask")
 	}
 	inputs, _ := input.(*jsonschema.Schema)
 	takesPlace := slices.ContainsFunc(reflect.VisibleFields(in), func(field reflect.StructField) bool {
@@ -165,9 +163,7 @@ func (a *App) listEvents(context.Context, *mcp.ServerSession, *listEventsParams)
 
 // pollEvents answers events/poll with the rows after a cursor, or without one with the cursor of the newest row.
 func (a *App) pollEvents(ctx context.Context, session *mcp.ServerSession, asked *pollEventsParams) (*pollEventsResult, error) {
-	function, _ := a.functions.Load(asked.Name)
-	known, _ := function.(offered)
-	source := known.source
+	source := a.function(asked.Name).source
 	if source == nil {
 		return nil, &jsonrpc.Error{Code: -32023, Message: "There is no event " + asked.Name}
 	}
