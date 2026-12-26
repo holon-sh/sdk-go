@@ -13,6 +13,7 @@ import (
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -100,17 +101,19 @@ func TestSubscriptionStreams(t *testing.T) {
 	heartbeat := message{Method: "notifications/events/heartbeat", Params: object{"cursor": "h"}}
 	failing := message{Method: "notifications/events/error", Params: object{"error": rpcError{Code: -32603, Message: "Try again."}}}
 	for name, tc := range map[string]struct {
-		streams [][]message // the messages of each stream, the first of which then ends
+		streams [][]message // the messages of each stream, the first of which is sent twice: to Subscribe and to All
 		cursors []any       // what each stream was asked to go on from
 		events  int
 		err     string
 	}{
-		"terminated":      {[][]message{{active(1000, "a"), failing, event("1", row{1}), ended}}, []any{nil}, 1, "No longer allowed."},
-		"heartbeat moves": {[][]message{{active(1000, "a"), heartbeat}, {active(1000, "b"), ended}}, []any{nil, "h"}, 0, "No longer allowed."},
-		"null cursor":     {[][]message{{active(1000, "a"), event("1", row{1})}, {active(1000, nil), ended}}, []any{nil, "1"}, 1, "No longer allowed."},
-		"wrong row":       {[][]message{{active(1000, "a"), event("1", "text")}}, []any{nil}, 0, `shop.placed: event "1"`},
-		"later refusal": {[][]message{{active(1000, "a")}, {{ID: 1, Error: &rpcError{Code: -32023, Message: "No such event."}}}}, []any{nil, "a"}, 0,
+		"terminated":      {[][]message{{active(1000, "a"), failing, event("1", row{1}), ended}}, []any{nil, "a"}, 1, "No longer allowed."},
+		"heartbeat moves": {[][]message{{active(1000, "a"), heartbeat}, {active(1000, "b"), ended}}, []any{nil, "a", "h"}, 0, "No longer allowed."},
+		"null cursor":     {[][]message{{active(1000, "a"), event("1", row{1})}, {active(1000, nil), ended}}, []any{nil, "a", "1"}, 1, "No longer allowed."},
+		"wrong row":       {[][]message{{active(1000, "a"), event("1", "text")}}, []any{nil, "a"}, 0, `shop.placed: event "1"`},
+		"later refusal": {[][]message{{active(1000, "a")}, {{ID: 1, Error: &rpcError{Code: -32023, Message: "No such event."}}}}, []any{nil, "a", "a"}, 0,
 			"No such event."},
+		"away": {[][]message{{{ID: 1, Error: &rpcError{Code: -32603, Message: "Try again."}}}, {active(1000, "a")}, {ended}}, []any{nil, nil, nil, "a"}, 0,
+			"No longer allowed."},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -118,7 +121,7 @@ func TestSubscriptionStreams(t *testing.T) {
 				session := inMemory(t, &platform{t: t, answer: func(w http.ResponseWriter, _ *http.Request, m message) bool {
 					asked = append(asked, m.Params["cursor"])
 					send := stream(w)
-					for _, message := range tc.streams[len(asked)-1] {
+					for _, message := range tc.streams[max(len(asked)-2, 0)] {
 						send(message)
 					}
 					return true
@@ -140,26 +143,27 @@ func TestSubscriptionStreams(t *testing.T) {
 		})
 	}
 	synctest.Test(t, func(t *testing.T) {
-		silent := true
+		opened, open := 0, 0
 		session := inMemory(t, &platform{t: t, answer: func(w http.ResponseWriter, r *http.Request, _ message) bool {
 			send := stream(w)
 			send(active(1, "a"))
-			if silent {
-				silent = false
+			if opened++; opened < 3 {
+				open++
 				<-r.Context().Done()
+				open--
 				return true
 			}
 			send(ended)
 			return true
 		}})
-		started := time.Now()
 		sub, err := subscribe(t.Context(), session, after{})
-		if err != nil {
-			t.Fatal(err)
+		if synctest.Wait(); err != nil || open != 0 {
+			t.Fatalf("%d streams are open before a loop: %v", open, err)
 		}
+		started := time.Now()
 		for range sub.All() {
 		}
-		if waited := time.Since(started); waited < 3*time.Second || waited > 4*time.Second || silent {
+		if waited := time.Since(started); waited < 3*time.Second || waited > 4*time.Second {
 			t.Errorf("a silent stream was left after %v", waited)
 		}
 	})
@@ -168,28 +172,27 @@ func TestSubscriptionStreams(t *testing.T) {
 func TestNow(t *testing.T) {
 	app := newShop()
 	session := connect(t, holontest.New(t, app.App))
-	ask := func(store string) *mcp.CallToolResult {
-		t.Helper()
-		result, err := session.CallTool(t.Context(), &mcp.CallToolParams{
+	ask := func(store string) (*mcp.CallToolResult, error) {
+		return session.CallTool(t.Context(), &mcp.CallToolParams{
 			Meta: mcp.Meta{"sh.holon/now": true}, Name: "placed", Arguments: after{Store: store},
 		})
+	}
+	for _, position := range []any{nil, "1"} {
+		result, err := ask("sf")
 		if err != nil {
 			t.Fatal(err)
 		}
-		return result
-	}
-	for _, position := range []any{nil, "1"} {
-		result := ask("sf")
 		got, _ := json.Marshal([]any{result.Meta["sh.holon/now"], result.StructuredContent, result.IsError})
 		if want, _ := json.Marshal([]any{object{"position": position}, object{"result": []any{}}, false}); !sameJSON(string(got), string(want)) {
 			t.Errorf("now = %s, want %s", got, want)
 		}
 		app.add()
 	}
-	if refused := ask("secret"); !refused.IsError || text(refused) != "You can't see this store." || refused.Meta["sh.holon/failed"] != nil {
-		t.Errorf("refusing now: %+v", refused)
+	if refused, err := ask("secret"); err != nil || !refused.IsError || text(refused) != "You can't see this store." {
+		t.Errorf("refusing now: %+v, %v", refused, err)
 	}
-	if failed := ask("broken"); !failed.IsError || failed.Meta["sh.holon/failed"] != true {
-		t.Errorf("failing now: %+v", failed)
+	_, err := ask("broken")
+	if crash, ok := errors.AsType[*jsonrpc.Error](err); !ok || crash.Code != jsonrpc.CodeInternalError {
+		t.Errorf("failing now: %v", err)
 	}
 }
