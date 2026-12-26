@@ -71,7 +71,7 @@ hub.HubSearch(ctx, huggingface.HubRepoSearchInput{Query: &query})
 // hub.HubSearch undefined (type huggingface.Client has no field or method HubSearch)
 ```
 
-Sessions can be shared across requests. Calls carry the requester's identity from `ctx` (valid for up to 5 minutes per request), or override it per call with `holon.ActAs(ctx, subject)` or `holon.AsApp(ctx)`. Pass `holon.WithActor(app)` only when calling on behalf of another app whose `mayAct` lists this app. MCP resource subscriptions (`session.Subscribe`) are not supported on shared sessions.
+Sessions can be shared across requests. Calls carry the requester's identity from `ctx` (valid for up to 5 minutes per request, after which a call returns a `*holon.ToolError` that says so), or override it per call with `holon.ActAs(ctx, subject)` or `holon.AsApp(ctx)`. Pass `holon.WithActor(app)` only when calling on behalf of another app whose `mayAct` lists this app. MCP resource subscriptions (`session.Subscribe`) are not supported on shared sessions.
 
 ## Tasks, watching and events
 
@@ -171,16 +171,40 @@ type ExportState struct {
 func getExport(ctx context.Context, in ExportID) (ExportState, error) {
 	run := reports.Tasks{Caller: session}.ExportOrders().Get(in.ID)
 	file, done, err := run.Poll(ctx) // asks once. run.Result(ctx) waits for the end instead
-	if errors.Is(err, holon.ErrTaskCancelled) {
-		return ExportState{}, &holon.ToolError{Message: "The export was stopped."}
-	}
 	return ExportState{Done: done, URL: file.Url}, err
 }
 ```
 
 `Cancel` on the same task ends the `ctx` of `exportOrders`. The ID works for whoever started the task, through the same app.
 
-Holon runs a task once at most and keeps it in memory. A task ends with the function's own answer or with one of `holon.ErrTaskCancelled`, `ErrTaskInterrupted` (a crash or a deploy cut it, so what it did is unknown), `ErrTaskTimedOut`, `ErrTaskLimit` and `ErrTaskGone`. Work that has to survive a crash belongs in a job queue of the app.
+`Result` and `Poll` return what a call of the function returns. A task that has no answer, and never will have one, returns an error that is `holon.ErrTaskEnded`, and its ID can be forgotten. The message says why:
+
+- Somebody cancelled it. The error is then `holon.ErrTaskCancelled` too.
+- A crash, a deploy or a restart cut it, or it ran for too long. What it did before that is unknown.
+- Its result is too large to keep.
+- Holon has no such task for you: its result expired, or someone else started it.
+
+The error is a `*holon.ToolError`, which reaches the caller of a function that returns it. So `getExport` above needs no code for it: its caller reads, for example, "reports: the task was cancelled". To do something else, look for it:
+
+```go
+type Restart struct {
+	ID    string `json:"id"` // the ID that startExport returned
+	Store string `json:"store"`
+}
+
+// restartExport returns the ID of an export, or of a new one if that one was cut.
+func restartExport(ctx holon.WriteContext, in Restart) (ExportID, error) {
+	_, _, err := reports.Tasks{Caller: session}.ExportOrders().Get(in.ID).Poll(ctx)
+	if errors.Is(err, holon.ErrTaskEnded) && !errors.Is(err, holon.ErrTaskCancelled) {
+		return startExport(ctx, InStore{Store: in.Store})
+	}
+	return ExportID{ID: in.ID}, err
+}
+```
+
+`Start` returns `holon.ErrTaskLimit` when too many tasks are running, and `holon.ErrNotATask` when the function is not a task. Nothing ran then.
+
+Holon runs a task once at most and keeps it in memory. Work that has to survive a crash belongs in a job queue of the app.
 
 ### Subscribing to events
 

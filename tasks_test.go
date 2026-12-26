@@ -1,6 +1,7 @@
 package holon_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -148,17 +149,25 @@ func TestTask(t *testing.T) {
 	if err := receive(t, app.stopped); !errors.Is(err, context.Canceled) {
 		t.Errorf("the function's ctx ended with %v", err)
 	}
-	if _, err := cancelled.Result(t.Context()); !errors.Is(err, holon.ErrTaskCancelled) {
+	if _, err := cancelled.Result(t.Context()); !errors.Is(err, holon.ErrTaskCancelled) || !errors.Is(err, holon.ErrTaskEnded) {
 		t.Errorf("result of a cancelled task: %v", err)
 	}
 
 	for name, ask := range map[string]func(*holon.Task[exported]) error{
 		"result": func(unknown *holon.Task[exported]) error { _, err := unknown.Result(t.Context()); return err },
-		"poll":   func(unknown *holon.Task[exported]) error { _, _, err := unknown.Poll(t.Context()); return err },
+		"poll": func(unknown *holon.Task[exported]) error {
+			_, done, err := unknown.Poll(t.Context())
+			if !done {
+				t.Error("an unknown task is still running")
+			}
+			return err
+		},
 		"cancel": func(unknown *holon.Task[exported]) error { return unknown.Cancel(t.Context()) },
 	} {
-		if err := ask(export.Get("else's")); !errors.Is(err, holon.ErrTaskGone) {
-			t.Errorf("%s of an unknown task: %v", name, err)
+		for _, id := range []string{"else's", ""} {
+			if err := ask(export.Get(id)); !errors.Is(err, holon.ErrTaskEnded) || errors.Is(err, holon.ErrTaskCancelled) {
+				t.Errorf("%s of task %q, which is unknown: %v", name, id, err)
+			}
 		}
 	}
 }
@@ -198,22 +207,35 @@ func TestTaskEndings(t *testing.T) {
 		start, get message
 		want       error
 		not        error
+		shown      string // what a function that returns the error tells its caller, if not that its app's logs have it
 	}{
-		"interrupted":   {get: ending(-32603, object{"reason": "interrupted"}), want: holon.ErrTaskInterrupted, not: holon.ErrTaskTimedOut},
-		"timed out":     {get: ending(-32603, object{"reason": "timed_out"}), want: holon.ErrTaskTimedOut},
-		"also cut":      {get: ending(-32603, object{"reason": "timed_out"}), want: holon.ErrTaskInterrupted},
-		"large result":  {get: ending(-32025, object{"limit": "result"}), want: holon.ErrTaskLimit},
-		"own error":     {get: ending(-32602, nil), not: holon.ErrTaskGone},
-		"refused":       {get: ending(-32603, object{"reason": "refused", "status": 403}), not: holon.ErrTaskInterrupted},
+		"cancelled":     {get: message{Result: object{"status": "cancelled"}}, want: holon.ErrTaskCancelled, shown: "shop: the task was cancelled"},
+		"interrupted":   {get: ending(-32603, object{"reason": "interrupted"}), want: holon.ErrTaskEnded, not: holon.ErrTaskCancelled, shown: "shop: It ended."},
+		"timed out":     {get: ending(-32603, object{"reason": "timed_out"}), want: holon.ErrTaskEnded, shown: "shop: It ended."},
+		"large result":  {get: ending(-32603, object{"reason": "too_large"}), want: holon.ErrTaskEnded, shown: "shop: It ended."},
+		"new reason":    {get: ending(-32603, object{"reason": "new"}), want: holon.ErrTaskEnded, shown: "shop: It ended."},
+		"unknown":       {get: message{Error: &rpcError{-32602, "Task not found", nil}}, want: holon.ErrTaskEnded, shown: "shop: Task not found"},
+		"own error":     {get: ending(-32602, nil), not: holon.ErrTaskEnded},
+		"own crash":     {get: ending(-32603, nil), not: holon.ErrTaskEnded},
 		"no error":      {get: message{Result: object{"status": "failed"}}},
 		"no result":     {get: message{Result: object{"status": "completed"}}},
-		"a question":    {get: message{Result: object{"status": "input_required"}}},
-		"too many":      {start: message{Error: &rpcError{-32025, "Too many.", object{"limit": "tasks"}}}, want: holon.ErrTaskLimit},
+		"too many":      {start: message{Error: &rpcError{-32025, "Too many.", object{"limit": "tasks"}}}, want: holon.ErrTaskLimit, shown: "shop: Too many."},
 		"not a task":    {start: message{Error: &rpcError{-32602, "Not a task.", object{"reason": "not_a_task"}}}, want: holon.ErrNotATask},
 		"bad arguments": {start: message{Error: &rpcError{-32602, "Bad.", nil}}, not: holon.ErrNotATask},
 		"plain result":  {start: message{Result: object{"content": []any{}, "structuredContent": object{"url": "/sf"}}}, want: holon.ErrNotATask},
 	} {
 		t.Run(name, func(t *testing.T) {
+			var err error
+			web := holon.MustNewApp(holon.AppConfig{Name: "com.example/web", Version: "1", Description: "Collects exports"})
+			collect := web.Fn.Write("Export and wait.", func(ctx holon.WriteContext, in shopIn) (exported, error) {
+				started, startErr := export.Start(ctx, in)
+				if err = startErr; err != nil {
+					return exported{}, err
+				}
+				var out exported
+				out, err = started.Result(ctx)
+				return out, err
+			}, holon.WithName("collect"))
 			p.answer = func(w http.ResponseWriter, _ *http.Request, asked message) bool {
 				answer := tc.get
 				if asked.Method == "tools/call" {
@@ -226,9 +248,9 @@ func TestTaskEndings(t *testing.T) {
 				respond(w, answer)
 				return true
 			}
-			started, err := export.Start(t.Context(), shopIn{"sf"})
-			if err == nil {
-				_, err = started.Result(t.Context())
+			_, shown := holontest.Call(t.Context(), holontest.New(t, web), collect, shopIn{"sf"})
+			if want := cmp.Or(tc.shown, "collect failed. The app's logs have the cause"); shown == nil || !strings.Contains(shown.Error(), want) {
+				t.Errorf("its caller is told %v, not %q", shown, want)
 			}
 			if err == nil || tc.want != nil && !errors.Is(err, tc.want) || tc.not != nil && errors.Is(err, tc.not) {
 				t.Errorf("ended with %v", err)

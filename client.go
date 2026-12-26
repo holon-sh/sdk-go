@@ -308,7 +308,7 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case as != nil && as.asApp:
 	case as != nil:
 		if as.subject == "" {
-			return refuse(r, "ActAs needs the subject of a person")
+			return refuse(r, refusal("ActAs needs the subject of a person"))
 		}
 		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
 		if as.actor != "" {
@@ -317,12 +317,13 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case scope != nil && scope.token != "":
 		if scope.ended.Load() {
 			if scope.identity.Principal != nil {
-				return refuse(r, "the request this call began in has ended; pass holon.ActAs or holon.AsApp")
+				return refuse(r, refusal("the request this call began in has ended; pass holon.ActAs or holon.AsApp"))
 			}
 			break
 		}
 		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
-			return refuse(r, "the active request's caller context has expired; pass holon.ActAs or holon.AsApp")
+			return refuse(r, &ToolError{Message: "The caller's identity has expired, so this can no longer call other apps for them. " +
+				"Work that takes longer calls them with holon.ActAs or holon.AsApp."})
 		}
 		r.Header.Set(runtimecontract.ContextHeader, scope.token)
 	}
@@ -338,7 +339,7 @@ type refusal string
 func (r refusal) Error() string { return string(r) }
 
 // refuse closes r's body, as [http.RoundTripper] requires, and returns reason as the call's error.
-func refuse(r *http.Request, reason refusal) (*http.Response, error) {
+func refuse(r *http.Request, reason error) (*http.Response, error) {
 	if r.Body != nil {
 		r.Body.Close()
 	}

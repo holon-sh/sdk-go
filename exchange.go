@@ -158,7 +158,7 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 	for {
 		raw, err := p.request(ctx, "tools/call", "", sent)
 		if err != nil {
-			return "", nil, taskError(err)
+			return "", nil, p.unstarted(err)
 		}
 		var task struct {
 			ResultType string `json:"resultType"`
@@ -240,8 +240,9 @@ func withStatus(ctx context.Context) context.Context {
 // final reports whether a call that ended with err, in a ctx from [withStatus], would end so again if it were repeated.
 func final(ctx context.Context, err error) bool {
 	_, refused := errors.AsType[refusal](err)
+	_, told := errors.AsType[*ToolError](err)
 	_, ended := errors.AsType[terminated](err)
-	if refused || ended || errors.Is(err, mcp.ErrConnectionClosed) {
+	if refused || told || ended || errors.Is(err, mcp.ErrConnectionClosed) {
 		return true
 	}
 	status, _ := ctx.Value(statusKey{}).(*atomic.Int32)

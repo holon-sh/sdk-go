@@ -271,6 +271,7 @@ func TestRequestContext(t *testing.T) {
 		}
 		return nil, inspection{Context: string(identity), Leaked: leaked, Peer: peer, Acting: acting, AppOnly: appOnly}, errors.Join(err, actingErr, appErr)
 	})
+	hosted.Fn.Read("Call another app.", func(ctx context.Context, _ holon.NoInput) (credentials, error) { return readFrom(ctx, shared) }, holon.WithName("relay"))
 	const reporter = "session/reporter"
 	person := `{"exp":4102444800,"aud":["https://holon.example"],"principal":{"iss":"issuer","sub":"user","client_id":"client",` +
 		`"scope":"read write","claims":{"email":"ada@example.com","custom":{"values":[1,null]}},"act":{"sub":"agent"}}}`
@@ -380,9 +381,9 @@ func TestRequestContext(t *testing.T) {
 	})
 	t.Run("expired context fails locally", func(t *testing.T) {
 		for _, exp := range []string{"1", "-1"} {
-			res, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"X-Holon-Context": {token(`{"exp":` + exp + `,"principal":{"iss":"issuer","sub":"alice"}}`)}}, "inspect")
-			if err != nil || !res.IsError {
-				t.Errorf("exp=%s: expected peer call to fail locally, got %+v, %v", exp, res, err)
+			res, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"X-Holon-Context": {token(`{"exp":` + exp + `,"principal":{"iss":"issuer","sub":"alice"}}`)}}, "relay")
+			if err != nil || !res.IsError || !strings.HasPrefix(text(res), "The caller's identity has expired") {
+				t.Errorf("exp=%s: expected peer call to fail locally and say why, got %q, %v", exp, text(res), err)
 			}
 		}
 	})

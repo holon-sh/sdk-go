@@ -25,21 +25,17 @@ const (
 	taskPollRetries = 5
 )
 
-// How a task ends when its function's answer can't be had. A function's own error is returned as from a plain call.
+// Why a task has no answer, or was not started. A function's own error is returned as from a plain call. All but
+// ErrNotATask come in a [ToolError], so a function that returns one tells its own caller what happened.
 var (
-	// ErrTaskCancelled says that a caller cancelled the task and its function has stopped.
-	ErrTaskCancelled = errors.New("the task was cancelled")
-	// ErrTaskInterrupted says that something cut the run, such as a crash, a deploy or a restart of Holon. The function
-	// may have done some or all of its work, and Holon does not run it again.
-	ErrTaskInterrupted = errors.New("the task was interrupted")
-	// ErrTaskTimedOut says that Holon cut the run at its longest time. It is an [ErrTaskInterrupted].
-	ErrTaskTimedOut = fmt.Errorf("the task ran for too long: %w", ErrTaskInterrupted)
-	// ErrTaskGone says that Holon has no such task for this caller: its ID is wrong or someone else's, or its result was
-	// kept for as long as results are.
-	ErrTaskGone = errors.New("there is no such task")
-	// ErrTaskLimit says that too many tasks are running, so the function did not start, or that its result is larger than
-	// Holon keeps.
-	ErrTaskLimit = errors.New("the task is over a limit")
+	// ErrTaskEnded says that the task has no answer and never will have one, so its ID can be forgotten: a caller
+	// cancelled it, a crash or a deploy cut it, it ran for too long, its result is larger than Holon keeps, or Holon has
+	// no such task for this caller. How much the function did is unknown, and Holon does not run it again.
+	ErrTaskEnded = errors.New("the task has ended without an answer")
+	// ErrTaskCancelled is the [ErrTaskEnded] of a task that a caller cancelled.
+	ErrTaskCancelled = fmt.Errorf("%w: it was cancelled", ErrTaskEnded)
+	// ErrTaskLimit says that too many tasks are running, so the function did not start.
+	ErrTaskLimit = errors.New("too many tasks are running")
 	// ErrNotATask says that the function is not declared [WithTask], or no longer is, so it did not start.
 	ErrNotATask = errors.New("the function cannot be started as a task")
 )
@@ -108,8 +104,8 @@ type Task[Out any] struct {
 // ID returns the task's ID.
 func (t *Task[Out]) ID() string { return t.id }
 
-// Result waits for the function to end and returns its answer, or how the task ended without one, such as
-// [ErrTaskInterrupted]. The end of ctx ends the wait and not the work.
+// Result waits for the function to end and returns its answer, or an [ErrTaskEnded] once there will be none. The end of
+// ctx ends the wait and not the work.
 func (t *Task[Out]) Result(ctx context.Context) (Out, error) {
 	for failures := 0; ; {
 		attempt := withStatus(ctx)
@@ -137,28 +133,38 @@ func (t *Task[Out]) Result(ctx context.Context) (Out, error) {
 // false, the function is still running, unless err says why that isn't known.
 func (t *Task[Out]) Poll(ctx context.Context) (out Out, done bool, err error) {
 	out, state, err := t.poll(ctx)
-	return out, state.ended(), err
+	return out, state.ended() || errors.Is(err, ErrTaskEnded), err
 }
 
 // Cancel asks the function to stop, by ending its ctx. The task has ended only once the function has returned: with
 // [ErrTaskCancelled], or with its result if it finished anyway.
 func (t *Task[Out]) Cancel(ctx context.Context) error {
+	_, _, err := t.ask(ctx, "tasks/cancel")
+	return err
+}
+
+// ask sends a tasks/* method for the task to its app. The [tasks extension] has one error for an ID that is no task's.
+//
+// [tasks extension]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
+func (t *Task[Out]) ask(ctx context.Context, method string) (*peer, json.RawMessage, error) {
 	p, _, err := peerOf(ctx, t.caller)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	_, err = p.request(ctx, "tasks/cancel", t.id, map[string]any{"taskId": t.id})
-	return unknownTask(err)
+	if t.id == "" { // It is sent in a header too, which must not be empty.
+		return nil, nil, p.told(ErrTaskEnded, "no task has an empty ID")
+	}
+	raw, err := p.request(ctx, method, t.id, map[string]any{"taskId": t.id})
+	if answer, ok := errors.AsType[*jsonrpc.Error](err); ok && answer.Code == jsonrpc.CodeInvalidParams {
+		return nil, nil, p.told(ErrTaskEnded, answer.Message)
+	}
+	return p, raw, err
 }
 
 func (t *Task[Out]) poll(ctx context.Context) (out Out, state taskState, err error) {
-	p, _, err := peerOf(ctx, t.caller)
+	p, raw, err := t.ask(ctx, "tasks/get")
 	if err != nil {
 		return out, state, err
-	}
-	raw, err := p.request(ctx, "tasks/get", t.id, map[string]any{"taskId": t.id})
-	if err != nil {
-		return out, state, unknownTask(err)
 	}
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return out, taskState{}, fmt.Errorf("%s: tasks/get: %w", p.name, err)
@@ -170,17 +176,15 @@ func (t *Task[Out]) poll(ctx context.Context) (out Out, state taskState, err err
 		}
 		out, err = t.decode(ctx, state.Result)
 	case "cancelled":
-		err = ErrTaskCancelled
-		if state.StatusMessage != "" {
-			err = fmt.Errorf("%w: %s", err, state.StatusMessage)
-		}
+		err = p.told(ErrTaskCancelled, "the task was cancelled")
 	case "failed":
 		if state.Error == nil {
 			return out, state, fmt.Errorf("%s: a failed task has no error", p.name)
 		}
-		err = taskError(state.Error)
-	case "input_required":
-		err = fmt.Errorf("%s: the task asks a question, which a started function cannot", p.name)
+		err = state.Error
+		if reason, _ := said(state.Error); state.Error.Code == jsonrpc.CodeInternalError && reason != "" {
+			err = p.told(ErrTaskEnded, state.Error.Message)
+		}
 	}
 	return out, state, err
 }
@@ -190,44 +194,41 @@ func (t *Task[Out]) poll(ctx context.Context) (out Out, state taskState, err err
 // [task]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
 type taskState struct {
 	Status         string              `json:"status"`
-	StatusMessage  string              `json:"statusMessage"`
 	PollIntervalMs int64               `json:"pollIntervalMs"`
 	Result         *mcp.CallToolResult `json:"result"`
 	Error          *jsonrpc.Error      `json:"error"`
 }
 
-func (s taskState) ended() bool { return s.Status != "" && s.Status != "working" }
+func (s taskState) ended() bool {
+	return s.Status == "completed" || s.Status == "failed" || s.Status == "cancelled"
+}
 
-// taskError gives the name that the package has for how a start or a task ended, if Holon says which it is.
-func taskError(err error) error {
-	answer, ok := errors.AsType[*jsonrpc.Error](err)
-	if !ok {
-		return err
-	}
+// said returns what Holon adds to an error of its own: the reason a task ended or didn't start, or the limit it is over.
+func said(answer *jsonrpc.Error) (reason, limit string) {
 	var data struct {
 		Reason string `json:"reason"`
 		Limit  string `json:"limit"`
 	}
 	_ = json.Unmarshal(answer.Data, &data)
-	switch {
-	case answer.Code == codeResourceExhausted && data.Limit != "":
-		return fmt.Errorf("%w: %w", ErrTaskLimit, err)
-	case answer.Code == jsonrpc.CodeInvalidParams && data.Reason == notATask:
-		return fmt.Errorf("%w: %w", ErrNotATask, err)
-	case answer.Code == jsonrpc.CodeInternalError && data.Reason == "interrupted":
-		return fmt.Errorf("%w: %w", ErrTaskInterrupted, err)
-	case answer.Code == jsonrpc.CodeInternalError && data.Reason == "timed_out":
-		return fmt.Errorf("%w: %w", ErrTaskTimedOut, err)
-	}
-	return err
+	return data.Reason, data.Limit
 }
 
-// unknownTask names the error that the [tasks extension] gives a tasks/* method for an ID it has no task for.
-//
-// [tasks extension]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
-func unknownTask(err error) error {
-	if answer, ok := errors.AsType[*jsonrpc.Error](err); ok && answer.Code == jsonrpc.CodeInvalidParams {
-		return fmt.Errorf("%w: %w", ErrTaskGone, err)
+// told is what became of a task, in Holon's words, as an error that callers of this app may read.
+func (p *peer) told(what error, message string) error {
+	return &ToolError{Message: p.name + ": " + message, Cause: what}
+}
+
+// unstarted gives the name that the package has for why a task was not started, if Holon says so.
+func (p *peer) unstarted(err error) error {
+	answer, ok := errors.AsType[*jsonrpc.Error](err)
+	if !ok {
+		return err
+	}
+	switch reason, limit := said(answer); {
+	case answer.Code == codeResourceExhausted && limit == "tasks":
+		return p.told(ErrTaskLimit, answer.Message)
+	case answer.Code == jsonrpc.CodeInvalidParams && reason == notATask:
+		return fmt.Errorf("%w: %w", ErrNotATask, err)
 	}
 	return err
 }
