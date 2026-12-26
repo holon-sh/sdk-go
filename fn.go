@@ -210,11 +210,11 @@ type callContext = context.Context
 
 type writing struct {
 	callContext
-	ended *atomic.Bool
+	ended atomic.Bool
 }
 
 func (w *writing) declaredWrite() {
-	if w == nil || w.callContext == nil || w.ended == nil || w.ended.Load() {
+	if w.ended.Load() {
 		panic("holon: unsealed WriteContext")
 	}
 }
@@ -240,9 +240,9 @@ func (q Question) Typed(text string) Question {
 
 func writes[In, Out any](function func(WriteContext, In) (Out, error)) func(context.Context, In) (Out, error) {
 	return func(ctx context.Context, in In) (Out, error) {
-		ended := new(atomic.Bool)
-		defer ended.Store(true)
-		return function(&writing{ctx, ended}, in)
+		w := &writing{callContext: ctx}
+		defer w.ended.Store(true)
+		return function(w, in)
 	}
 }
 
@@ -404,17 +404,10 @@ func inferFuncName(f any) string {
 	if anonFuncRe.MatchString(name) {
 		return ""
 	}
-	return toLowerCamel(name[strings.LastIndexByte(name, '.')+1:])
-}
-
-func toLowerCamel(s string) string {
-	runes := []rune(s)
+	runes := []rune(name[strings.LastIndexByte(name, '.')+1:])
 	upper := 0
 	for upper < len(runes) && unicode.IsUpper(runes[upper]) {
 		upper++
-	}
-	if upper == 0 {
-		return s
 	}
 	if upper > 1 && upper < len(runes) {
 		upper--
