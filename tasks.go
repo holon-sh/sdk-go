@@ -49,13 +49,16 @@ type TaskState[Out any] struct {
 // [task]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
 func WithTask[Out any](get func(ctx context.Context, id string) (*TaskState[Out], error), cancel func(ctx WriteContext, id string) error) FnOption {
 	return fnOption(func(c *config) {
-		c.task = &taskFuncs{outputOf[Out], func(ctx context.Context, id string) (*TaskState[any], error) {
-			state, err := get(ctx, id)
-			if state == nil || err != nil {
-				return nil, err
+		c.task = &taskFuncs{output: outputOf[Out]}
+		if get != nil {
+			c.task.get = func(ctx context.Context, id string) (*TaskState[any], error) {
+				state, err := get(ctx, id)
+				if state == nil || err != nil {
+					return nil, err
+				}
+				return &TaskState[any]{state.Status, state.Message, state.Value}, nil
 			}
-			return &TaskState[any]{state.Status, state.Message, state.Value}, nil
-		}, nil}
+		}
 		if cancel != nil {
 			c.task.cancel = writes(func(ctx WriteContext, id string) (NoOutput, error) { return NoOutput{}, cancel(ctx, id) })
 		}
@@ -307,8 +310,8 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 
 // cancelTask answers tasks/cancel once the function's cancel has returned.
 func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
-	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, _ int64, id string, _ *TaskState[any]) (err error) {
-		if cancel := function.task.cancel; cancel != nil {
+	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, _ int64, id string, state *TaskState[any]) (err error) {
+		if cancel := function.task.cancel; cancel != nil && state.Status == TaskWorking {
 			defer a.Changed(ctx)
 			_, err = cancel(ctx, id) // may do anything, whatever the function declares
 		}

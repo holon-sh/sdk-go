@@ -130,14 +130,14 @@ func TestTask(t *testing.T) {
 			t.Errorf("poll of an ended task: %v, %v, %v", out, done, err)
 		}
 		app.exports.Store("sf: 1é alice", &state{Status: holon.TaskFailed, Message: "The disk is full."})
-		if _, err := export.Result(t.Context()); fmt.Sprintf("%T %v", err, err) != "*holon.ToolError The disk is full." {
-			t.Errorf("result of a failed task: %T %v", err, err)
+		late := export.Cancel(t.Context())
+		if _, err := export.Result(t.Context()); late != nil || fmt.Sprintf("%T %v", err, err) != "*holon.ToolError The disk is full." {
+			t.Errorf("late cancel and result of a failed task: %v, %T %v", late, err, err)
 		}
-		if err := export.Cancel(t.Context()); err != nil {
-			t.Error(err)
-		}
-		if _, done, err := export.Poll(t.Context()); !done || !errors.Is(err, holon.ErrTaskCancelled) {
-			t.Errorf("poll of a cancelled task: %v, %v", done, err)
+		app.exports.Store("sf: 1é alice", &state{Status: holon.TaskWorking})
+		cancelled := export.Cancel(t.Context())
+		if _, done, err := export.Poll(t.Context()); cancelled != nil || !done || !errors.Is(err, holon.ErrTaskCancelled) {
+			t.Errorf("cancel and poll of a cancelled task: %v, %v, %v", cancelled, done, err)
 		}
 
 		reading, _ := holontest.Call(t.Context(), alice, app.audit, shopIn{"alice"})
@@ -176,15 +176,10 @@ func TestTaskThatAsksFirst(t *testing.T) {
 		}
 	}
 	id, err := holontest.CallConfirmed(t.Context(), client, app.wipe, shopIn{"sf"}, "Delete sf?")
-	if err != nil {
-		t.Fatal(err)
-	}
 	wipe := holontest.Task[exported](client, id)
-	if err := wipe.Cancel(t.Context()); err != nil {
-		t.Errorf("cancel without a function for it: %v", err)
-	}
-	if _, done, err := wipe.Poll(t.Context()); done || err != nil {
-		t.Errorf("poll after a cancel that did nothing: %v, %v", done, err)
+	cancelled := wipe.Cancel(t.Context())
+	if _, done, polled := wipe.Poll(t.Context()); done || err != nil || cancelled != nil || polled != nil {
+		t.Errorf("start, cancel without a function for it, and poll: %v, %v, %v, %v", err, cancelled, done, polled)
 	}
 }
 

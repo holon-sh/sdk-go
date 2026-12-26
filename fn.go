@@ -271,6 +271,8 @@ func offer[In, Out any](
 		fail("%s has WithNow, so it returns rows at once and not the id of a task", name)
 	case cfg.task != nil && reflect.TypeFor[Out]() != reflect.TypeFor[string]():
 		fail("%s has WithTask, so it returns the id of the task that it started, a string, and not %v", name, reflect.TypeFor[Out]())
+	case cfg.task != nil && cfg.task.get == nil:
+		fail("%s has WithTask with a nil get", name)
 	}
 	inSchema, validateRaw, err := inputSchema[In](name)
 	if err != nil {
