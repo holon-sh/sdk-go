@@ -346,7 +346,7 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		switch r := result.(type) {
 		case *mcp.InitializeResult:
-			if r.Capabilities.Resources != nil {
+			if r != nil && r.Capabilities.Resources != nil {
 				r.Capabilities.Resources.Subscribe = false
 			}
 		case *mcp.DiscoverResult:
