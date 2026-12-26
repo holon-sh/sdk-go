@@ -186,6 +186,21 @@ func TestTaskThatAsksFirst(t *testing.T) {
 			}
 		}
 	}
+
+	// Start does not loop forever when input_required carries empty inputRequests.
+	calls := 0
+	elicitSession, ep := behindHolon(t, newReports().App, holon.WithElicitation(func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		t.Error("elicitation handler called for empty inputRequests")
+		return &mcp.ElicitResult{Action: "accept"}, nil
+	}))
+	ep.answer = func(w http.ResponseWriter, _ *http.Request, asked message) bool {
+		calls++
+		respond(w, message{ID: asked.ID, Result: object{"resultType": "input_required", "inputRequests": object{}}})
+		return true
+	}
+	if _, err := holon.NewTaskFunc(elicitSession, wipe).Start(t.Context(), shopIn{"sf"}); err == nil || calls != 1 {
+		t.Errorf("empty inputRequests: err=%v calls=%d", err, calls)
+	}
 }
 
 func TestTaskEndings(t *testing.T) {

@@ -155,17 +155,17 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 			ResultType string `json:"resultType"`
 			TaskID     string `json:"taskId"`
 		}
-		var result mcp.CallToolResult
 		if err := json.Unmarshal(raw, &task); err != nil {
 			return "", nil, fmt.Errorf("%s.%s: %w", p.name, params.Name, err)
 		}
 		if task.ResultType == "task" && task.TaskID != "" {
 			return task.TaskID, nil, nil
 		}
+		var result mcp.CallToolResult
 		if err := json.Unmarshal(raw, &result); err != nil {
 			return "", nil, fmt.Errorf("%s.%s: %w", p.name, params.Name, err)
 		}
-		if !result.NeedsInput() || p.elicit == nil {
+		if !result.NeedsInput() || len(result.InputRequests) == 0 || p.elicit == nil {
 			return "", &result, nil
 		}
 		answers := mcp.InputResponseMap{}
