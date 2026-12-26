@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
@@ -35,7 +38,7 @@ var direct = &http.Transport{
 }
 
 // ErrNotBound is the error a call wraps when the environment names no endpoint for a dependency.
-var ErrNotBound error = refusal("not bound")
+var ErrNotBound error = refusal{errors.New("not bound")}
 
 // ConnectOption configures [Connect].
 type ConnectOption func(*connecting)
@@ -80,7 +83,12 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	for _, opt := range opts {
 		opt(&options)
 	}
-	httpClient := &http.Client{Transport: recording{options.http}, CheckRedirect: noRedirect}
+	httpClient := &http.Client{
+		Transport: recording{options.http},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("MCP endpoint redirects are not allowed")
+		},
+	}
 	clientOpts := &mcp.ClientOptions{
 		// Declared without a handler too, because a tool may refuse to ask a client that does not declare it.
 		Capabilities: &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{
@@ -93,35 +101,47 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	clientOpts.Capabilities.AddExtension(file.Extension, map[string]any{})
 	implementation := &mcp.Implementation{Name: "holon-go", Version: "0.1.0"}
 	client := mcp.NewClient(implementation, clientOpts)
+	openCaps := *clientOpts.Capabilities
+	openCaps.Extensions = maps.Clone(openCaps.Extensions)
+	openCaps.AddExtension(tasksExtension, map[string]any{})
+	openCaps.AddExtension(eventsExtension, map[string]any{})
 	p := &peer{
 		name: name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit,
-		client: implementation, capabilities: *clientOpts.Capabilities, effects: map[string]effect{},
+		openMeta: map[string]any{
+			mcp.MetaKeyProtocolVersion:    protocolVersion,
+			mcp.MetaKeyClientInfo:         implementation,
+			mcp.MetaKeyClientCapabilities: &openCaps,
+		},
+		effects: map[string]effect{},
 	}
 	if apps := os.Getenv(appsURLEnv); apps != "" {
 		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
 	}
-	if err := mcp.AddSendingCustomMethod[*peerParams, *peerResult](client, peerMethod); err != nil {
-		return nil, err
-	}
 	client.AddSendingMiddleware(p.middleware)
-	return client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
+	session, err := client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
 		Endpoint:     endpoint,
 		HTTPClient:   httpClient,
 		MaxRetries:   -1,
 		MaxEventSize: -1,
 	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	key := weak.Make(session)
+	peers.Store(key, p)
+	runtime.AddCleanup(session, func(k weak.Pointer[mcp.ClientSession]) { peers.Delete(k) }, key)
+	return session, nil
 }
 
 type connectingKey struct{}
 
 type peer struct {
-	name         string
-	endpoint     string // the app itself
-	holon        string // Holon's endpoint for the app, or endpoint itself if the environment names none
-	http         *http.Client
-	elicit       func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
-	client       *mcp.Implementation
-	capabilities mcp.ClientCapabilities
+	name     string
+	endpoint string // the app itself
+	holon    string // Holon's endpoint for the app, or endpoint itself if the environment names none
+	http     *http.Client
+	elicit   func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	openMeta map[string]any
 
 	mu      sync.Mutex
 	effects map[string]effect // by tool name, guarded by mu
@@ -161,7 +181,10 @@ func effectOf(hints *mcp.ToolAnnotations) effect {
 func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool string) error {
 	verifyWrite(ctx)
 	caller := runningIn(ctx)
-	if does, listed := p.effect(tool); caller.effect == effectDestructive || listed && does <= caller.effect {
+	if caller.effect == effectDestructive {
+		return nil
+	}
+	if does, listed := p.effect(tool); listed && does <= caller.effect {
 		return nil
 	}
 	for listed, err := range session.Tools(ctx, nil) {
@@ -186,7 +209,7 @@ func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool strin
 	if does == effectWrite {
 		reason = "is not read-only"
 	}
-	return refusal(fmt.Sprintf("%s is declared %s and called %s.%s, which %s", caller.name, declared, p.name, tool, reason))
+	return refusal{fmt.Errorf("%s is declared %s and called %s.%s, which %s", caller.name, declared, p.name, tool, reason)}
 }
 
 // outgoing returns params as they are sent, once it has checked that the running function may call the tool.
@@ -212,8 +235,6 @@ func (p *peer) outgoing(ctx context.Context, session *mcp.ClientSession, params 
 func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
 		switch method {
-		case peerMethod:
-			return &peerResult{peer: p}, nil
 		// https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
 		case "server/discover":
 			if ctx.Value(connectingKey{}) != nil {
@@ -252,10 +273,6 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		return result, nil
 	}
-}
-
-func noRedirect(*http.Request, []*http.Request) error {
-	return errors.New("MCP endpoint redirects are not allowed")
 }
 
 type acting struct {
@@ -312,7 +329,7 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case as != nil && as.asApp:
 	case as != nil:
 		if as.subject == "" {
-			return refuse(r, refusal("ActAs needs the subject of a person"))
+			return refuse(r, refusal{errors.New("ActAs needs the subject of a person")})
 		}
 		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
 		if as.actor != "" {
@@ -321,17 +338,17 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case scope != nil && scope.token != "":
 		if scope.ended.Load() {
 			if scope.identity.Principal != nil {
-				return refuse(r, refusal("the request this call began in has ended; pass holon.ActAs or holon.AsApp"))
+				return refuse(r, refusal{errors.New("the request this call began in has ended; pass holon.ActAs or holon.AsApp")})
 			}
 			break
 		}
 		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
 			return refuse(r, &ToolError{
 				Message: "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with holon.ActAs or holon.AsApp.",
-				Cause:   refusal("the caller's context has expired"),
+				Cause:   refusal{errors.New("the caller's context has expired")},
 			})
 		}
-		r.Header.Set(runtimecontract.ContextHeader, scope.token)
+		r.Header.Set(txnTokenHeader, scope.token)
 	}
 	if t.token != "" && ctx.Value(holonKey{}) == nil {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
@@ -339,10 +356,10 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return direct.RoundTrip(r)
 }
 
-// refusal is the error of a call that this app does not send, however often it is tried.
-type refusal string
+// refusal marks an error that repeating the call will not fix.
+type refusal struct{ error }
 
-func (r refusal) Error() string { return string(r) }
+func (r refusal) Unwrap() error { return r.error }
 
 // refuse closes r's body, as [http.RoundTripper] requires, and returns reason as the call's error.
 func refuse(r *http.Request, reason error) (*http.Response, error) {

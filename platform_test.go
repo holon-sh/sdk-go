@@ -224,23 +224,24 @@ func (p *platform) forward(ctx context.Context, header http.Header, asked messag
 	return got
 }
 
-func respond(w http.ResponseWriter, answer message) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(struct {
+func encodeRPC(m message) []byte {
+	data, _ := json.Marshal(struct {
 		Version string `json:"jsonrpc"`
 		message
-	}{"2.0", answer})
+	}{"2.0", m})
+	return data
+}
+
+func respond(w http.ResponseWriter, answer message) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(encodeRPC(answer))
 }
 
 // stream answers with server-sent events until the request ends.
 func stream(w http.ResponseWriter) func(message) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	return func(m message) {
-		data, _ := json.Marshal(struct {
-			Version string `json:"jsonrpc"`
-			message
-		}{"2.0", m})
-		fmt.Fprintf(w, "event: message\ndata: %s\n\n", data)
+		fmt.Fprintf(w, "event: message\ndata: %s\n\n", encodeRPC(m))
 		w.(http.Flusher).Flush()
 	}
 }

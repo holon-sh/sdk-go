@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -68,11 +69,11 @@ func NewTaskFunc[In, Out any](caller ToolCaller, call func(context.Context, Tool
 // The task belongs to whoever ctx makes calls for, as for a plain call, and only they can use its ID. If Start fails
 // without an answer, such as when the connection is lost, the function may still have started.
 func (f TaskFunc[In, Out]) Start(ctx context.Context, in In) (*Task[Out], error) {
-	p, session, err := peerOf(ctx, f.caller)
+	p, session, err := peerOf(f.caller)
 	if err != nil {
 		return nil, err
 	}
-	params, err := paramsOf(ctx, f.call, in)
+	params, err := paramsOf(func(c ToolCaller) error { _, err := f.call(ctx, c, in); return err })
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +82,7 @@ func (f TaskFunc[In, Out]) Start(ctx context.Context, in In) (*Task[Out], error)
 		return nil, err
 	}
 	if id == "" {
-		if _, err := f.call(ctx, answered{result}, in); err != nil {
+		if _, err := f.call(ctx, givenResult(result), in); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%s.%s answered at once: %w", p.name, params.Name, ErrNotATask)
@@ -91,8 +92,8 @@ func (f TaskFunc[In, Out]) Start(ctx context.Context, in In) (*Task[Out], error)
 
 // Get returns the task that [Task.ID] gave id. It asks nothing, so an ID that is not a task's shows in the first call.
 func (f TaskFunc[In, Out]) Get(id string) *Task[Out] {
-	return &Task[Out]{id: id, caller: f.caller, decode: func(ctx context.Context, result *mcp.CallToolResult) (Out, error) {
-		return f.call(ctx, answered{result}, *new(In))
+	return &Task[Out]{id: id, caller: f.caller, run: func(ctx context.Context, c ToolCaller) (Out, error) {
+		return f.call(ctx, c, *new(In))
 	}}
 }
 
@@ -102,7 +103,7 @@ func (f TaskFunc[In, Out]) Get(id string) *Task[Out] {
 type Task[Out any] struct {
 	id     string
 	caller ToolCaller
-	decode func(context.Context, *mcp.CallToolResult) (Out, error)
+	run    func(context.Context, ToolCaller) (Out, error)
 }
 
 // ID returns the task's ID.
@@ -143,7 +144,7 @@ func (t *Task[Out]) Poll(ctx context.Context) (out Out, done bool, err error) {
 // Cancel asks the function to stop, by ending its ctx. The task has ended only once the function has returned: with
 // [ErrTaskCancelled], or with its result if it finished anyway.
 func (t *Task[Out]) Cancel(ctx context.Context) error {
-	p, _, err := peerOf(ctx, t.caller)
+	p, _, err := peerOf(t.caller)
 	if err != nil {
 		return err
 	}
@@ -152,7 +153,7 @@ func (t *Task[Out]) Cancel(ctx context.Context) error {
 }
 
 func (t *Task[Out]) poll(ctx context.Context) (out Out, state taskState, err error) {
-	p, _, err := peerOf(ctx, t.caller)
+	p, _, err := peerOf(t.caller)
 	if err != nil {
 		return out, state, err
 	}
@@ -168,7 +169,7 @@ func (t *Task[Out]) poll(ctx context.Context) (out Out, state taskState, err err
 		if state.Result == nil {
 			return out, state, fmt.Errorf("%s: a completed task has no result", p.name)
 		}
-		out, err = t.decode(ctx, state.Result)
+		out, err = t.run(ctx, givenResult(state.Result))
 	case "cancelled":
 		err = ErrTaskCancelled
 		if state.StatusMessage != "" {
@@ -232,35 +233,38 @@ func unknownTask(err error) error {
 	return err
 }
 
-// answered is a [ToolCaller] that gives a result that is already there, for a generated client to decode.
-type answered struct{ result *mcp.CallToolResult }
-
-func (a answered) CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	return a.result, nil
-}
-
 var errRecorded = errors.New("holon: recorded")
 
-type recorder struct{ params *mcp.CallToolParams }
-
-func (r *recorder) CallTool(_ context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	r.params = params
-	return nil, errRecorded
+func givenResult(result *mcp.CallToolResult) toolCallerFunc {
+	return func(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) { return result, nil }
 }
 
-// paramsOf returns the tool and arguments that call sends for in, without calling the tool.
-func paramsOf[In, Out any](ctx context.Context, call func(context.Context, ToolCaller, In) (Out, error), in In) (*mcp.CallToolParams, error) {
-	var sent recorder
-	if _, err := call(ctx, &sent, in); !errors.Is(err, errRecorded) {
+// paramsOf returns the tool and arguments that invoke sends, without calling the tool.
+func paramsOf(invoke func(ToolCaller) error) (*mcp.CallToolParams, error) {
+	var sent *mcp.CallToolParams
+	err := invoke(toolCallerFunc(func(_ context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+		sent = params
+		return nil, errRecorded
+	}))
+	if !errors.Is(err, errRecorded) {
 		return nil, errors.Join(errors.New("holon: the client did not call its tool"), err)
 	}
-	return sent.params, nil
+	return sent, nil
 }
 
 // holonCalls handles what Holon says in the _meta of a call: that it is a task's, which tasks/cancel can then end. A
 // call that has to become a task is refused, because an app keeps none.
+// It also refuses a custom method without params, which the MCP server would pass on as nil, and a poll whose Mcp-Name
+// header names another function than its body, because Holon decides by the header whose access rule applies.
 func (a *App) holonCalls(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		if (method == "events/poll" || method == "tasks/cancel") && reflect.ValueOf(req.GetParams()).IsNil() {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: method + " needs params"}
+		}
+		poll, polls := req.GetParams().(*pollEventsParams)
+		if http := req.GetExtra(); polls && http != nil && nameIn(http.Header) != poll.Name {
+			return nil, &jsonrpc.Error{Code: mcp.CodeHeaderMismatch, Message: "Mcp-Name header does not match the request's body"}
+		}
 		call, ok := req.GetParams().(*mcp.CallToolParamsRaw)
 		if !ok || call == nil {
 			return next(ctx, method, req)

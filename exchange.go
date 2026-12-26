@@ -10,8 +10,10 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -22,51 +24,39 @@ const (
 	// events there, at /<app>/mcp, and plain calls go to the app itself.
 	appsURLEnv = "HOLON_APPS_URL"
 
-	// peerMethod is never sent. It is how a session that Connect opened gives its peer.
-	peerMethod = "sh.holon/peer"
-
 	codeResourceExhausted = -32025
 
 	firstRetry = time.Second
 	lastRetry  = 30 * time.Second
 )
 
-type peerParams struct{ mcp.ParamsBase }
+var (
+	oneID, _ = jsonrpc.MakeID(1.0)
+	peers    sync.Map // *peer by weak.Pointer[mcp.ClientSession]
+)
 
-type peerResult struct {
-	mcp.ResultBase
-
-	peer *peer
-}
-
-func peerOf(ctx context.Context, caller ToolCaller) (*peer, *mcp.ClientSession, error) {
+func peerOf(caller ToolCaller) (*peer, *mcp.ClientSession, error) {
 	if session, ok := caller.(*mcp.ClientSession); ok && session != nil {
-		if result, err := mcp.CallCustomMethod[*peerParams, *peerResult](ctx, session, peerMethod, &peerParams{}); err == nil {
-			return result.peer, session, nil
+		if p, ok := peers.Load(weak.Make(session)); ok {
+			return p.(*peer), session, nil
 		}
 	}
-	return nil, nil, refusal("holon: tasks, watches and events need the session that holon.Connect opens")
+	return nil, nil, refusal{errors.New("holon: tasks, watches and events need the session that holon.Connect opens")}
+}
+
+type toolCallerFunc func(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error)
+
+func (f toolCallerFunc) CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	return f(ctx, params)
 }
 
 // exchange is one request and the messages that answer it. The MCP client can't send these itself: it drops the ID of a
 // task, and its subscriptions are the session's and not a caller's.
-type exchange struct {
-	mcp.Connection
-
-	id jsonrpc.ID
-}
+type exchange struct{ mcp.Connection }
 
 // open sends a request to endpoint, which ends with ctx. name is what the method's Mcp-Name header holds, if it has one.
 func (p *peer) open(ctx context.Context, endpoint, method, name string, params map[string]any) (*exchange, error) {
-	capabilities := p.capabilities
-	capabilities.Extensions = maps.Clone(capabilities.Extensions)
-	capabilities.AddExtension(tasksExtension, map[string]any{})
-	capabilities.AddExtension(eventsExtension, map[string]any{})
-	meta := map[string]any{
-		mcp.MetaKeyProtocolVersion:    protocolVersion,
-		mcp.MetaKeyClientInfo:         p.client,
-		mcp.MetaKeyClientCapabilities: &capabilities,
-	}
+	meta := maps.Clone(p.openMeta)
 	if given, ok := params["_meta"].(map[string]any); ok {
 		maps.Copy(meta, given)
 	}
@@ -76,26 +66,23 @@ func (p *peer) open(ctx context.Context, endpoint, method, name string, params m
 	if err != nil {
 		return nil, err
 	}
-	id, err := jsonrpc.MakeID(1.0)
-	if err != nil {
-		return nil, err
-	}
 	if endpoint != p.endpoint {
 		ctx = context.WithValue(ctx, holonKey{}, true)
 	}
-	client := *p.http
-	client.Transport = named{name, p.http.Transport}
+	if name != "" {
+		ctx = context.WithValue(ctx, mcpNameKey{}, name)
+	}
 	conn, err := (&mcp.StreamableClientTransport{
-		Endpoint: endpoint, HTTPClient: &client, MaxRetries: -1, MaxEventSize: -1, DisableStandaloneSSE: true,
+		Endpoint: endpoint, HTTPClient: p.http, MaxRetries: -1, MaxEventSize: -1, DisableStandaloneSSE: true,
 	}).Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := conn.Write(ctx, &jsonrpc.Request{ID: id, Method: method, Params: raw}); err != nil {
+	if err := conn.Write(ctx, &jsonrpc.Request{ID: oneID, Method: method, Params: raw}); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("%s: %w", p.name, err)
 	}
-	return &exchange{conn, id}, nil
+	return &exchange{conn}, nil
 }
 
 // next returns the next notification, or else the result that ends the exchange.
@@ -111,7 +98,7 @@ func (e *exchange) next(ctx context.Context) (*jsonrpc.Request, json.RawMessage,
 				return message, nil, nil
 			}
 		case *jsonrpc.Response:
-			if message.ID == e.id {
+			if message.ID == oneID {
 				return nil, message.Result, message.Error
 			}
 		}
@@ -182,37 +169,39 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 	}
 }
 
-// named adds the [Mcp-Name] header, which the MCP client sets only for methods of the core protocol.
-//
-// [Mcp-Name]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks#streamable-http-routing-headers
-type named struct {
-	name string
-	next http.RoundTripper
-}
+type (
+	// holonKey marks a request that goes to Holon and not to the app itself, whose token it leaves out.
+	holonKey struct{}
+	// mcpNameKey carries the [Mcp-Name] header value for methods the MCP client does not name itself.
+	//
+	// [Mcp-Name]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks#streamable-http-routing-headers
+	mcpNameKey struct{}
+	statusKey  struct{}
+)
 
-func (n named) RoundTrip(r *http.Request) (*http.Response, error) {
-	if n.name != "" {
-		r = r.Clone(r.Context())
-		value := n.name
-		if strings.HasPrefix(value, "=?base64?") || strings.TrimSpace(value) != value ||
-			strings.ContainsFunc(value, func(c rune) bool { return c < 0x20 || c > 0x7e }) {
-			value = "=?base64?" + base64.StdEncoding.EncodeToString([]byte(value)) + "?="
-		}
-		r.Header.Set("Mcp-Name", value)
+func nameIn(header http.Header) string {
+	name := header.Get("Mcp-Name")
+	if encoded, ok := strings.CutPrefix(name, "=?base64?"); ok {
+		decoded, _ := base64.StdEncoding.DecodeString(strings.TrimSuffix(encoded, "?="))
+		return string(decoded)
 	}
-	return n.next.RoundTrip(r)
+	return name
 }
 
-// holonKey marks a request that goes to Holon and not to the app itself, whose token it leaves out.
-type holonKey struct{}
-
-type statusKey struct{}
-
-// recording keeps the HTTP status of an answer for [final].
+// recording adds any [Mcp-Name] header and keeps the HTTP status of an answer for [final].
 type recording struct{ next http.RoundTripper }
 
 func (t recording) RoundTrip(r *http.Request) (*http.Response, error) {
-	status, kept := r.Context().Value(statusKey{}).(*atomic.Int32)
+	ctx := r.Context()
+	if name, _ := ctx.Value(mcpNameKey{}).(string); name != "" {
+		r = r.Clone(ctx)
+		if strings.HasPrefix(name, "=?base64?") || strings.TrimSpace(name) != name ||
+			strings.ContainsFunc(name, func(c rune) bool { return c < 0x20 || c > 0x7e }) {
+			name = "=?base64?" + base64.StdEncoding.EncodeToString([]byte(name)) + "?="
+		}
+		r.Header.Set("Mcp-Name", name)
+	}
+	status, kept := ctx.Value(statusKey{}).(*atomic.Int32)
 	if kept {
 		status.Store(0)
 	}
@@ -230,17 +219,16 @@ func withStatus(ctx context.Context) context.Context {
 
 // final reports whether a call that ended with err, in a ctx from [withStatus], would end so again if it were repeated.
 func final(ctx context.Context, err error) bool {
-	_, refused := errors.AsType[refusal](err)
-	_, ended := errors.AsType[terminated](err)
-	if refused || ended || errors.Is(err, mcp.ErrConnectionClosed) {
+	if _, refused := errors.AsType[refusal](err); refused || errors.Is(err, mcp.ErrConnectionClosed) {
 		return true
 	}
-	status, _ := ctx.Value(statusKey{}).(*atomic.Int32)
-	switch code := status.Load(); {
-	case code == 0 || code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests:
-		return false
-	case code >= 400:
-		return true
+	if status, ok := ctx.Value(statusKey{}).(*atomic.Int32); ok {
+		switch code := status.Load(); {
+		case code == 0 || code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests:
+			return false
+		case code >= 400:
+			return true
+		}
 	}
 	answer, ok := errors.AsType[*jsonrpc.Error](err)
 	return ok && answer.Code != jsonrpc.CodeInternalError && answer.Code != codeResourceExhausted

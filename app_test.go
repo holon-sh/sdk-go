@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"log"
 	"log/slog"
 	"net/http"
@@ -132,6 +131,7 @@ func TestAppServe(t *testing.T) {
 			return holon.Fallback{}
 		})},
 	})
+	app.Fn.Read("Health.", health)
 	origin, _ := serving(t.Context(), t, app.Serve)
 
 	for path, want := range map[string]string{"/": "<h1>Orders</h1>", "/reports/acme/": "<h1>Reports</h1>"} {
@@ -139,18 +139,9 @@ func TestAppServe(t *testing.T) {
 			t.Errorf("GET %s = %d %q", path, response.StatusCode, body)
 		}
 	}
-	bare := holon.MustNewApp(holon.AppConfig{Name: "com.example/health", Version: "1", Description: "Health"})
-	bare.Fn.Read("Health.", health)
-	bareOrigin, _ := serving(t.Context(), t, bare.Serve)
-	request, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, bareOrigin+"/mcp", strings.NewReader(`[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},`+
-		`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"health"}}]`))
-	request.Header = http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}}
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	if body, _ := io.ReadAll(response.Body); !strings.Contains(string(body), `"text":"ok"`) {
+	_, body := postMCP(t, origin+"/mcp", "", `[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},`+
+		`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}},{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"health"}}]`)
+	if !strings.Contains(body, `"text":"ok"`) {
 		t.Errorf("call without arguments after initializing twice = %s", body)
 	}
 	if page, err := readPage(t, app); err != nil || page != "<h1>Orders</h1>" {
@@ -189,15 +180,11 @@ func TestAppServe(t *testing.T) {
 
 func TestAppServesHolonUIDistBundles(t *testing.T) {
 	dist := t.TempDir() + "/dist"
-	fromDir := holon.MustNewApp(holon.AppConfig{Name: "com.example/orders", Version: "1", Description: "Orders", PageDir: dist})
+	fromDir := orders(dist)
 	dirOrigin, _ := serving(t.Context(), t, fromDir.Serve)
 	logs, logger, output, flags := new(bytes.Buffer), slog.Default(), log.Writer(), log.Flags()
 	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-	defer func() {
-		slog.SetDefault(logger)
-		log.SetOutput(output)
-		log.SetFlags(flags)
-	}()
+	t.Cleanup(func() { slog.SetDefault(logger); log.SetOutput(output); log.SetFlags(flags) })
 	for _, stage := range []struct {
 		files       map[string]string
 		want, cause string

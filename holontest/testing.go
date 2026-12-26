@@ -44,15 +44,14 @@ func WithPrincipal(principal holon.Principal) Option {
 // the X-Holon-Caller header that carries the two: FromCaller("production", "orders"). A pair the platform could not
 // send, such as an app without a session, fails the call.
 func FromCaller(session, app string) Option {
-	return func(c *Client) { c.callerSession, c.callerApp = session, app }
+	return func(c *Client) { c.caller = holon.Caller{Session: session, App: app} }
 }
 
 // Client calls an *holon.App over HTTP with the headers the Holon platform sends.
 type Client struct {
-	app           http.RoundTripper
-	principal     holon.Principal
-	callerSession string
-	callerApp     string
+	app       http.RoundTripper
+	principal holon.Principal
+	caller    holon.Caller
 }
 
 // New serves app until the test ends and returns a client of it.
@@ -75,30 +74,28 @@ type transport Client
 func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	if p := c.principal; p.Subject != "" {
-		principal := map[string]any{
-			"iss":       cmp.Or(p.Issuer, "https://issuer.test"),
-			"sub":       p.Subject,
+		claims := map[string]any{
+			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": p.Subject},
 			"client_id": cmp.Or(p.ClientID, "holon-testing"),
 			"scope":     strings.Join(p.Scopes, " "),
 		}
 		if len(p.Claims) > 0 {
-			principal["claims"] = p.Claims
+			claims["tctx"] = map[string]any{"claims": p.Claims}
 		}
 		if len(p.Actor) > 0 {
-			principal["act"] = p.Actor
+			claims["act"] = p.Actor
 		}
-		payload, err := json.Marshal(map[string]any{"principal": principal})
+		payload, err := json.Marshal(claims)
 		if err != nil {
 			if r.Body != nil {
 				r.Body.Close()
 			}
 			return nil, err
 		}
-		body := base64.RawURLEncoding.EncodeToString(payload)
-		r.Header.Set(runtimecontract.ContextHeader, unsignedJWTHeader+"."+body+".test")
+		r.Header.Set("Txn-Token", unsignedJWTHeader+"."+base64.RawURLEncoding.EncodeToString(payload)+".test")
 	}
-	if c.callerSession != "" || c.callerApp != "" {
-		r.Header.Set(runtimecontract.CallerHeader, runtimecontract.FormatCallerHeader(c.callerSession, c.callerApp))
+	if c.caller != (holon.Caller{}) {
+		r.Header.Set(runtimecontract.CallerHeader, runtimecontract.FormatCallerHeader(c.caller.Session, c.caller.App))
 	}
 	return c.app.RoundTrip(r)
 }
@@ -118,42 +115,38 @@ func (c *Client) connect(ctx context.Context, opts *mcp.ClientOptions) (*mcp.Cli
 
 // RawSession connects an MCP ClientSession with automatic multi-round-trip disabled for low-level wire assertions.
 func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
-	return c.connect(ctx, &mcp.ClientOptions{
-		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
-	})
+	return c.connect(ctx, &mcp.ClientOptions{MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true}})
 }
 
 // Call invokes a typed Holon function and decodes its typed output. A tool error is returned as a *holon.ToolError. If
 // the function asks its caller first, Call returns an error and the function does not run; use [CallConfirmed].
 func Call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In) (Out, error) {
-	return callInternal[In, Out](ctx, c, tool.Name(), in, nil, nil)
+	return call(ctx, c, tool, in, nil, nil)
 }
 
 // CallConfirmed invokes a confirmed Holon function, asserting that it prompts with expectedQuestion before accepting.
 // It answers a question that wants text typed with typed.
 func CallConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In, expectedQuestion string, typed ...string) (Out, error) {
-	return callInternal[In, Out](ctx, c, tool.Name(), in, &expectedQuestion, typed)
+	return call(ctx, c, tool, in, &expectedQuestion, typed)
 }
 
-func callInternal[In, Out any](ctx context.Context, c *Client, name string, in In, expectedQuestion *string, typed []string) (Out, error) {
-	var (
-		zero       Out
-		seenPrompt string
-	)
+func call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In, expectedQuestion *string, typed []string) (Out, error) {
+	var zero Out
+	asked := false
 	cs, err := c.connect(ctx, &mcp.ClientOptions{
 		ElicitationHandler: func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-			seenPrompt = req.Params.Message
-			if expectedQuestion == nil {
-				return nil, fmt.Errorf("confirmation required: %s", seenPrompt)
+			asked = true
+			switch {
+			case expectedQuestion == nil:
+				return nil, fmt.Errorf("confirmation required: %s", req.Params.Message)
+			case req.Params.Message != *expectedQuestion:
+				return nil, fmt.Errorf("%s asked %q, expected %q", tool.Name(), req.Params.Message, *expectedQuestion)
 			}
-			if seenPrompt == *expectedQuestion {
-				content := map[string]any{}
-				if len(typed) > 0 {
-					content["confirmation"] = typed[0]
-				}
-				return &mcp.ElicitResult{Action: "accept", Content: content}, nil
+			content := map[string]any{}
+			if len(typed) > 0 {
+				content["confirmation"] = typed[0]
 			}
-			return &mcp.ElicitResult{Action: "decline"}, nil
+			return &mcp.ElicitResult{Action: "accept", Content: content}, nil
 		},
 	})
 	if err != nil {
@@ -167,18 +160,15 @@ func callInternal[In, Out any](ctx context.Context, c *Client, name string, in I
 	if err != nil {
 		return zero, err
 	}
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: arguments})
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool.Name(), Arguments: arguments})
 	if err != nil {
 		return zero, err
 	}
 	if res.IsError {
-		if expectedQuestion != nil && seenPrompt != "" && seenPrompt != *expectedQuestion {
-			return zero, fmt.Errorf("%s asked %q, expected %q", name, seenPrompt, *expectedQuestion)
-		}
 		return zero, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
 	}
-	if expectedQuestion != nil && seenPrompt == "" {
-		return zero, fmt.Errorf("%s ran without asking expected confirmation %q", name, *expectedQuestion)
+	if expectedQuestion != nil && !asked {
+		return zero, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
 	}
 	return decodeOutput[Out](res)
 }
@@ -198,7 +188,8 @@ func decodeOutput[Out any](res *mcp.CallToolResult) (Out, error) {
 	if err != nil {
 		return out, err
 	}
-	if isObjectOutput(rt) {
+	if (rt.Kind() == reflect.Struct || rt.Kind() == reflect.Map) &&
+		!reflect.PointerTo(rt).Implements(reflect.TypeFor[encoding.TextMarshaler]()) {
 		err = json.Unmarshal(raw, &out)
 		return out, err
 	}
@@ -207,11 +198,6 @@ func decodeOutput[Out any](res *mcp.CallToolResult) (Out, error) {
 	}
 	err = json.Unmarshal(raw, &wrapped)
 	return wrapped.Result, err
-}
-
-func isObjectOutput(rt reflect.Type) bool {
-	return (rt.Kind() == reflect.Struct || rt.Kind() == reflect.Map) &&
-		!reflect.PointerTo(rt).Implements(reflect.TypeFor[encoding.TextMarshaler]())
 }
 
 func extractText(res *mcp.CallToolResult) string {
