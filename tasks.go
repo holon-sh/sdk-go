@@ -329,15 +329,21 @@ type cancelResult struct {
 	ResultType string `json:"resultType"`
 }
 
-// aboutTask calls ask about a task, and returns the protocol error that the caller gets for its error.
-func (a *App) aboutTask(ctx context.Context, id string, ask func(ctx context.Context, function offered, began int64, id string) error) error {
+// aboutTask calls ask with a task's state if whoever ctx is a call for has that task, and returns the protocol error that
+// the caller gets for its error.
+func (a *App) aboutTask(ctx context.Context, id string, ask func(ctx context.Context, function offered, began int64, id string, state *TaskState[any]) error) error {
 	parts := taskID.FindStringSubmatch(id)
 	if parts == nil || a.function(parts[1]).task == nil {
 		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: noTask}
 	}
 	began, _ := strconv.ParseInt(parts[2], 10, 64)
 	refusal, err := handler(parts[1]+"'s task", func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return nil, ask(ctx, a.function(parts[1]), began, parts[3])
+		function := a.function(parts[1])
+		state, err := function.task.get(context.WithValue(ctx, runningKey{}, running{function.name + "'s task", effectRead}), parts[3])
+		if err != nil || state == nil {
+			return nil, cmp.Or[error](err, &ToolError{Message: noTask})
+		}
+		return nil, ask(ctx, function, began, parts[3], state)
 	})(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}})
 	if refusal != nil {
 		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: refusal.Content[0].(*mcp.TextContent).Text}
@@ -348,11 +354,7 @@ func (a *App) aboutTask(ctx context.Context, id string, ask func(ctx context.Con
 // getTask answers tasks/get with what the function that started the task says of it.
 func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*taskWire, error) {
 	var answer *taskWire
-	err := a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, began int64, id string) error {
-		state, err := function.task.get(context.WithValue(ctx, runningKey{}, running{function.name + "'s task", effectRead}), id)
-		if err != nil || state == nil {
-			return cmp.Or[error](err, &ToolError{Message: noTask})
-		}
+	err := a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, began int64, _ string, state *TaskState[any]) (err error) {
 		answer = taskAt(params.TaskID, began, "complete")
 		answer.Status = state.Status
 		switch state.Status {
@@ -371,7 +373,7 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 
 // cancelTask answers tasks/cancel once the function's cancel has returned.
 func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
-	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, _ int64, id string) error {
+	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, _ int64, id string, _ *TaskState[any]) error {
 		defer a.Changed(ctx)
 		_, err := function.task.cancel(context.WithValue(ctx, runningKey{}, running{function.name + "'s cancel", effectDestructive}), id)
 		return err

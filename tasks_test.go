@@ -163,8 +163,10 @@ func TestTask(t *testing.T) {
 				t.Errorf("poll of %s: %v, %v", id, done, err)
 			}
 		}
-		if _, _, err := holontest.Task[exported](alice.With(holontest.As("bob")), id).Poll(t.Context()); err == nil {
-			t.Error("bob sees alice's task")
+		bobs := holontest.Task[exported](alice.With(holontest.As("bob")), id)
+		_, _, err = bobs.Poll(t.Context())
+		if cancelled := bobs.Cancel(t.Context()); err == nil || cancelled == nil {
+			t.Errorf("bob sees or cancels alice's task: %v, %v", err, cancelled)
 		}
 	})
 }
