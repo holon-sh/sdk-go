@@ -295,6 +295,9 @@ func offer[In, Out any](
 	if cfg.task {
 		marks["task"] = true
 	}
+	if cfg.nowType != nil {
+		marks["now"] = true
+	}
 	meta[fnMetaKey] = marks
 	if cfg.page {
 		if app.frontend.files == nil {
