@@ -249,15 +249,8 @@ type Subscription[Row any] struct {
 // function's refusal as an error. The subscription is made as a plain call is, so one in a function that answers a request
 // ends with the request.
 func Subscribe[Row, In, Out any](ctx context.Context, caller ToolCaller, call func(context.Context, ToolCaller, In) (Out, error), in In) (*Subscription[Row], error) {
-	p, session, err := peerOf(caller)
+	p, _, params, err := prepareCall(ctx, caller, call, in)
 	if err != nil {
-		return nil, err
-	}
-	params, err := paramsOf(func(c ToolCaller) error { _, err := call(ctx, c, in); return err })
-	if err != nil {
-		return nil, err
-	}
-	if params, err = p.outgoing(ctx, session, params); err != nil {
 		return nil, err
 	}
 	encoded, err := json.Marshal(params.Arguments)

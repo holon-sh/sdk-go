@@ -68,11 +68,7 @@ func NewTaskFunc[In, Out any](caller ToolCaller, call func(context.Context, Tool
 // The task belongs to whoever ctx makes calls for, as for a plain call, and only they can use its ID. If Start fails
 // without an answer, such as when the connection is lost, the function may still have started.
 func (f TaskFunc[In, Out]) Start(ctx context.Context, in In) (*Task[Out], error) {
-	p, session, err := peerOf(f.caller)
-	if err != nil {
-		return nil, err
-	}
-	params, err := paramsOf(func(c ToolCaller) error { _, err := f.call(ctx, c, in); return err })
+	p, session, params, err := prepareCall(ctx, f.caller, f.call, in)
 	if err != nil {
 		return nil, err
 	}
@@ -232,23 +228,8 @@ func unknownTask(err error) error {
 	return err
 }
 
-var errRecorded = errors.New("holon: recorded")
-
 func givenResult(result *mcp.CallToolResult) toolCallerFunc {
 	return func(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) { return result, nil }
-}
-
-// paramsOf returns the tool and arguments that invoke sends, without calling the tool.
-func paramsOf(invoke func(ToolCaller) error) (*mcp.CallToolParams, error) {
-	var sent *mcp.CallToolParams
-	err := invoke(toolCallerFunc(func(_ context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-		sent = params
-		return nil, errRecorded
-	}))
-	if !errors.Is(err, errRecorded) {
-		return nil, errors.Join(errors.New("holon: the client did not call its tool"), err)
-	}
-	return sent, nil
 }
 
 type cancelParams struct {

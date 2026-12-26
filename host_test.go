@@ -267,7 +267,7 @@ func TestRequestContext(t *testing.T) {
 	var retained chan context.Context
 	var overlapBarrier chan struct{}
 	var overlapArrived atomic.Int32
-	hosted := holon.MustNewApp(holon.AppConfig{Name: "com.example/app", Version: "1", Description: "App"})
+	hosted := orders("")
 	app := hosted.Server()
 	mcp.AddTool(app, &mcp.Tool{Name: "inspect"}, func(ctx context.Context, r *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, inspection, error) {
 		if r.Extra.Header.Get("X-Overlap") == "1" {
@@ -431,7 +431,7 @@ func TestRequestContext(t *testing.T) {
 }
 
 func TestClusterHostOnLoopback(t *testing.T) {
-	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/app", Version: "1", Description: "App"})
+	app := orders("")
 	for platform, want := range map[bool]int{true: http.StatusOK, false: http.StatusForbidden} {
 		server := httptest.NewServer(app.Handler(platform))
 		defer server.Close()
@@ -574,7 +574,7 @@ func TestPeerCalls(t *testing.T) {
 
 func TestPeerCallEndsWithItsRequest(t *testing.T) {
 	started, ended := make(chan struct{}, 1), make(chan struct{}, 1)
-	peer := holon.MustNewApp(holon.AppConfig{Name: "com.example/peer", Version: "1", Description: "Waits"})
+	peer := orders("")
 	peer.Fn.Read("Wait until the caller hangs up.", func(ctx context.Context, _ holon.NoInput) (string, error) {
 		started <- struct{}{}
 		<-ctx.Done()
@@ -585,22 +585,22 @@ func TestPeerCallEndsWithItsRequest(t *testing.T) {
 	defer served.Close()
 	t.Setenv("PEER_MCP_URL", served.URL+"/mcp")
 	session := open(t, "peer")
+	app := orders("")
+	origin := httptest.NewServer(app.Handler(true))
+	defer origin.Close()
 	for name, acting := range map[string]func(context.Context) context.Context{
-		"its caller": func(ctx context.Context) context.Context { return ctx },
-		"ActAs":      func(ctx context.Context) context.Context { return holon.ActAs(ctx, "alice") },
-		"AsApp":      holon.AsApp,
+		"caller": func(ctx context.Context) context.Context { return ctx },
+		"actAs":  func(ctx context.Context) context.Context { return holon.ActAs(ctx, "alice") },
+		"asApp":  holon.AsApp,
 	} {
+		app.Fn.Read("Wait for the peer.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+			_, err := session.CallTool(acting(ctx), &mcp.CallToolParams{Name: "wait"})
+			return "", err
+		}, holon.WithName(name))
 		t.Run(name, func(t *testing.T) {
-			app := holon.MustNewApp(holon.AppConfig{Name: "com.example/app", Version: "1", Description: "Calls a peer"})
-			app.Fn.Read("Wait for the peer.", func(ctx context.Context, _ holon.NoInput) (string, error) {
-				_, err := session.CallTool(acting(ctx), &mcp.CallToolParams{Name: "wait"})
-				return "", err
-			}, holon.WithName("wait"))
-			origin := httptest.NewServer(app.Handler(true))
-			defer origin.Close()
 			ctx, hangUp := context.WithCancel(t.Context())
 			defer hangUp()
-			go func() { _, _ = tryTool(ctx, origin.URL+"/mcp", nil, "wait") }()
+			go func() { _, _ = tryTool(ctx, origin.URL+"/mcp", nil, name) }()
 			receive(t, started)
 			hangUp()
 			receive(t, ended)
@@ -737,24 +737,20 @@ func TestFrontendFallback(t *testing.T) {
 		return routes[u.Path]
 	}))
 
-	const md = "text/markdown; charset=utf-8"
-	if resp, body := fetch(t, http.MethodGet, origin+"/reports/printful/", nil); resp.StatusCode != http.StatusOK || body != "<main><h1>Printful</h1></main>" {
-		t.Errorf("existing file should beat fallback: %d %q", resp.StatusCode, body)
-	}
-	if resp, body := fetch(t, http.MethodGet, origin+"/reports/acme.com/", nil); resp.StatusCode != http.StatusOK ||
-		body != "<main><h1>Live</h1></main>" ||
-		resp.Header.Get("Content-Type") != "text/html; charset=utf-8" ||
-		resp.Header.Get("X-Content-Type-Options") != "nosniff" {
-		t.Errorf("fallback file: %d %v %q", resp.StatusCode, resp.Header, body)
-	}
-	for path, header := range map[string]http.Header{
-		"/reports/handwritten/":         {"Accept": {"text/markdown"}},
-		"/reports/handwritten/index.md": nil,
-		"/guide/index.md":               nil,
+	const html, md = "text/html; charset=utf-8", "text/markdown; charset=utf-8"
+	for _, tc := range []struct {
+		path, contentType, body string
+		header                  http.Header
+	}{
+		{"/reports/printful/", html, "<main><h1>Printful</h1></main>", nil},
+		{"/reports/acme.com/", html, "<main><h1>Live</h1></main>", nil},
+		{"/reports/handwritten/", md, "# Handwritten\n", http.Header{"Accept": {"text/markdown"}}},
+		{"/reports/handwritten/index.md", md, "# Handwritten\n", nil},
+		{"/guide/index.md", md, "# Handwritten\n", nil},
 	} {
-		if resp, body := fetch(t, http.MethodGet, origin+path, header); resp.StatusCode != http.StatusOK ||
-			resp.Header.Get("Content-Type") != md || body != "# Handwritten\n" {
-			t.Errorf("handwritten twin %s (%s): %d %v %q", path, header.Get("Accept"), resp.StatusCode, resp.Header, body)
+		if resp, body := fetch(t, http.MethodGet, origin+tc.path, tc.header); resp.StatusCode != http.StatusOK ||
+			resp.Header.Get("Content-Type") != tc.contentType || resp.Header.Get("X-Content-Type-Options") != "nosniff" || body != tc.body {
+			t.Errorf("GET %s (%s): %d %v %q", tc.path, tc.header.Get("Accept"), resp.StatusCode, resp.Header, body)
 		}
 	}
 	for _, tc := range []struct {
