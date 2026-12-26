@@ -113,13 +113,9 @@ func (t *Task[Out]) ID() string { return t.id }
 func (t *Task[Out]) Result(ctx context.Context) (Out, error) {
 	for failures := 0; ; {
 		attempt := withStatus(ctx)
-		out, state, err := t.poll(attempt)
-		if state.ended() || err != nil && (ctx.Err() != nil || final(attempt, err) || failures == taskPollRetries) {
+		out, done, wait, err := t.poll(attempt)
+		if done || err != nil && (ctx.Err() != nil || final(attempt, err) || failures == taskPollRetries) {
 			return out, err
-		}
-		wait := taskPollInterval
-		if state.PollIntervalMs > 0 {
-			wait = time.Duration(state.PollIntervalMs) * time.Millisecond
 		}
 		if err != nil {
 			wait = backoff(failures)
@@ -136,8 +132,8 @@ func (t *Task[Out]) Result(ctx context.Context) (Out, error) {
 // Poll asks once whether the function has ended. If done is true, the other results are those of [Task.Result]. If it is
 // false, the function is still running, unless err says why that isn't known.
 func (t *Task[Out]) Poll(ctx context.Context) (out Out, done bool, err error) {
-	out, state, err := t.poll(ctx)
-	return out, state.ended(), err
+	out, done, _, err = t.poll(ctx)
+	return out, done, err
 }
 
 // Cancel asks the function to stop, by ending its ctx. The task has ended only once the function has returned: with
@@ -151,24 +147,32 @@ func (t *Task[Out]) Cancel(ctx context.Context) error {
 	return unknownTask(err)
 }
 
-func (t *Task[Out]) poll(ctx context.Context) (out Out, state taskState, err error) {
+func (t *Task[Out]) poll(ctx context.Context) (out Out, done bool, wait time.Duration, err error) {
 	p, _, err := peerOf(t.caller)
 	if err != nil {
-		return out, state, err
+		return out, false, 0, err
 	}
 	raw, err := p.request(ctx, "tasks/get", t.id, map[string]any{"taskId": t.id})
 	if err != nil {
-		return out, state, unknownTask(err)
+		return out, false, 0, unknownTask(err)
 	}
+	var state taskState
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return out, taskState{}, fmt.Errorf("%s: tasks/get: %w", p.name, err)
+		return out, false, 0, fmt.Errorf("%s: tasks/get: %w", p.name, err)
 	}
 	switch state.Status {
+	case "working":
+		wait = taskPollInterval
+		if state.PollIntervalMs > 0 {
+			wait = time.Duration(state.PollIntervalMs) * time.Millisecond
+		}
+		return out, false, wait, nil
 	case "completed":
 		if state.Result == nil {
-			return out, state, fmt.Errorf("%s: a completed task has no result", p.name)
+			err = fmt.Errorf("%s: a completed task has no result", p.name)
+		} else {
+			out, err = t.run(ctx, givenResult(state.Result))
 		}
-		out, err = t.run(ctx, givenResult(state.Result))
 	case "cancelled":
 		err = ErrTaskCancelled
 		if state.StatusMessage != "" {
@@ -176,13 +180,16 @@ func (t *Task[Out]) poll(ctx context.Context) (out Out, state taskState, err err
 		}
 	case "failed":
 		if state.Error == nil {
-			return out, state, fmt.Errorf("%s: a failed task has no error", p.name)
+			err = fmt.Errorf("%s: a failed task has no error", p.name)
+		} else {
+			err = taskError(state.Error)
 		}
-		err = taskError(state.Error)
 	case "input_required":
 		err = fmt.Errorf("%s: the task asks a question, which a started function cannot", p.name)
+	default:
+		return out, false, 0, refusal{fmt.Errorf("%s: unexpected task status %q", p.name, state.Status)}
 	}
-	return out, state, err
+	return out, true, 0, err
 }
 
 // taskState is a [task] as tasks/get describes it.
@@ -196,8 +203,6 @@ type taskState struct {
 	Error          *jsonrpc.Error      `json:"error"`
 }
 
-func (s taskState) ended() bool { return s.Status != "" && s.Status != "working" }
-
 // taskError gives the name that the package has for how a start or a task ended, if Holon says which it is.
 func taskError(err error) error {
 	answer, ok := errors.AsType[*jsonrpc.Error](err)
@@ -209,17 +214,20 @@ func taskError(err error) error {
 		Limit  string `json:"limit"`
 	}
 	_ = json.Unmarshal(answer.Data, &data)
+	var kind error
 	switch {
 	case answer.Code == codeResourceExhausted && data.Limit != "":
-		return fmt.Errorf("%w: %w", ErrTaskLimit, err)
+		kind = ErrTaskLimit
 	case answer.Code == jsonrpc.CodeInvalidParams && data.Reason == notATask:
-		return fmt.Errorf("%w: %w", ErrNotATask, err)
+		kind = ErrNotATask
 	case answer.Code == jsonrpc.CodeInternalError && data.Reason == "interrupted":
-		return fmt.Errorf("%w: %w", ErrTaskInterrupted, err)
+		kind = ErrTaskInterrupted
 	case answer.Code == jsonrpc.CodeInternalError && data.Reason == "timed_out":
-		return fmt.Errorf("%w: %w", ErrTaskTimedOut, err)
+		kind = ErrTaskTimedOut
+	default:
+		return err
 	}
-	return err
+	return fmt.Errorf("%w: %w", kind, err)
 }
 
 // unknownTask names the error that the [tasks extension] gives a tasks/* method for an ID it has no task for.

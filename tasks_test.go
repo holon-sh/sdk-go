@@ -196,24 +196,26 @@ func TestTaskEndings(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		start, get message
-		want       error
+		want       []error
 		not        error
 	}{
-		"interrupted":   {get: ending(-32603, object{"reason": "interrupted"}), want: holon.ErrTaskInterrupted, not: holon.ErrTaskTimedOut},
-		"timed out":     {get: ending(-32603, object{"reason": "timed_out"}), want: holon.ErrTaskTimedOut},
-		"also cut":      {get: ending(-32603, object{"reason": "timed_out"}), want: holon.ErrTaskInterrupted},
-		"large result":  {get: ending(-32025, object{"limit": "result"}), want: holon.ErrTaskLimit},
-		"own error":     {get: ending(-32602, nil), not: holon.ErrTaskGone},
-		"refused":       {get: ending(-32603, object{"reason": "refused", "status": 403}), not: holon.ErrTaskInterrupted},
-		"no error":      {get: message{Result: object{"status": "failed"}}},
-		"no result":     {get: message{Result: object{"status": "completed"}}},
-		"a question":    {get: message{Result: object{"status": "input_required"}}},
-		"too many":      {start: message{Error: &rpcError{-32025, "Too many.", object{"limit": "tasks"}}}, want: holon.ErrTaskLimit},
-		"not a task":    {start: message{Error: &rpcError{-32602, "Not a task.", object{"reason": "not_a_task"}}}, want: holon.ErrNotATask},
-		"bad arguments": {start: message{Error: &rpcError{-32602, "Bad.", nil}}, not: holon.ErrNotATask},
-		"plain result":  {start: message{Result: object{"content": []any{}, "structuredContent": object{"url": "/sf"}}}, want: holon.ErrNotATask},
+		"interrupted":    {get: ending(-32603, object{"reason": "interrupted"}), want: []error{holon.ErrTaskInterrupted}, not: holon.ErrTaskTimedOut},
+		"timed out":      {get: ending(-32603, object{"reason": "timed_out"}), want: []error{holon.ErrTaskTimedOut, holon.ErrTaskInterrupted}},
+		"large result":   {get: ending(-32025, object{"limit": "result"}), want: []error{holon.ErrTaskLimit}},
+		"own error":      {get: ending(-32602, nil), not: holon.ErrTaskGone},
+		"refused":        {get: ending(-32603, object{"reason": "refused", "status": 403}), not: holon.ErrTaskInterrupted},
+		"no error":       {get: message{Result: object{"status": "failed"}}},
+		"no result":      {get: message{Result: object{"status": "completed"}}},
+		"a question":     {get: message{Result: object{"status": "input_required"}}},
+		"unknown status": {get: message{Result: object{"status": "paused"}}},
+		"empty status":   {get: message{Result: object{"status": ""}}},
+		"too many":       {start: message{Error: &rpcError{-32025, "Too many.", object{"limit": "tasks"}}}, want: []error{holon.ErrTaskLimit}},
+		"not a task":     {start: message{Error: &rpcError{-32602, "Not a task.", object{"reason": "not_a_task"}}}, want: []error{holon.ErrNotATask}},
+		"bad arguments":  {start: message{Error: &rpcError{-32602, "Bad.", nil}}, not: holon.ErrNotATask},
+		"plain result":   {start: message{Result: object{"content": []any{}, "structuredContent": object{"url": "/sf"}}}, want: []error{holon.ErrNotATask}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			gets := 0
 			p.answer = func(w http.ResponseWriter, _ *http.Request, asked message) bool {
 				answer := tc.get
 				if asked.Method == "tools/call" {
@@ -221,6 +223,8 @@ func TestTaskEndings(t *testing.T) {
 					if answer.Result == nil && answer.Error == nil {
 						answer = message{Result: object{"resultType": "task", "taskId": "1"}}
 					}
+				} else {
+					gets++
 				}
 				answer.ID = asked.ID
 				respond(w, answer)
@@ -228,10 +232,24 @@ func TestTaskEndings(t *testing.T) {
 			}
 			started, err := export.Start(t.Context(), shopIn{"sf"})
 			if err == nil {
+				if name == "unknown status" || name == "empty status" {
+					if _, done, perr := started.Poll(t.Context()); done || perr == nil || !strings.Contains(perr.Error(), "unexpected task status") {
+						t.Errorf("poll %s: done=%v err=%v", name, done, perr)
+					}
+					gets = 0
+				}
 				_, err = started.Result(t.Context())
+				if (name == "unknown status" || name == "empty status") && gets != 1 {
+					t.Errorf("%s retried: %d gets", name, gets)
+				}
 			}
-			if err == nil || tc.want != nil && !errors.Is(err, tc.want) || tc.not != nil && errors.Is(err, tc.not) {
+			if err == nil || tc.not != nil && errors.Is(err, tc.not) {
 				t.Errorf("ended with %v", err)
+			}
+			for _, want := range tc.want {
+				if !errors.Is(err, want) {
+					t.Errorf("ended with %v, want %v", err, want)
+				}
 			}
 		})
 	}
