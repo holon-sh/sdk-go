@@ -32,8 +32,9 @@ const (
 	// markdownType is Markdown's media type with the charset that [RFC 7763 §2] requires.
 	//
 	// [RFC 7763 §2]: https://www.rfc-editor.org/rfc/rfc7763.html#section-2
-	markdownType    = "text/markdown; charset=utf-8"
-	shutdownTimeout = 5 * time.Second
+	markdownType = "text/markdown; charset=utf-8"
+	// shutdownTimeout is what Holon leaves a pod after SIGTERM, 55 of its 60 seconds, less the time to exit.
+	shutdownTimeout = 50 * time.Second
 )
 
 // Principal is the signed-in person or service that made a request.
@@ -96,6 +97,7 @@ type requestScope struct {
 // belong to a request, or if the app does not run on the platform (see [App.Handler]). The result shares memory with
 // the request, so it must not be modified.
 func Context(ctx context.Context) RequestContext {
+	verifyWrite(ctx)
 	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
 		return scope.identity
 	}
@@ -234,43 +236,30 @@ func webRoot(root fs.FS) fs.FS {
 	return root
 }
 
-type fallbackKind uint8
-
-const (
-	fallbackNone fallbackKind = iota
-	fallbackFile
-	fallbackRedirect
-)
-
 // Fallback is how a frontend answers a GET or HEAD request that matches no file on disk. The zero value answers 404.
 type Fallback struct {
-	kind   fallbackKind
-	target string
-	status int
+	target   string // A file or location. Empty answers 404.
+	redirect int    // The status to redirect with, or 0 to serve target as a file.
 }
 
 // ServeFile answers a missing request with path inside the frontend directory.
-func ServeFile(path string) Fallback {
-	if path == "" {
-		return Fallback{}
-	}
-	return Fallback{kind: fallbackFile, target: path}
-}
+func ServeFile(path string) Fallback { return Fallback{target: path} }
 
 // Redirect answers a missing request with a 302 redirect to location.
-func Redirect(location string) Fallback {
-	if location == "" {
-		return Fallback{}
-	}
-	return Fallback{kind: fallbackRedirect, target: location, status: http.StatusFound}
-}
+func Redirect(location string) Fallback { return Fallback{location, http.StatusFound} }
 
 // PermanentRedirect answers a missing request with a 301 redirect to location.
 func PermanentRedirect(location string) Fallback {
-	if location == "" {
-		return Fallback{}
+	return Fallback{location, http.StatusMovedPermanently}
+}
+
+func (f Fallback) open(root fs.FS, urlPath string) (pageFile, bool) {
+	if f.target == "" || f.redirect != 0 {
+		return pageFile{}, false
 	}
-	return Fallback{kind: fallbackRedirect, target: location, status: http.StatusMovedPermanently}
+	file, found := page(root, f.target)
+	file.index = file.index || strings.HasSuffix(urlPath, "/")
+	return file, found
 }
 
 // WithFallback resolves GET and HEAD requests that match no file in the frontend directory.
@@ -293,9 +282,9 @@ func WithFrontend(dir string, opts ...FrontendOption) Option {
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
 // the process receives SIGTERM, after which subscriptions end and other requests in flight finish.
 //
-// Those requests have 5 seconds to finish before their connections are closed. After SIGTERM, Serve returns nil if they
-// finish in time and [context.DeadlineExceeded] if they do not. When ctx ends, it returns ctx.Err() either way. It
-// returns a failure to listen or serve as it is.
+// Those requests have 50 seconds to finish. Then their ctx ends, and they have 3 more to clean up. After SIGTERM, Serve
+// returns nil if they finish in time and [context.DeadlineExceeded] if they do not. When ctx ends, it returns ctx.Err()
+// either way. It returns a failure to listen or serve as it is.
 func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	var o options
 	for _, opt := range opts {
@@ -336,13 +325,14 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	stop()
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
-	err = app.Shutdown(shutdownCtx)
+	if err = app.Shutdown(shutdownCtx); err != nil {
+		_ = app.Close() // ends the ctx of the calls that are left
+		time.Sleep(3 * time.Second)
+	}
 	return cmp.Or(ctx.Err(), err)
 }
 
 func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Handler {
-	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
-		&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		dir, file := path.Split(r.URL.Path)
 		switch {
@@ -364,7 +354,13 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 					delete(r.Header, name)
 				}
 			}
-			handler.ServeHTTP(w, r)
+			limit := int64(mcp.DefaultMaxRequestBodyBytes)
+			if app, ok := fileApps.Load(server); ok {
+				limit += (app.(*App).maxInlineBytes() + 2) / 3 * 4
+			}
+			mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
+				// On the platform, an app run from source listens on loopback behind a proxy that keeps its cluster Host.
+				&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: limit, DisableLocalhostProtection: platform}).ServeHTTP(w, r)
 		case site.files != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 			frontend(w, r, site)
 		default:
@@ -403,16 +399,11 @@ func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
 		}
 	case cfg.fallback != nil && !hiddenPath(r.URL.Path):
 		fb := cfg.fallback(*r.URL)
-		switch fb.kind {
-		case fallbackRedirect:
-			http.Redirect(w, r, fb.target, fb.status)
+		if fb.target != "" && fb.redirect != 0 {
+			http.Redirect(w, r, fb.target, fb.redirect)
 			return
-		case fallbackFile:
-			file, found = page(root, fb.target)
-			if found && strings.HasSuffix(r.URL.Path, "/") {
-				file.index = true
-			}
 		}
+		file, found = fb.open(root, r.URL.Path)
 	}
 	if !found {
 		missing(w, r, root)
@@ -503,12 +494,7 @@ func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (page
 	if !found && fallback != nil {
 		candidate := *reqURL
 		candidate.Path = base
-		if fb := fallback(candidate); fb.kind == fallbackFile {
-			source, found = page(root, fb.target)
-			if found && strings.HasSuffix(base, "/") {
-				source.index = true
-			}
-		}
+		source, found = fallback(candidate).open(root, base)
 	}
 	if found && (source.index != index || !hypertext(fileType(source.name))) {
 		source.file.Close()

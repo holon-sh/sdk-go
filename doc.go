@@ -9,6 +9,12 @@
 // unless it has [WithNonDestructive]. A function learns who called it from [Context]. Callers see an error a function
 // returns only if it is a [ToolError]; any other is redacted.
 //
+// A function with [WithTask] can be started and its result collected later, and a read with [WithNow] is an event source.
+// Every read can be watched: a watcher reads again when a write ends or the app calls [App.Changed].
+//
 // [Connect] opens a session with an MCP server the app requires, and [ActAs] and [AsApp] choose whom its calls are
-// made for. Package [github.com/holon-sh/sdk-go/holontest] calls an app's functions in tests.
+// made for. Through the clients that "holon types generate" writes, a session also starts another app's tasks
+// ([TaskFunc]), watches its reads ([Watch]) and subscribes to its events ([Subscribe]).
+//
+// Package [github.com/holon-sh/sdk-go/holontest] calls an app's functions in tests.
 package holon

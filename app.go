@@ -43,14 +43,18 @@ var (
 	reservedNames = map[string]bool{
 		"__proto__":            true,
 		"constructor":          true,
+		"events":               true,
 		"hasOwnProperty":       true,
 		"isPrototypeOf":        true,
 		"propertyIsEnumerable": true,
 		"prototype":            true,
+		"resources":            true,
+		"tasks":                true,
 		"then":                 true,
 		"toJSON":               true,
 		"toLocaleString":       true,
 		"toString":             true,
+		"tools":                true,
 		"valueOf":              true,
 	}
 )
@@ -119,7 +123,9 @@ type App struct {
 	// Fn declares the functions the app offers.
 	Fn            Fn
 	server        *mcp.Server
-	functions     sync.Map
+	functions     sync.Map // offered by function name
+	runs          sync.Map // context.CancelFunc by the ID of the task a call is for
+	changes       notices
 	frontend      frontendConfig
 	hmacKey       []byte
 	confirmWithin time.Duration
@@ -161,14 +167,15 @@ func NewApp(cfg AppConfig) (*App, error) {
 	}
 
 	serverOpts := &mcp.ServerOptions{
-		Instructions:       cfg.Instructions,
+		Instructions: cfg.Instructions,
+		Capabilities: &mcp.ServerCapabilities{
+			Resources: &mcp.ResourceCapabilities{ListChanged: true, Subscribe: true}, // Even without a page, for changesURI.
+		},
 		SubscribeHandler:   func(context.Context, *mcp.SubscribeRequest) error { return nil },
 		UnsubscribeHandler: func(context.Context, *mcp.UnsubscribeRequest) error { return nil },
 	}
 	if site.files != nil {
-		caps := &mcp.ServerCapabilities{}
-		caps.AddExtension(uiExtension, nil)
-		serverOpts.Capabilities = caps
+		serverOpts.Capabilities.AddExtension(uiExtension, nil)
 	}
 
 	srv := mcp.NewServer(&mcp.Implementation{
@@ -185,6 +192,14 @@ func NewApp(cfg AppConfig) (*App, error) {
 		frontend:      site,
 		hmacKey:       key,
 		confirmWithin: within,
+	}
+	srv.AddReceivingMiddleware(app.offerFiles, app.holonCalls)
+	if err := errors.Join(
+		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelRun),
+		mcp.AddReceivingCustomMethod(srv, "events/list", app.listEvents),
+		mcp.AddReceivingCustomMethod(srv, "events/poll", app.pollEvents),
+	); err != nil {
+		return nil, err
 	}
 
 	app.Fn = Fn{app}
@@ -219,10 +234,7 @@ func MustNewApp(cfg AppConfig) *App {
 	return app
 }
 
-var appSourceFile = func() string {
-	_, file, _, _ := runtime.Caller(0)
-	return file
-}()
+var _, appSourceFile, _, _ = runtime.Caller(0)
 
 func callerSourceFile() string {
 	var pcs [16]uintptr
@@ -366,20 +378,22 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				result, err = failure(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack())), nil
+				result, err = failure(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
 			}
 		}()
 		if len(req.Params.Arguments) == 0 {
 			req.Params.Arguments = json.RawMessage("{}")
 		}
 		if result, err = run(ctx, req); err != nil {
-			result = failure(ctx, tool, err)
+			return failure(ctx, tool, err)
 		}
 		return result, nil
 	}
 }
 
-func failure(ctx context.Context, tool string, err error) *mcp.CallToolResult {
+// failure answers a call that ended with err: the function's own refusal, a [ToolError], as a result, and anything else
+// as a protocol error, so that who watches the function or serves its events tries again.
+func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, error) {
 	shown, ok := errors.AsType[*ToolError](err)
 	switch {
 	case ok && shown.Cause != nil:
@@ -390,13 +404,13 @@ func failure(ctx context.Context, tool string, err error) *mcp.CallToolResult {
 	default:
 		ref := uuid.New()
 		slog.ErrorContext(ctx, tool+" failed", "reference", ref, "cause", fmt.Sprintf("%.4096v", err))
-		shown = &ToolError{Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref)}
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref)}
 	}
 	return &mcp.CallToolResult{
 		IsError:           true,
 		Content:           []mcp.Content{&mcp.TextContent{Text: shown.Message}},
 		StructuredContent: shown.Data,
-	}
+	}, nil
 }
 
 func (a *App) confirmSeal(ctx context.Context, until int64, tool string, question Question, args json.RawMessage) (string, error) {
@@ -454,6 +468,10 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Qu
 			}
 			return nil, ctx.Err()
 		}
+	}
+	declared := req.ClientCapabilities()
+	if declared == nil || declared.Elicitation == nil || declared.Elicitation.Form == nil && declared.Elicitation.URL != nil {
+		return nil, &ToolError{Message: tool + " asks its caller to confirm first, which this client cannot do."}
 	}
 	return &mcp.CallToolResult{
 		InputRequests: mcp.InputRequestMap{
