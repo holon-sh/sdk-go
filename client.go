@@ -322,7 +322,8 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			break
 		}
 		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
-			return refuse(r, "the active request's caller context has expired; pass holon.ActAs or holon.AsApp")
+			_, err := refuse(r, "the caller's context has expired")
+			return nil, &ToolError{Message: "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with holon.ActAs or holon.AsApp.", Cause: err}
 		}
 		r.Header.Set(runtimecontract.ContextHeader, scope.token)
 	}
