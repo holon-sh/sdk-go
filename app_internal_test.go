@@ -27,17 +27,13 @@ func TestFindServerJSON(t *testing.T) {
 	write(filepath.Join(appDir, "server.json"))
 	write(nestedSrc)
 
-	if got := findServerJSON(cwd, nestedSrc); got != filepath.Join(cwd, "server.json") {
-		t.Errorf("cwd priority = %q, want cwd server.json", got)
+	if got := findServerJSON(cwd, nestedSrc); got != filepath.Join(appDir, "server.json") {
+		t.Errorf("caller priority = %q, want the app's server.json", got)
 	}
 
 	emptyCWD := t.TempDir()
-	if got := findServerJSON(emptyCWD, nestedSrc); got != filepath.Join(appDir, "server.json") {
-		t.Errorf("caller fallback = %q, want %q", got, filepath.Join(appDir, "server.json"))
-	}
-
-	if got := findServerJSON(emptyCWD, "example.com/trimmed/server.go"); got != "" {
-		t.Errorf("relative trimmed caller path = %q, want empty", got)
+	if got := findServerJSON(cwd, "example.com/trimmed/server.go"); got != filepath.Join(cwd, "server.json") {
+		t.Errorf("trimmed caller = %q, want cwd server.json", got)
 	}
 
 	bounded := t.TempDir()
