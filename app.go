@@ -374,27 +374,23 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				result, err = failure(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack())), nil
+				result, err = failure(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
 			}
 		}()
 		if len(req.Params.Arguments) == 0 {
 			req.Params.Arguments = json.RawMessage("{}")
 		}
 		if result, err = run(ctx, req); err != nil {
-			result = failure(ctx, tool, err)
+			return failure(ctx, tool, err)
 		}
 		return result, nil
 	}
 }
 
-// failure is the result of a call that ended with err. One that is not the function's own refusal, a [ToolError], is
-// marked, so that who watches the function or serves its events tries again.
-func failure(ctx context.Context, tool string, err error) *mcp.CallToolResult {
+// failure answers a call that ended with err: the function's own refusal, a [ToolError], as a result, and anything else
+// as a protocol error, so that who watches the function or serves its events tries again.
+func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, error) {
 	shown, ok := errors.AsType[*ToolError](err)
-	var meta mcp.Meta
-	if !ok {
-		meta = mcp.Meta{failedKey: true}
-	}
 	switch {
 	case ok && shown.Cause != nil:
 		slog.WarnContext(ctx, tool+" refused", "message", shown.Message, "cause", fmt.Sprintf("%.4096v", shown.Cause))
@@ -404,14 +400,13 @@ func failure(ctx context.Context, tool string, err error) *mcp.CallToolResult {
 	default:
 		ref := uuid.New()
 		slog.ErrorContext(ctx, tool+" failed", "reference", ref, "cause", fmt.Sprintf("%.4096v", err))
-		shown = &ToolError{Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref)}
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref)}
 	}
 	return &mcp.CallToolResult{
-		Meta:              meta,
 		IsError:           true,
 		Content:           []mcp.Content{&mcp.TextContent{Text: shown.Message}},
 		StructuredContent: shown.Data,
-	}
+	}, nil
 }
 
 func (a *App) confirmSeal(ctx context.Context, until int64, tool string, question Question, args json.RawMessage) (string, error) {

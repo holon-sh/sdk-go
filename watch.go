@@ -18,9 +18,6 @@ const (
 	changesURI     = "holon://changes"
 	changeInterval = 250 * time.Millisecond
 
-	// failedKey marks a result with isError whose function failed, rather than refused the call.
-	failedKey = "sh.holon/failed"
-
 	// rereadInterval bounds how long a watch can be behind when no notice reaches it.
 	rereadInterval = time.Minute
 )
@@ -103,7 +100,7 @@ func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(contex
 			case ctx.Err() != nil:
 				yield(*new(Out), ctx.Err())
 				return
-			case read.failed() || read.result == nil && !final(attempt, err):
+			case read.result == nil && !final(attempt, err):
 				failures++
 			default:
 				yield(*new(Out), err)
@@ -123,14 +120,6 @@ func (a *answer) CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp
 	result, err := a.caller.CallTool(ctx, params)
 	a.result = result
 	return result, err
-}
-
-func (a *answer) failed() bool {
-	if a.result == nil || !a.result.IsError {
-		return false
-	}
-	failed, _ := a.result.Meta[failedKey].(bool)
-	return failed
 }
 
 // listen sends to changed when it is time to read again, until ctx ends: when it first listens to the app, or can't, and
