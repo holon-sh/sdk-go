@@ -373,7 +373,7 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
 	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, _ int64, id string) error {
 		defer a.Changed(ctx)
-		_, err := function.task.cancel(context.WithValue(ctx, runningKey{}, running{function.name + "'s cancel", function.effect}), id)
+		_, err := function.task.cancel(context.WithValue(ctx, runningKey{}, running{function.name + "'s cancel", effectDestructive}), id)
 		return err
 	})
 }

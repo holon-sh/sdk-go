@@ -91,8 +91,8 @@ func newReports() *reports {
 		}
 		return nil, nil
 	}
-	cancel := func(_ holon.WriteContext, id string) error {
-		r.exports.Store(id, &state{Status: holon.TaskCancelled})
+	cancel := func(ctx holon.WriteContext, id string) error {
+		r.exports.Store(id, &state{Status: holon.TaskCancelled, Message: holon.Context(ctx).Principal.Subject})
 		return nil
 	}
 	r.export = r.Fn.Write("Export a store's orders.", start, holon.WithName("export"), holon.WithTask(get, cancel))
