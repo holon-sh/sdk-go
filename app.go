@@ -86,9 +86,9 @@ func (e *ToolError) Error() string { return e.Message }
 func (e *ToolError) Unwrap() error { return e.Cause }
 
 // AppConfig configures an app made by [NewApp]. Omitted Name, Version, Description, Title, and WebsiteURL are filled
-// from server.json: the one in the working directory, or else the nearest one in or above the directory of the source
-// file that calls NewApp, within its module. An app built with -trimpath, or run without its source, finds only the
-// first.
+// from server.json: the nearest one in or above the directory of the source file that calls NewApp, within its module,
+// or else the one in the working directory. An app built with -trimpath, or run without its source, finds only the
+// second.
 type AppConfig struct {
 	// Name identifies the app in the form namespace/name, such as com.example/orders, in at most 200 bytes.
 	Name string
@@ -266,20 +266,20 @@ func hasModuleBoundary(dir string) bool {
 }
 
 func findServerJSON(cwd, callerFile string) string {
+	if filepath.IsAbs(callerFile) && isRegularFile(callerFile) {
+		for dir := filepath.Dir(callerFile); ; dir = filepath.Dir(dir) {
+			if candidate := filepath.Join(dir, "server.json"); isRegularFile(candidate) {
+				return candidate
+			}
+			if hasModuleBoundary(dir) || filepath.Dir(dir) == dir {
+				break
+			}
+		}
+	}
 	if candidate := filepath.Join(cwd, "server.json"); isRegularFile(candidate) {
 		return candidate
 	}
-	if callerFile == "" || !filepath.IsAbs(callerFile) || !isRegularFile(callerFile) {
-		return ""
-	}
-	for dir := filepath.Dir(callerFile); ; dir = filepath.Dir(dir) {
-		if candidate := filepath.Join(dir, "server.json"); isRegularFile(candidate) {
-			return candidate
-		}
-		if hasModuleBoundary(dir) || filepath.Dir(dir) == dir {
-			return ""
-		}
-	}
+	return ""
 }
 
 func applyServerDefaults(cfg *AppConfig) error {
