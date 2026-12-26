@@ -240,6 +240,49 @@ func TestReceivedFileNames(t *testing.T) {
 	}
 }
 
+func TestPointerFileInputs(t *testing.T) {
+	type maybeFile struct {
+		Report *files.File   `json:"report" accept:"application/pdf" maxSize:"4"`
+		Photos []*files.File `json:"photos,omitempty" accept:"image/*" maxSize:"4" maxItems:"2"`
+	}
+	app := orders("")
+	check := app.Fn.Read("Check.", func(ctx context.Context, in maybeFile) (string, error) {
+		var parts []string
+		for _, f := range append([]*files.File{in.Report}, in.Photos...) {
+			if f == nil {
+				parts = append(parts, "nil")
+				continue
+			}
+			body, err := contents(ctx, *f)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, body)
+		}
+		return strings.Join(parts, ","), nil
+	}, holon.WithName("check"))
+	client := holontest.New(t, app)
+	if got, err := holontest.Call(t.Context(), client, check, maybeFile{}); err != nil || got != "nil" {
+		t.Errorf("typed nil pointer = %q, %v", got, err)
+	}
+	session := connect(t, client)
+	pdf, photo := []byte("%PDF"), sent("p", "a.png", "image/png", 4, []byte("PNG!"))
+	for _, tc := range []struct {
+		args   map[string]any
+		isErr  bool
+		expect string
+	}{
+		{map[string]any{"report": nil}, false, "nil"},
+		{map[string]any{"report": sent("r", "q3.pdf", "application/pdf", 4, pdf), "photos": []any{nil, photo}}, false, "%PDF,nil,PNG!"},
+		{map[string]any{"report": sent("r", "q3.txt", "text/plain", 4, pdf)}, true, "/report"},
+	} {
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "check", Arguments: tc.args})
+		if err != nil || res.IsError != tc.isErr || !strings.Contains(text(res), tc.expect) {
+			t.Errorf("args %v = isError:%t text:%q err:%v", tc.args, res.IsError, text(res), err)
+		}
+	}
+}
+
 func TestReturnedFile(t *testing.T) {
 	var closed atomic.Bool
 	app := orders("")

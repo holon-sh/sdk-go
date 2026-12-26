@@ -147,6 +147,9 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutp
 		description := schema.Description
 		*schema = fileSchema()
 		schema.Description = description
+		if pointer {
+			schema.Type, schema.Types = "", []string{"null", "object"}
+		}
 		return nil
 	case reflect.PointerTo(rt).Implements(reflect.TypeFor[json.Marshaler]()), rt == reflect.TypeFor[json.Number]():
 		return fmt.Errorf("holon: %s: %v writes its own JSON, which its schema can't describe; use a plain type or json.RawMessage", where, rt)
