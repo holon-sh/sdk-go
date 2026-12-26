@@ -41,6 +41,17 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
+// open opens a session with a dependency until the test ends.
+func open(t *testing.T, name string, opts ...holon.ConnectOption) *mcp.ClientSession {
+	t.Helper()
+	session, err := holon.Connect(t.Context(), name, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { session.Close() })
+	return session
+}
+
 func sameJSON(got, want string) bool {
 	var a, b any
 	return json.Unmarshal([]byte(got), &a) == nil && json.Unmarshal([]byte(want), &b) == nil && reflect.DeepEqual(a, b)
@@ -234,11 +245,7 @@ type inspection struct {
 func TestRequestContext(t *testing.T) {
 	startPeer(t)
 	t.Setenv("PEER_MCP_TOKEN", "peer-secret")
-	shared, err := holon.Connect(t.Context(), "peer")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer shared.Close()
+	shared := open(t, "peer")
 
 	var retained chan context.Context
 	var overlapBarrier chan struct{}
@@ -447,10 +454,10 @@ func TestPeerCalls(t *testing.T) {
 			t.Errorf("AsApp outside a request with token %q: %+v, %v", tc.secret, got, err)
 		}
 	}
-	if _, err := holon.Connect(t.Context(), "missing"); !errors.Is(err, holon.ErrNotBound) {
+	if _, err := readFrom(t.Context(), open(t, "missing")); !errors.Is(err, holon.ErrNotBound) {
 		t.Errorf("unbound dependency: %v", err)
 	}
-	session, err := holon.Connect(t.Context(), "peer", holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
+	session := open(t, "peer", holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
 		return roundTrip(func(r *http.Request) (*http.Response, error) {
 			var closed atomic.Bool
 			r = r.Clone(r.Context())
@@ -462,14 +469,10 @@ func TestPeerCalls(t *testing.T) {
 			return response, err
 		})
 	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
 	if got, err := readFrom(holon.ActAs(t.Context(), "   "), session); err == nil {
 		t.Errorf("blank subject: %+v", got)
 	}
-	_, err = session.Discover(t.Context(), nil)
+	_, err := session.Discover(t.Context(), nil)
 	if refused, ok := errors.AsType[*jsonrpc.Error](err); !ok || refused.Code != 1001 {
 		t.Errorf("discovery the caller asks for: %v", err)
 	}
@@ -485,13 +488,9 @@ func TestPeerCalls(t *testing.T) {
 		}
 		return nil, map[string]any{"answered": len(req.Params.InputResponses)}, nil
 	})
-	eliciting, err := holon.Connect(t.Context(), "peer", holon.WithElicitation(func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+	eliciting := open(t, "peer", holon.WithElicitation(func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"size": "M"}}, nil
 	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer eliciting.Close()
 	res, err := eliciting.CallTool(t.Context(), &mcp.CallToolParams{Name: "ask", Arguments: map[string]any{}})
 	if err != nil || res.NeedsInput() {
 		t.Errorf("elicitation handler did not complete: %+v, %v", res, err)
@@ -513,11 +512,7 @@ func TestPeerCalls(t *testing.T) {
 			return response, err
 		})
 	})
-	moving, err := holon.Connect(t.Context(), "moved", watch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer moving.Close()
+	moving := open(t, "moved", watch)
 	if _, err := moving.ListTools(t.Context(), nil); err == nil || followed.Load() || seen.Load() != http.StatusTemporaryRedirect {
 		t.Errorf("redirect followed or unseen: %v, saw %d", err, seen.Load())
 	}
@@ -530,11 +525,7 @@ func TestPeerCalls(t *testing.T) {
 			Contents: []*mcp.ResourceContents{{URI: r.Params.URI, Text: r.Extra.Header.Get("X-Holon-Subject") + "#" + strconv.Itoa(int(hit))}},
 		}, nil
 	})
-	shared, err := holon.Connect(t.Context(), "peer")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer shared.Close()
+	shared := open(t, "peer")
 	r1, err := shared.ReadResource(holon.ActAs(t.Context(), "alice"), &mcp.ReadResourceParams{URI: "secret://item"})
 	if err != nil || r1.Contents[0].Text != "alice#1" {
 		t.Errorf("first private read: %+v, %v", r1, err)
@@ -593,11 +584,7 @@ func TestPeerCallEndsWithItsRequest(t *testing.T) {
 	served := httptest.NewServer(peer.Handler(true))
 	defer served.Close()
 	t.Setenv("PEER_MCP_URL", served.URL+"/mcp")
-	session, err := holon.Connect(t.Context(), "peer")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	session := open(t, "peer")
 	for name, acting := range map[string]func(context.Context) context.Context{
 		"its caller": func(ctx context.Context) context.Context { return ctx },
 		"ActAs":      func(ctx context.Context) context.Context { return holon.ActAs(ctx, "alice") },

@@ -275,12 +275,8 @@ func TestTasksNeedHolon(t *testing.T) {
 	served := httptest.NewServer(newReports().Handler(true))
 	defer served.Close()
 	t.Setenv("SHOP_MCP_URL", served.URL+"/mcp")
-	session, err := holon.Connect(t.Context(), "shop")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	_, err = holon.NewTaskFunc(session, call[shopIn, exported]("export")).Start(t.Context(), shopIn{"sf"})
+	session := open(t, "shop")
+	_, err := holon.NewTaskFunc(session, call[shopIn, exported]("export")).Start(t.Context(), shopIn{"sf"})
 	if !errors.Is(err, holon.ErrNotATask) || !strings.Contains(err.Error(), "HOLON_APPS_URL is not set") {
 		t.Errorf("start at the app itself: %v", err)
 	}

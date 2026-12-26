@@ -232,7 +232,7 @@ func countOpenOrders(ctx context.Context) error {
 }
 ```
 
-`shop` runs both in the background from when it starts, as itself and for no person: `go func() { log.Fatal(reserveNewOrders(holon.AsApp(ctx))) }()`.
+`shop` runs both in the background from when it starts, as itself and for no person: `go func() { log.Print(reserveNewOrders(holon.AsApp(ctx))) }()`. Don't exit there: `holon types generate` starts `shop` without its environment, where each call to `reports` returns `holon.ErrNotBound`.
 
 Tasks and events need Holon in front of the app: under a plain local run, a start returns `holon.ErrNotATask`.
 

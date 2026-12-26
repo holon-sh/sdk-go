@@ -83,12 +83,7 @@ func connectApp(t *testing.T, app *holon.App, opts ...holon.ConnectOption) *mcp.
 	t.Helper()
 	origin, _ := serve(t.Context(), t, app.Server())
 	t.Setenv("REPORTS_MCP_URL", origin+"/mcp")
-	session, err := holon.Connect(t.Context(), "reports", opts...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { session.Close() })
-	return session
+	return open(t, "reports", opts...)
 }
 
 var undeclared = mcp.Meta{mcp.MetaKeyClientCapabilities: map[string]any{}}
