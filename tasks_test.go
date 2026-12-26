@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -67,7 +69,7 @@ type reports struct {
 func newReports() *reports {
 	r := &reports{
 		holon.MustNewApp(holon.AppConfig{Name: "com.example/shop", Version: "1", Description: "Exports orders"}),
-		make(chan string, 1), make(chan error, 1), make(chan error, 1),
+		make(chan string, 4), make(chan error, 4), make(chan error, 4),
 	}
 	run := func(ctx context.Context, in shopIn) (exported, error) {
 		who := "nobody"
@@ -318,5 +320,45 @@ func TestCallsForHolon(t *testing.T) {
 	}
 	if len(app.started) != 0 {
 		t.Error("a refused call ran")
+	}
+
+	// Raw tasks/cancel calls cancel all concurrent runs sharing a sh.holon/run ID.
+	srv := httptest.NewServer(app.Handler(true))
+	defer srv.Close()
+	cancelReq := func(rawParams string) string {
+		t.Helper()
+		body := `{"jsonrpc":"2.0","id":1,"method":"tasks/cancel"`
+		if rawParams != "" {
+			body += `,"params":` + rawParams
+		}
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/mcp", strings.NewReader(body+"}"))
+		req.Header = http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		got, _ := io.ReadAll(resp.Body)
+		return string(got)
+	}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			_, _ = session.CallTool(t.Context(), &mcp.CallToolParams{Meta: mcp.Meta{"sh.holon/run": "dup"}, Name: "export", Arguments: shopIn{"sf"}})
+		})
+	}
+	receive(t, app.started)
+	receive(t, app.started)
+	app.finish <- nil // first call finishes; second must still be cancellable
+	time.Sleep(20 * time.Millisecond)
+	if got := cancelReq(`{"taskId":"dup"}`); !strings.Contains(got, `"resultType":"complete"`) {
+		t.Fatalf("cancel remaining duplicate run: %s", got)
+	}
+	if err := receive(t, app.stopped); !errors.Is(err, context.Canceled) {
+		t.Errorf("second duplicate run stopped with %v", err)
+	}
+	wg.Wait()
+	if got := cancelReq(`{"taskId":"dup"}`); !strings.Contains(got, "Task not found") {
+		t.Errorf("cancel after both exited: %s", got)
 	}
 }

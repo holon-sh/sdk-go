@@ -124,7 +124,7 @@ type App struct {
 	Fn            Fn
 	server        *mcp.Server
 	functions     sync.Map // offered by function name
-	runs          sync.Map // context.CancelFunc by the ID of the task a call is for
+	runs          taskRuns
 	changes       notices
 	frontend      frontendConfig
 	hmacKey       []byte

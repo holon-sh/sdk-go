@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -275,9 +277,7 @@ func (a *App) holonCalls(next mcp.MethodHandler) mcp.MethodHandler {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithCancel(ctx)
 			defer cancel()
-			if _, taken := a.runs.LoadOrStore(id, cancel); !taken {
-				defer a.runs.Delete(id)
-			}
+			defer a.runs.add(id, cancel)()
 		}
 		return next(ctx, method, req)
 	}
@@ -300,10 +300,42 @@ type cancelResult struct {
 //
 // [tasks/cancel]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
 func (a *App) cancelRun(_ context.Context, _ *mcp.ServerSession, params *cancelParams) (*cancelResult, error) {
-	cancel, running := a.runs.Load(params.TaskID)
-	if !running {
+	if !a.runs.cancel(params.TaskID) {
 		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "Task not found"}
 	}
-	cancel.(context.CancelFunc)()
 	return &cancelResult{ResultType: "complete"}, nil
+}
+
+type taskRuns struct {
+	mu   sync.Mutex
+	byID map[string][]*context.CancelFunc
+}
+
+func (r *taskRuns) add(id string, cancel context.CancelFunc) func() {
+	entry := new(cancel)
+	r.mu.Lock()
+	if r.byID == nil {
+		r.byID = map[string][]*context.CancelFunc{}
+	}
+	r.byID[id] = append(r.byID[id], entry)
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if rest := slices.DeleteFunc(r.byID[id], func(e *context.CancelFunc) bool { return e == entry }); len(rest) == 0 {
+			delete(r.byID, id)
+		} else {
+			r.byID[id] = rest
+		}
+	}
+}
+
+func (r *taskRuns) cancel(id string) bool {
+	r.mu.Lock()
+	active := slices.Clone(r.byID[id])
+	r.mu.Unlock()
+	for _, stop := range active {
+		(*stop)()
+	}
+	return len(active) > 0
 }
