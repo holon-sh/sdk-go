@@ -35,6 +35,8 @@ const (
 	markdownType = "text/markdown; charset=utf-8"
 	// shutdownTimeout is what Holon leaves a pod after SIGTERM, 55 of its 60 seconds, less the time to exit.
 	shutdownTimeout = 50 * time.Second
+	// cleanupTimeout is how long the functions of the calls that are cut then have to clean up.
+	cleanupTimeout = 3 * time.Second
 )
 
 // Principal is the signed-in person or service that made a request.
@@ -282,8 +284,9 @@ func WithFrontend(dir string, opts ...FrontendOption) Option {
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
 // the process receives SIGTERM, after which subscriptions end and other requests in flight finish.
 //
-// Those requests have 50 seconds to finish before their connections are closed. After SIGTERM, Serve returns nil if they
-// finish in time and [context.DeadlineExceeded] if they do not. When ctx ends, it returns ctx.Err() either way. It
+// Those requests have 50 seconds to finish. Their connections are then closed, which ends their ctx, and their functions
+// have 3 seconds to clean up. After SIGTERM, Serve returns nil if they finish in time and [context.DeadlineExceeded] if
+// they do not. When ctx ends, it returns ctx.Err() either way. It
 // returns a failure to listen or serve as it is.
 func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	var o options
@@ -325,7 +328,10 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	stop()
 	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
-	err = app.Shutdown(shutdownCtx)
+	if err = app.Shutdown(shutdownCtx); err != nil {
+		_ = app.Close() // ends the ctx of the calls that are left, whose functions may still clean up
+		time.Sleep(cleanupTimeout)
+	}
 	return cmp.Or(ctx.Err(), err)
 }
 

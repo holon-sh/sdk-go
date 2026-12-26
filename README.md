@@ -73,6 +73,65 @@ hub.HubSearch(ctx, huggingface.HubRepoSearchInput{Query: &query})
 
 Sessions can be shared across requests. Calls carry the requester's identity from `ctx` (valid for up to 5 minutes per request), or override it per call with `holon.ActAs(ctx, subject)` or `holon.AsApp(ctx)`. Pass `holon.WithActor(app)` only when calling on behalf of another app whose `mayAct` lists this app. MCP resource subscriptions (`session.Subscribe`) are not supported on shared sessions.
 
+A call that fails returns the `*Error` of that server's package, whose `Result` is the server's whole answer:
+
+```go
+if failed, ok := errors.AsType[*huggingface.Error](err); ok {
+	log.Print(huggingface.Text(failed.Result))
+}
+```
+
+It is not a `*holon.ToolError`, which is what a function of your own returns to refuse a call, so returning `err` as it is does not show your caller what the other server said.
+
+### From a script
+
+Holon tells an app where the servers it requires are. A program that you run yourself reads the address of each from an environment variable, `<NAME>_MCP_URL`:
+
+```sh
+REPORTS_MCP_URL=https://holon.example.com/mcp/reports go run ./cmd/export
+```
+
+## Functions
+
+An app's functions are MCP tools, described by their types and a sentence each. `openOrders` and `cancel` are the app's own database code:
+
+```go
+type Order struct {
+	ID   string `json:"id"`
+	Item string `json:"item"`
+}
+
+type OrderID struct {
+	ID string `json:"id"`
+}
+
+func listOrders(ctx context.Context, _ holon.NoInput) ([]Order, error) {
+	return openOrders(ctx)
+}
+
+func confirmCancel(_ context.Context, in OrderID) (holon.Question, error) {
+	return holon.Ask("Cancel order " + in.ID + "?"), nil
+}
+
+// cancelOrder runs once the caller accepts.
+func cancelOrder(ctx holon.WriteContext, in OrderID) (holon.NoOutput, error) {
+	return holon.NoOutput{}, cancel(ctx, in.ID)
+}
+
+func main() {
+	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/shop", Version: "0.1.0", Description: "A shop's orders"})
+	app.Fn.Read("List the open orders.", listOrders)
+	app.Fn.WriteConfirmed("Cancel an order.", cancelOrder, confirmCancel)
+	if err := app.Serve(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+A function returns any value that has a JSON schema, a `files.File` or `holon.NoOutput`. Over MCP a value that is not an object is the member `result`, so a generated client returns `ListOrdersOutput{Result: ...}`.
+
+The question gets the function's input, and the zero `Question` asks nothing. `holon.Ask("Cancel every order?").Typed("cancel")` is accepted by typing that text. Another app answers the question with `holon.Connect(ctx, "shop", holon.WithElicitation(...))`, and gets a `*shop.Error` when it does not.
+
 ## Tasks, watching and events
 
 A function is an ordinary function that returns its value. Two options say more about it. Here an app `reports` has one function of each kind; `allOrders`, `upload`, `ordersAfter`, `newestOrderID` and `countOpen` are its own database and storage code:
@@ -181,6 +240,10 @@ func getExport(ctx context.Context, in ExportID) (ExportState, error) {
 `Cancel` on the same task ends the `ctx` of `exportOrders`. The ID works for whoever started the task, through the same app.
 
 Holon runs a task once at most and keeps it in memory. A task ends with the function's own answer or with one of `holon.ErrTaskCancelled`, `ErrTaskInterrupted` (a crash or a deploy cut it, so what it did is unknown), `ErrTaskTimedOut`, `ErrTaskLimit` and `ErrTaskGone`. Work that has to survive a crash belongs in a job queue of the app.
+
+A deploy gives the calls that are running, tasks included, 50 seconds to finish. The `ctx` of those that are left then ends, and their functions have 3 seconds to clean up, with `context.WithoutCancel(ctx)` for what still needs one.
+
+A start is refused only when Holon has no memory left for another task. Then nothing ran, so start it again later. Holon keeps a task's result for up to an hour, and drops the oldest ones sooner if it runs out of memory. A result may be 1 MiB as MCP sends it, which is about 500 KiB of data, because a value is sent twice, as text and as data. For more, return a link.
 
 ### Subscribing to events
 

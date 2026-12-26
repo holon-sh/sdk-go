@@ -337,7 +337,7 @@ func offer[In, Out any](
 	if inline > 0 {
 		fileApps.Store(app.server, app)
 	}
-	hints := &mcp.ToolAnnotations{ReadOnlyHint: does == effectRead, IdempotentHint: cfg.idempotent}
+	hints := &mcp.ToolAnnotations{ReadOnlyHint: does == effectRead, IdempotentHint: cfg.idempotent || does == effectRead}
 	if does != effectRead {
 		hints.DestructiveHint = new(does == effectDestructive)
 	}
@@ -445,10 +445,7 @@ func packSuccess[Out any](out Out, outputKind string, validateOut func(json.RawM
 		text       string
 		structured any
 	)
-	switch outputKind {
-	case "text":
-		text = any(out).(string)
-	case "object", "value":
+	if outputKind != "void" {
 		// Output schemas declare maps as objects and non-pointer slices as arrays (or strings for []byte), so nil values are written as {}, [] or "" rather than null.
 		encoded, err := jsonv2.Marshal(out, json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
 		if err != nil {
@@ -462,6 +459,11 @@ func packSuccess[Out any](out Out, outputKind string, validateOut func(json.RawM
 		}
 		if err := validateOut(structured.(json.RawMessage)); err != nil {
 			return nil, fmt.Errorf("output validation error: %w", err)
+		}
+		if encoded[0] == '"' {
+			if err := json.Unmarshal(encoded, &text); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if contentFn != nil {

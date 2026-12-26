@@ -124,27 +124,18 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 	defer cancel()
 	sent, err := p.open(ctx, p.holon, method, name, params)
 	if err != nil {
-		return nil, p.explain(err)
+		return nil, err
 	}
 	defer sent.Close()
 	for {
 		notice, result, err := sent.next(ctx)
 		if err != nil {
-			return nil, p.explain(fmt.Errorf("%s: %s: %w", p.name, method, err))
+			return nil, fmt.Errorf("%s: %s: %w", p.name, method, err)
 		}
 		if notice == nil {
 			return result, nil
 		}
 	}
-}
-
-// explain says why an app that was asked itself, for want of Holon's endpoint, has no such task or method.
-func (p *peer) explain(err error) error {
-	if answer, ok := errors.AsType[*jsonrpc.Error](err); ok && p.holon == p.endpoint &&
-		(answer.Code == jsonrpc.CodeMethodNotFound || strings.Contains(string(answer.Data), `"`+notATask+`"`)) {
-		return fmt.Errorf("%w (Holon keeps an app's tasks and serves its events, and %s is not set)", err, appsURLEnv)
-	}
-	return err
 }
 
 // start sends a call that has to be answered with a task. It returns the task's ID, or else the result that the call

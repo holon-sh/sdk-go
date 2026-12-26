@@ -189,8 +189,6 @@ func decodeOutput[Out any](res *mcp.CallToolResult) (Out, error) {
 	switch rt {
 	case reflect.TypeFor[holon.NoOutput]():
 		return out, nil
-	case reflect.TypeFor[string]():
-		return any(extractText(res)).(Out), nil
 	case reflect.TypeFor[files.File]():
 		returned := files.Downloads(res)
 		if len(returned) != 1 {
