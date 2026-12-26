@@ -281,7 +281,7 @@ func TestTasksNeedHolon(t *testing.T) {
 	}
 	defer session.Close()
 	_, err = holon.NewTaskFunc(session, call[shopIn, exported]("export")).Start(t.Context(), shopIn{"sf"})
-	if !errors.Is(err, holon.ErrNotATask) || !strings.Contains(err.Error(), "HOLON_APPS_URL is not set") {
+	if !errors.Is(err, holon.ErrNotATask) || !strings.Contains(err.Error(), "only Holon keeps tasks") {
 		t.Errorf("start at the app itself: %v", err)
 	}
 	other := connect(t, holontest.New(t, newReports().App))

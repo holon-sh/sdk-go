@@ -71,8 +71,6 @@ func outputSchema[Out any](toolName string) (string, any, func(json.RawMessage) 
 	switch reflect.TypeFor[Out]() {
 	case reflect.TypeFor[NoOutput]():
 		return "void", nil, nil, nil
-	case reflect.TypeFor[string]():
-		return "text", nil, nil, nil
 	case reflect.TypeFor[file.File]():
 		return "file", nil, nil, nil
 	}
