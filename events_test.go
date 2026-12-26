@@ -171,16 +171,16 @@ func TestSubscriptionStreams(t *testing.T) {
 func TestEvents(t *testing.T) {
 	app := newShop()
 	_, p := behindHolon(t, app.App)
-	ask := func(method string, params object) message {
+	ask := func(method, name string, params object) message {
 		params["_meta"] = object{"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": object{}}
-		header := http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}, "Mcp-Protocol-Version": {"2026-07-28"}}
+		header := http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}, "Mcp-Protocol-Version": {"2026-07-28"}, "Mcp-Name": {name}}
 		return p.forward(t.Context(), header, message{ID: 1, Method: method, Params: params})
 	}
-	extensions := ask("server/discover", object{}).Result["capabilities"].(object)["extensions"]
+	extensions := ask("server/discover", "", object{}).Result["capabilities"].(object)["extensions"]
 	if want := (object{"io.modelcontextprotocol/events": object{}}); !reflect.DeepEqual(extensions, want) {
 		t.Errorf("extensions = %v, want %v", extensions, want)
 	}
-	listed, _ := json.Marshal(ask("events/list", object{}).Result["events"])
+	listed, _ := json.Marshal(ask("events/list", "", object{}).Result["events"])
 	if want := `[{"name": "placed", "description": "Orders placed in a store, oldest first.", "delivery": ["poll"],
 		"inputSchema": {"type": "object", "properties": {"store": {"type": "string"}}, "additionalProperties": false},
 		"payloadSchema": {"type": "object", "properties": {"id": {"type": "integer", "minimum": -9223372036854776000, "maximum": 9223372036854776000}}, "required": ["id"], "additionalProperties": false}}]`; !sameJSON(string(listed), want) {
@@ -192,8 +192,11 @@ func TestEvents(t *testing.T) {
 			t.Errorf("%s without params: %+v", method, answer)
 		}
 	}
+	if answer := ask("events/poll", "quiet", object{"name": "placed"}); answer.Error == nil || answer.Error.Code != -32020 {
+		t.Errorf("poll with a header that names another function: %+v", answer)
+	}
 	poll := func(params object) string {
-		answer := ask("events/poll", params)
+		answer := ask("events/poll", params["name"].(string), params)
 		if answer.Error != nil {
 			return fmt.Sprint(answer.Error.Code)
 		}

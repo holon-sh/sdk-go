@@ -179,6 +179,15 @@ type (
 	statusKey  struct{}
 )
 
+func nameIn(header http.Header) string {
+	name := header.Get("Mcp-Name")
+	if encoded, ok := strings.CutPrefix(name, "=?base64?"); ok {
+		decoded, _ := base64.StdEncoding.DecodeString(strings.TrimSuffix(encoded, "?="))
+		return string(decoded)
+	}
+	return name
+}
+
 // recording adds any [Mcp-Name] header and keeps the HTTP status of an answer for [final].
 type recording struct{ next http.RoundTripper }
 
