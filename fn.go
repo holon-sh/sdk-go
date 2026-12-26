@@ -99,6 +99,7 @@ func (f Fn) WriteConfirmed[In, Out any](
 // offered is what an app keeps of a function it offers.
 type offered struct {
 	inline int64        // the most bytes of files a call can hold
+	files  bool         // whether it takes any file
 	source *eventSource // set if it has WithNow
 }
 
@@ -315,7 +316,7 @@ func offer[In, Out any](
 		meta["ui"] = ui
 	}
 	inputs, _ := inSchema.(*jsonschema.Schema)
-	inline, err := inlineBytes(inputs, name+" input")
+	inline, hasFiles, err := inlineBytes(inputs, name+" input")
 	if err != nil {
 		panic(err)
 	}
@@ -365,7 +366,7 @@ func offer[In, Out any](
 		}
 		return packSuccess(out, outputKind, validateOut, cfg.contentFn)
 	})
-	offers := offered{inline: int64(inline)}
+	offers := offered{inline: int64(inline), files: hasFiles}
 	if cfg.nowType != nil {
 		rows, row, err := checkEventSource[In](cfg, inSchema, outSchema)
 		if err != nil {

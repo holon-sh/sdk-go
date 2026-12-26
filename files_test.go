@@ -156,6 +156,49 @@ func TestListedFileFunctions(t *testing.T) {
 	}
 }
 
+func TestWithoutFilesNestedAndZeroLimit(t *testing.T) {
+	type optDetails struct {
+		Title string      `json:"title"`
+		Photo *files.File `json:"photo,omitempty" maxSize:"4"`
+	}
+	type reqAttach struct {
+		File files.File `json:"file" maxSize:"4"`
+	}
+	app := orders("")
+	app.Fn.Read("Nested.", func(context.Context, struct {
+		Details    optDetails   `json:"details"`
+		Extra      *optDetails  `json:"extra,omitempty"`
+		Attachment *reqAttach   `json:"attachment,omitempty"`
+		Items      []optDetails `json:"items" maxItems:"2"`
+		Empty      []files.File `json:"empty,omitempty" maxSize:"4" maxItems:"0"`
+	}) (string, error) {
+		return "ok", nil
+	}, holon.WithName("nested"))
+	app.Fn.Read("Zero required.", func(context.Context, struct {
+		Empty []files.File `json:"empty" maxSize:"4" maxItems:"0"`
+	}) (string, error) {
+		return "ok", nil
+	}, holon.WithName("zeroReq"))
+	listed, err := connect(t, holontest.New(t, app)).ListTools(t.Context(), &mcp.ListToolsParams{Meta: undeclared})
+	if err != nil || len(listed.Tools) != 1 || listed.Tools[0].Name != "nested" {
+		t.Fatalf("tools = %+v, %v", listed, err)
+	}
+	const want = `{"additionalProperties":false,"properties":{"details":{"additionalProperties":false,"properties":{"title":{"type":"string"}},"required":["title"],"type":"object"},"extra":{"additionalProperties":false,"properties":{"title":{"type":"string"}},"required":["title"],"type":["null","object"]},"items":{"items":{"additionalProperties":false,"properties":{"title":{"type":"string"}},"required":["title"],"type":"object"},"maxItems":2,"type":["null","array"]}},"required":["details","items"],"type":"object"}`
+	if got, _ := json.Marshal(listed.Tools[0].InputSchema); string(got) != want {
+		t.Errorf("stripped schema = %s", got)
+	}
+
+	zeroApp := orders("")
+	zeroApp.Fn.Read("Zero only.", func(context.Context, struct {
+		Empty []files.File `json:"empty,omitempty" maxSize:"4" maxItems:"0"`
+	}) (string, error) {
+		return "ok", nil
+	}, holon.WithName("zeroOnly"))
+	if got, _ := json.Marshal(connect(t, holontest.New(t, zeroApp)).InitializeResult().Capabilities.Extensions[extension]); string(got) != `{"maxInlineBytes":0}` {
+		t.Errorf("zero-limit discovery = %s", got)
+	}
+}
+
 func TestFileArguments(t *testing.T) {
 	var asked atomic.Int32
 	app := orders("")

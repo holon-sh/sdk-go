@@ -46,39 +46,40 @@ func (r fileRules) accepts(mimeType, name string) bool {
 	})
 }
 
-func inlineBytes(schema *jsonschema.Schema, where string) (float64, error) {
+func inlineBytes(schema *jsonschema.Schema, where string) (float64, bool, error) {
 	if schema == nil {
-		return 0, nil
+		return 0, false, nil
 	}
 	if rules, ok := schema.Extra[fileKeyword].(fileRules); ok {
 		if rules.MaxSize == 0 {
-			return 0, fmt.Errorf("holon: %s is a file with no largest size; state it in bytes in its field's `maxSize` tag", where)
+			return 0, false, fmt.Errorf("holon: %s is a file with no largest size; state it in bytes in its field's `maxSize` tag", where)
 		}
-		return float64(rules.MaxSize), nil
+		return float64(rules.MaxSize), true, nil
 	}
-	if each, err := inlineBytes(schema.AdditionalProperties, where); each > 0 || err != nil {
-		return 0, fmt.Errorf("holon: %s is a map of files, which has no largest length; use a slice with a `maxItems` tag", where)
+	if _, hasFiles, err := inlineBytes(schema.AdditionalProperties, where); hasFiles || err != nil {
+		return 0, false, fmt.Errorf("holon: %s is a map of files, which has no largest length; use a slice with a `maxItems` tag", where)
 	}
-	total, err := inlineBytes(schema.Items, where+"[]")
+	total, hasFiles, err := inlineBytes(schema.Items, where+"[]")
 	switch {
 	case err != nil:
-		return 0, err
-	case total > 0 && schema.MaxItems == nil:
-		return 0, fmt.Errorf("holon: %s holds files and has no largest length; state it in its field's `maxItems` tag", where)
-	case total > 0:
+		return 0, false, err
+	case hasFiles && schema.MaxItems == nil:
+		return 0, false, fmt.Errorf("holon: %s holds files and has no largest length; state it in its field's `maxItems` tag", where)
+	case hasFiles:
 		total *= float64(*schema.MaxItems)
 	}
 	for _, name := range slices.Sorted(maps.Keys(schema.Properties)) {
-		each, err := inlineBytes(schema.Properties[name], where+"."+name)
+		each, fieldHasFiles, err := inlineBytes(schema.Properties[name], where+"."+name)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		total += each
+		hasFiles = hasFiles || fieldHasFiles
 	}
 	if total > maxExactJSONInt {
-		return 0, fmt.Errorf("holon: %s takes more than %d bytes of files", where, maxExactJSONInt)
+		return 0, false, fmt.Errorf("holon: %s takes more than %d bytes of files", where, maxExactJSONInt)
 	}
-	return total, nil
+	return total, hasFiles, nil
 }
 
 func (a *App) maxInlineBytes() (largest int64) {
@@ -87,6 +88,15 @@ func (a *App) maxInlineBytes() (largest int64) {
 		return true
 	})
 	return largest
+}
+
+func (a *App) takesFiles() bool {
+	for _, function := range a.functions.Range {
+		if function.(offered).files {
+			return true
+		}
+	}
+	return false
 }
 
 func fileRulesAt(schema *jsonschema.Schema, at jsontext.Pointer) fileRules {
@@ -151,8 +161,8 @@ func (a *App) offerFiles(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		switch r := result.(type) {
 		case *mcp.DiscoverResult:
-			if largest := a.maxInlineBytes(); largest > 0 {
-				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
+			if a.takesFiles() {
+				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": a.maxInlineBytes()})
 			}
 			if len(a.events()) > 0 {
 				r.Capabilities.AddExtension(eventsExtension, nil)
@@ -169,22 +179,58 @@ func (a *App) offerFiles(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
+func stripFiles(schema *jsonschema.Schema) (*jsonschema.Schema, bool) {
+	if schema == nil || schema.Extra[fileKeyword] != nil {
+		return nil, schema != nil
+	}
+	if schema.Items != nil {
+		items, req := stripFiles(schema.Items)
+		if req || items == schema.Items {
+			return schema, req
+		}
+		cloned := *schema
+		cloned.Items = items
+		return &cloned, false
+	}
+	var props map[string]*jsonschema.Schema
+	for name, prop := range schema.Properties {
+		stripped, req := stripFiles(prop)
+		if req && slices.Contains(schema.Required, name) {
+			return nil, true
+		}
+		if !req && stripped == prop {
+			continue
+		}
+		if props == nil {
+			props = maps.Clone(schema.Properties)
+		}
+		if req {
+			delete(props, name)
+		} else {
+			props[name] = stripped
+		}
+	}
+	if props == nil {
+		return schema, false
+	}
+	cloned := *schema
+	cloned.Properties = props
+	return &cloned, false
+}
+
 func withoutFiles(tools []*mcp.Tool) []*mcp.Tool {
 	listed := []*mcp.Tool{}
 	for _, tool := range tools {
 		if input, ok := tool.InputSchema.(*jsonschema.Schema); ok {
-			takesFile := func(name string) bool {
-				inline, _ := inlineBytes(input.Properties[name], name)
-				return inline > 0
-			}
-			if slices.ContainsFunc(input.Required, takesFile) {
+			stripped, req := stripFiles(input)
+			if req {
 				continue
 			}
-			variant, rest := *tool, *input
-			rest.Properties = maps.Clone(input.Properties)
-			maps.DeleteFunc(rest.Properties, func(name string, _ *jsonschema.Schema) bool { return takesFile(name) })
-			variant.InputSchema = &rest
-			tool = &variant
+			if stripped != input {
+				variant := *tool
+				variant.InputSchema = stripped
+				tool = &variant
+			}
 		}
 		listed = append(listed, tool)
 	}
