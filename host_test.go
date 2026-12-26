@@ -384,7 +384,7 @@ func TestRequestContext(t *testing.T) {
 		}, holon.WithName("call"))
 		for _, exp := range []string{"1", "-1"} {
 			res, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"X-Holon-Context": {token(`{"exp":` + exp + `,"principal":{"iss":"issuer","sub":"alice"}}`)}}, "call")
-			if err != nil || !strings.HasPrefix(text(res), "The caller's identity has expired") {
+			if err != nil || !res.IsError || !strings.HasPrefix(text(res), "The caller's identity has expired") {
 				t.Errorf("exp=%s: expected peer call to fail locally, got %+v, %v", exp, res, err)
 			}
 		}
