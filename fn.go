@@ -327,7 +327,7 @@ func offer[In, Out any](
 		hints.DestructiveHint = new(cfg.effect == effectDestructive)
 	}
 	description = strings.TrimSpace(description)
-	decode := func(raw json.RawMessage, readable *bool) (In, error) {
+	decode := func(raw json.RawMessage, readable func() bool) (In, error) {
 		unmarshalers := inputUnmarshalers
 		if inline > 0 {
 			unmarshalers = fileUnmarshalers(inputs, readable)
@@ -335,8 +335,8 @@ func offer[In, Out any](
 		return decodeAndValidate[In](validateRaw, raw, unmarshalers)
 	}
 	serve := handler(name, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		readable := false
-		in, err := decode(req.Params.Arguments, &readable)
+		var readable atomic.Bool
+		in, err := decode(req.Params.Arguments, readable.Load)
 		if err != nil {
 			return nil, err
 		}
@@ -352,7 +352,8 @@ func offer[In, Out any](
 				return asked, err
 			}
 		}
-		readable = true
+		readable.Store(true)
+		defer readable.Store(false)
 		if cfg.effect != effectRead {
 			defer app.Changed(ctx)
 		}
@@ -375,7 +376,7 @@ func offer[In, Out any](
 		takes.Properties = maps.Clone(inputs.Properties)
 		delete(takes.Properties, sinceField)
 		now := handler(name+"'s now", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			in, err := decode(req.Params.Arguments, new(bool))
+			in, err := decode(req.Params.Arguments, func() bool { return false })
 			if err != nil {
 				return nil, err
 			}

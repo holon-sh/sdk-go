@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/url"
 	"path/filepath"
@@ -206,6 +207,39 @@ func TestFileArguments(t *testing.T) {
 				t.Error("asked before it refused")
 			}
 		})
+	}
+}
+
+func TestFileReadLifetime(t *testing.T) {
+	type inFile struct {
+		Report files.File `json:"report" maxSize:"16"`
+	}
+	var leaked files.File
+	var mode string
+	app := orders("")
+	fn := app.Fn.Read("Capture.", func(ctx context.Context, in inFile) (string, error) {
+		leaked = in.Report
+		got, err := contents(ctx, in.Report)
+		if err != nil || got != "%PDF" {
+			t.Errorf("while running: got %q, %v", got, err)
+		}
+		if mode == "error" {
+			return "", errors.New("boom")
+		}
+		if mode == "panic" {
+			panic("boom")
+		}
+		return got, nil
+	}, holon.WithName("capture"))
+	client := holontest.New(t, app)
+	for _, mode = range []string{"return", "error", "panic"} {
+		_, err := holontest.Call(t.Context(), client, fn, inFile{files.Reader("q3.pdf", "application/pdf", 4, strings.NewReader("%PDF"))})
+		if (mode == "return") != (err == nil) {
+			t.Fatalf("%s: call error = %v", mode, err)
+		}
+		if _, err := leaked.Open(t.Context()); err == nil || !strings.Contains(err.Error(), "only while its function runs") {
+			t.Errorf("open after %s = %v", mode, err)
+		}
 	}
 }
 

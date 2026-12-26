@@ -191,7 +191,7 @@ func withoutFiles(tools []*mcp.Tool) []*mcp.Tool {
 	return listed
 }
 
-func fileUnmarshalers(schema *jsonschema.Schema, readable *bool) *jsonv2.Unmarshalers {
+func fileUnmarshalers(schema *jsonschema.Schema, readable func() bool) *jsonv2.Unmarshalers {
 	seen := map[string]bool{}
 	return jsonv2.JoinUnmarshalers(jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst *file.File) error {
 		var sent file.Input
@@ -213,7 +213,7 @@ func fileUnmarshalers(schema *jsonschema.Schema, readable *bool) *jsonv2.Unmarsh
 		}
 		seen[sent.ID] = true
 		*dst = file.New(sent.Name, sent.MIMEType, sent.Size, func(context.Context) (io.ReadCloser, error) {
-			if !*readable {
+			if !readable() {
 				return nil, errors.New("holon: a file can be read only while its function runs")
 			}
 			return io.NopCloser(bytes.NewReader(sent.Data)), nil
