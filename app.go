@@ -194,7 +194,11 @@ func NewApp(cfg AppConfig) (*App, error) {
 		confirmWithin: within,
 	}
 	srv.AddReceivingMiddleware(app.offerFiles, app.holonCalls)
-	if err := mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelRun); err != nil {
+	if err := errors.Join(
+		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelRun),
+		mcp.AddReceivingCustomMethod(srv, "events/list", app.listEvents),
+		mcp.AddReceivingCustomMethod(srv, "events/poll", app.pollEvents),
+	); err != nil {
 		return nil, err
 	}
 

@@ -118,36 +118,36 @@ func (p *platform) stream(w http.ResponseWriter, r *http.Request, asked message)
 	if _, ok := arguments["since"]; ok {
 		p.t.Errorf("since is sent as an argument: %v", arguments)
 	}
-	read := func(meta object) message {
-		meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28"
-		meta["io.modelcontextprotocol/clientCapabilities"] = object{}
-		return p.forward(r.Context(), r.Header, message{
-			ID: 1, Method: "tools/call", Params: object{"name": asked.Params["name"], "arguments": arguments, "_meta": meta},
-		})
+	poll := func(cursor any) message {
+		header := r.Header.Clone()
+		header.Set("Mcp-Method", "events/poll")
+		return p.forward(r.Context(), header, message{ID: 1, Method: "events/poll", Params: object{
+			"name": asked.Params["name"], "arguments": arguments, "cursor": cursor, "_meta": asked.Params["_meta"],
+		}})
 	}
-	position, resumed := asked.Params["cursor"].(string)
-	position = strings.TrimPrefix(position, "opaque ")
-	if !resumed {
-		now := read(object{"sh.holon/now": true})
-		if now.Result["isError"] == true {
-			reason := now.Result["content"].([]any)[0].(object)["text"].(string)
-			respond(w, message{ID: asked.ID, Error: &rpcError{Code: -32024, Message: reason}})
+	cursor := asked.Params["cursor"]
+	if saved, ok := cursor.(string); ok {
+		cursor = strings.TrimPrefix(saved, "opaque ")
+	} else {
+		now := poll(nil)
+		if now.Error != nil {
+			respond(w, message{ID: asked.ID, Error: now.Error})
 			return
 		}
-		position, _ = now.Result["_meta"].(object)["sh.holon/now"].(object)["position"].(string)
+		cursor = now.Result["cursor"]
 	}
 	send := stream(w)
-	send(message{Method: "notifications/events/active", Params: object{"cursor": "opaque " + position, "heartbeatMs": 1000}})
+	send(message{Method: "notifications/events/active", Params: object{"cursor": fmt.Sprint("opaque ", cursor), "heartbeatMs": 1000}})
 	for {
-		if position != "" {
-			arguments["since"] = position
+		read := poll(cursor).Result
+		events, _ := read["events"].([]any)
+		for _, event := range events {
+			params := event.(object)
+			params["cursor"] = fmt.Sprint("opaque ", params["eventId"])
+			send(message{Method: "notifications/events/event", Params: params})
 		}
-		rows, _ := read(object{}).Result["structuredContent"].(object)["result"].([]any)
-		for _, row := range rows {
-			position = fmt.Sprint(row.(object)["id"])
-			send(message{Method: "notifications/events/event", Params: object{
-				"eventId": position, "name": asked.Params["name"], "timestamp": "2026-12-25T00:00:00Z", "data": row, "cursor": "opaque " + position,
-			}})
+		if events != nil {
+			cursor = read["cursor"]
 		}
 		select {
 		case <-r.Context().Done():

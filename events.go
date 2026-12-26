@@ -1,6 +1,7 @@
 package holon
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,8 +23,8 @@ import (
 
 const (
 	eventsExtension = "io.modelcontextprotocol/events"
-	// nowKey is in a call that asks an event source where now is, and in the result that says it.
-	nowKey = "sh.holon/now"
+	// beginning is the cursor before the first row. Every other cursor is the id of a row.
+	beginning = "start"
 
 	sinceField = "since"
 
@@ -33,9 +34,7 @@ const (
 	deadHeartbeats = 3
 )
 
-// Cursor is a place among the rows of an event source: in the function that [WithNow] marks, the id of the last row that
-// a caller has, or empty if it has none. A caller gets its cursors from [Subscription.Cursor]. Those are Holon's, to save
-// and give back unchanged, and are not the id of a row.
+// Cursor is a place among the rows of an event source: the id of the last row that a caller has, or empty if it has none.
 type Cursor string
 
 // WithNow makes a Read function an event source, whose rows are events that callers can subscribe to. The function takes
@@ -57,15 +56,16 @@ func WithNow[In any](now func(context.Context, In) (Cursor, error)) ReadOption {
 	})
 }
 
-func checkEventSource[In any](cfg config, input, output any) error {
+// checkEventSource returns the field of the function's result that holds the rows, and the schema of a row.
+func checkEventSource[In any](cfg config, input, output any) (string, *jsonschema.Schema, error) {
 	in := reflect.TypeFor[In]()
 	switch {
 	case cfg.now == nil:
-		return errors.New("WithNow was given a nil function")
+		return "", nil, errors.New("WithNow was given a nil function")
 	case cfg.nowType != in:
-		return fmt.Errorf("WithNow expects %v, got %v", in, cfg.nowType)
+		return "", nil, fmt.Errorf("WithNow expects %v, got %v", in, cfg.nowType)
 	case cfg.task:
-		return errors.New("cannot have both WithNow and WithTask")
+		return "", nil, errors.New("cannot have both WithNow and WithTask")
 	}
 	inputs, _ := input.(*jsonschema.Schema)
 	takesPlace := slices.ContainsFunc(reflect.VisibleFields(in), func(field reflect.StructField) bool {
@@ -73,46 +73,153 @@ func checkEventSource[In any](cfg config, input, output any) error {
 		return name == sinceField && field.Type == reflect.TypeFor[Cursor]()
 	})
 	if inputs == nil || !takesPlace || slices.Contains(inputs.Required, sinceField) {
-		return errors.New("WithNow needs an input field that says where to go on: Since holon.Cursor `json:\"since,omitempty\"`")
+		return "", nil, errors.New("WithNow needs an input field that says where to go on: Since holon.Cursor `json:\"since,omitempty\"`")
 	}
+	var field string
 	var lists []*jsonschema.Schema
 	if outputs, _ := output.(*jsonschema.Schema); outputs != nil {
-		for _, property := range outputs.Properties {
-			// Holon looks for the rows' schema in this type alone, and not in a list that can be null.
+		for name, property := range outputs.Properties {
+			// A list that can be null has another type.
 			if property.Type == "array" {
-				lists = append(lists, property)
+				field, lists = name, append(lists, property)
 			}
 		}
 	}
 	if len(lists) != 1 {
-		return fmt.Errorf("WithNow needs a result that holds exactly one list, of the rows, and this one holds %d", len(lists))
+		return "", nil, fmt.Errorf("WithNow needs a result that holds exactly one list, of the rows, and this one holds %d", len(lists))
 	}
 	row := lists[0].Items
 	if row == nil || row.Properties["id"] == nil || !slices.Contains(row.Required, "id") ||
 		row.Properties["id"].Type != "string" && row.Properties["id"].Type != "integer" {
-		return errors.New("WithNow needs rows that each have an id, a string or a whole number")
+		return "", nil, errors.New("WithNow needs rows that each have an id, a string or a whole number")
 	}
-	return nil
+	return field, row, nil
 }
 
-func asksNow(call *mcp.CallToolParamsRaw) bool {
-	asks, _ := call.Meta[nowKey].(bool)
-	return asks
+// eventSource is a function with WithNow, as its app answers for it.
+type eventSource struct {
+	listed    listedEvent
+	rows      string          // the field of its result that holds the rows
+	now, read mcp.ToolHandler // now has the place of the newest row as its structured content
 }
 
-// positioned is the answer to a call that asks an event source where now is: no rows, and the place in _meta.
-func positioned[Out any](at Cursor, outputKind string) (*mcp.CallToolResult, error) {
-	position := map[string]any{"position": nil}
-	if at != "" {
-		position["position"] = string(at)
+type listedEvent struct {
+	Name          string   `json:"name"`
+	Description   string   `json:"description"`
+	Delivery      []string `json:"delivery"`
+	InputSchema   any      `json:"inputSchema"`
+	PayloadSchema any      `json:"payloadSchema"`
+}
+
+type listEventsParams struct{ mcp.ParamsBase }
+
+type listEventsResult struct {
+	mcp.ResultBase
+
+	ResultType string        `json:"resultType"`
+	Events     []listedEvent `json:"events"`
+}
+
+type pollEventsParams struct {
+	mcp.ParamsBase
+
+	Name      string                     `json:"name"`
+	Arguments map[string]json.RawMessage `json:"arguments"`
+	Cursor    string                     `json:"cursor"`
+	MaxEvents int                        `json:"maxEvents"`
+}
+
+type pollEventsResult struct {
+	mcp.ResultBase
+
+	ResultType string       `json:"resultType"`
+	Events     []occurrence `json:"events"`
+	Cursor     string       `json:"cursor"`
+	Truncated  bool         `json:"truncated"`
+	HasMore    bool         `json:"hasMore"`
+	NextPollMs int          `json:"nextPollMs"`
+}
+
+type occurrence struct {
+	EventID   string          `json:"eventId"`
+	Name      string          `json:"name"`
+	Timestamp time.Time       `json:"timestamp"`
+	Data      json.RawMessage `json:"data"`
+}
+
+// events lists the functions that have WithNow, as events/list does, https://modelcontextprotocol.io/seps/3415.
+func (a *App) events() []listedEvent {
+	listed := []listedEvent{}
+	for _, function := range a.functions.Range {
+		if source := function.(offered).source; source != nil {
+			listed = append(listed, source.listed)
+		}
 	}
-	none := func(json.RawMessage) error { return nil }
-	result, err := packSuccess(*new(Out), outputKind, none, nil)
+	slices.SortFunc(listed, func(a, b listedEvent) int { return cmp.Compare(a.Name, b.Name) })
+	return listed
+}
+
+func (a *App) listEvents(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
+	return &listEventsResult{ResultType: "complete", Events: a.events()}, nil
+}
+
+// pollEvents answers events/poll with the rows after a cursor, or without one with the cursor of the newest row.
+func (a *App) pollEvents(ctx context.Context, session *mcp.ServerSession, asked *pollEventsParams) (*pollEventsResult, error) {
+	function, _ := a.functions.Load(asked.Name)
+	known, _ := function.(offered)
+	source := known.source
+	if source == nil {
+		return nil, &jsonrpc.Error{Code: -32023, Message: "There is no event " + asked.Name}
+	}
+	arguments, read := map[string]any{}, source.read
+	for name, value := range asked.Arguments {
+		arguments[name] = value
+	}
+	if asked.Cursor == "" {
+		read = source.now
+	} else if asked.Cursor != beginning {
+		arguments[sinceField] = asked.Cursor
+	}
+	encoded, err := json.Marshal(arguments)
 	if err != nil {
 		return nil, err
 	}
-	result.Meta = mcp.Meta{nowKey: position}
-	return result, nil
+	result, err := read(ctx, &mcp.CallToolRequest{Session: session, Params: &mcp.CallToolParamsRaw{Name: asked.Name, Arguments: encoded}})
+	if err != nil {
+		return nil, err
+	}
+	if result.IsError {
+		return nil, &jsonrpc.Error{Code: -32024, Message: result.Content[0].(*mcp.TextContent).Text}
+	}
+	answer := &pollEventsResult{ResultType: "complete", Events: []occurrence{}, Cursor: asked.Cursor, NextPollMs: 10_000}
+	if at, ok := result.StructuredContent.(Cursor); ok {
+		answer.Cursor = cmp.Or(string(at), beginning)
+		return answer, nil
+	}
+	var fields map[string]json.RawMessage
+	var rows []json.RawMessage
+	err = json.Unmarshal(result.StructuredContent.(json.RawMessage), &fields)
+	if listed := fields[source.rows]; listed != nil { // an empty list can be left out
+		err = json.Unmarshal(listed, &rows)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if asked.MaxEvents > 0 {
+		rows = rows[:min(asked.MaxEvents, len(rows))]
+	}
+	for _, data := range rows {
+		var row struct{ ID json.RawMessage }
+		if err := json.Unmarshal(data, &row); err != nil {
+			return nil, err
+		}
+		if json.Unmarshal(row.ID, &answer.Cursor) != nil {
+			answer.Cursor = string(row.ID) // a number
+		}
+		answer.Events = append(answer.Events, occurrence{answer.Cursor, asked.Name, time.Now(), data})
+	}
+	answer.HasMore = answer.Cursor != asked.Cursor
+	return answer, nil
 }
 
 // Event is one row of another app's event source.

@@ -154,6 +154,9 @@ func (a *App) offerFiles(next mcp.MethodHandler) mcp.MethodHandler {
 			if largest := a.maxInlineBytes(); largest > 0 {
 				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
 			}
+			if len(a.events()) > 0 {
+				r.Capabilities.AddExtension(eventsExtension, nil)
+			}
 		case *mcp.ListToolsResult:
 			if client := req.(*mcp.ListToolsRequest).ClientCapabilities(); client != nil {
 				if _, declared := file.Declared(client.Extensions); declared {
