@@ -456,13 +456,12 @@ func packSuccess[Out any](out Out, outputKind string, validateOut func(json.RawM
 		}
 		text = string(encoded)
 		if outputKind == "value" {
-			structured = json.RawMessage(`{"result":` + text + `}`)
-		} else {
-			structured = json.RawMessage(encoded)
+			encoded = []byte(`{"result":` + text + `}`)
 		}
-		if err := validateOut(structured.(json.RawMessage)); err != nil {
+		if err := validateOut(encoded); err != nil {
 			return nil, fmt.Errorf("output validation error: %w", err)
 		}
+		structured = json.RawMessage(encoded)
 	}
 	if contentFn != nil {
 		text = contentFn(out)
