@@ -20,7 +20,8 @@ const (
 
 	notATask = "not_a_task"
 
-	taskPollInterval = time.Second
+	taskPollInterval  = time.Second
+	maxPollIntervalMs = int64(1<<63-1) / int64(time.Millisecond)
 	// taskPollRetries is how many failures in a row the wait for a task outlasts, for 15 to 30 seconds.
 	taskPollRetries = 5
 )
@@ -164,7 +165,7 @@ func (t *Task[Out]) poll(ctx context.Context) (out Out, done bool, wait time.Dur
 	case "working":
 		wait = taskPollInterval
 		if state.PollIntervalMs > 0 {
-			wait = time.Duration(state.PollIntervalMs) * time.Millisecond
+			wait = time.Duration(min(state.PollIntervalMs, maxPollIntervalMs)) * time.Millisecond
 		}
 		return out, false, wait, nil
 	case "completed":

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
@@ -253,6 +254,26 @@ func TestTaskEndings(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTaskPollIntervalOverflow(t *testing.T) {
+	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
+	synctest.Test(t, func(t *testing.T) {
+		gets := 0
+		session := inMemory(t, &platform{t: t, answer: func(w http.ResponseWriter, _ *http.Request, asked message) bool {
+			gets++
+			respond(w, message{ID: asked.ID, Result: object{"status": "working", "pollIntervalMs": int64(1<<63 - 1)}})
+			return true
+		}})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		if _, err := holon.NewTaskFunc(session, call[shopIn, exported]("export")).Get("1").Result(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("err = %v, want DeadlineExceeded", err)
+		}
+		if gets != 1 {
+			t.Errorf("polled %d times on MaxInt64 pollIntervalMs, want 1", gets)
+		}
+	})
 }
 
 func TestTaskOutlastsLostAnswers(t *testing.T) {
