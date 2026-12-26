@@ -193,46 +193,35 @@ type frontendConfig struct {
 	fallback func(url.URL) Fallback
 }
 
-type directory struct {
-	root string
-	sub  string
-}
+type directory string
 
 func (d directory) Open(name string) (fs.File, error) {
-	root, err := os.OpenRoot(d.root)
+	root, err := os.OpenRoot(string(d))
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	if d.sub != "" {
-		sub, err := root.OpenRoot(d.sub)
+	return root.FS().Open(name)
+}
+
+func openWebRoot(files fs.FS) (fs.FS, func()) {
+	if dir, ok := files.(directory); ok {
+		root, err := os.OpenRoot(string(dir))
 		if err != nil {
-			return nil, err
+			return dir, func() {}
 		}
-		defer sub.Close()
-		root = sub
+		if sub, err := root.OpenRoot("web"); err == nil {
+			root.Close()
+			root = sub
+		}
+		return root.FS(), func() { root.Close() }
 	}
-	file, err := root.Open(name)
-	if err != nil {
-		return nil, err
-	}
-	return file, nil
-}
-
-func (d directory) Sub(name string) (fs.FS, error) {
-	return directory{root: d.root, sub: path.Join(d.sub, name)}, nil
-}
-
-func webRoot(root fs.FS) fs.FS {
-	if root == nil {
-		return nil
-	}
-	if info, err := fs.Stat(root, "web"); err == nil && info.IsDir() {
-		if sub, err := fs.Sub(root, "web"); err == nil {
-			return sub
+	if info, err := fs.Stat(files, "web"); err == nil && info.IsDir() {
+		if sub, err := fs.Sub(files, "web"); err == nil {
+			return sub, func() {}
 		}
 	}
-	return root
+	return files, func() {}
 }
 
 // Fallback is how a frontend answers a GET or HEAD request that matches no file on disk. The zero value answers 404.
@@ -277,7 +266,7 @@ func makeFrontend(files fs.FS, opts []FrontendOption) frontendConfig {
 // WithFrontend serves dir, such as a built view, as the application's page: its files answer every GET and HEAD outside
 // the MCP endpoint. A relative dir is resolved against the working directory.
 func WithFrontend(dir string, opts ...FrontendOption) Option {
-	return func(o *options) { o.frontend = makeFrontend(directory{root: dir}, opts) }
+	return func(o *options) { o.frontend = makeFrontend(directory(dir), opts) }
 }
 
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
@@ -363,10 +352,16 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 			mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 				// On the platform, an app run from source listens on loopback behind a proxy that keeps its cluster Host.
 				&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: limit, DisableLocalhostProtection: platform}).ServeHTTP(w, r)
-		case site.files != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead):
-			frontend(w, r, site)
+		case site.files == nil:
+			missing(w, r, nil)
 		default:
-			missing(w, r, webRoot(site.files))
+			root, closeRoot := openWebRoot(site.files)
+			defer closeRoot()
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				frontend(w, r, root, site.fallback)
+			} else {
+				missing(w, r, root)
+			}
 		}
 	})
 }
@@ -388,16 +383,15 @@ func markdownTwin(root fs.FS, file pageFile) (pageFile, bool) {
 //
 // [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
 // [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
-func frontend(w http.ResponseWriter, r *http.Request, cfg frontendConfig) {
-	root := webRoot(cfg.files)
+func frontend(w http.ResponseWriter, r *http.Request, root fs.FS, fallback func(url.URL) Fallback) {
 	escaped := r.URL.EscapedPath()
 	file, found := page(root, r.URL.Path)
 	switch {
 	case found:
 	case strings.HasSuffix(escaped, ".md"):
-		file, found = twinned(root, r.URL, cfg.fallback)
-	case cfg.fallback != nil && !hiddenPath(r.URL.Path):
-		fb := cfg.fallback(*r.URL)
+		file, found = twinned(root, r.URL, fallback)
+	case fallback != nil && !hiddenPath(r.URL.Path):
+		fb := fallback(*r.URL)
 		if fb.target != "" && fb.redirect != 0 {
 			http.Redirect(w, r, fb.target, fb.redirect)
 			return

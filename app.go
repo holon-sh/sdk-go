@@ -162,7 +162,7 @@ func NewApp(cfg AppConfig) (*App, error) {
 			}
 		}
 	} else if cfg.PageDir != "" {
-		pageFiles = directory{root: cfg.PageDir}
+		pageFiles = directory(cfg.PageDir)
 	}
 	site := makeFrontend(pageFiles, cfg.FrontendOptions)
 
