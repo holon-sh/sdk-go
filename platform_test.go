@@ -106,8 +106,7 @@ func (p *platform) stream(w http.ResponseWriter, r *http.Request, asked message)
 }
 
 func (p *platform) forward(ctx context.Context, header http.Header, asked message) message {
-	body, _ := json.Marshal(object{"jsonrpc": "2.0", "id": asked.ID, "method": asked.Method, "params": asked.Params})
-	r, _ := http.NewRequestWithContext(ctx, http.MethodPost, p.app, bytes.NewReader(body))
+	r, _ := http.NewRequestWithContext(ctx, http.MethodPost, p.app, bytes.NewReader(encodeRPC(asked)))
 	r.Header = header.Clone()
 	r.Header.Set("Mcp-Method", asked.Method)
 	r.Header.Del("Content-Length")

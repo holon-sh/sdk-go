@@ -57,12 +57,10 @@ func WithTask[Out any](get func(ctx context.Context, id string) (*TaskState[Out]
 				return nil, err
 			}
 			return &TaskState[any]{state.Status, state.Message, state.Value}, nil
-		}, writes(func(ctx WriteContext, id string) (NoOutput, error) {
-			if cancel == nil {
-				return NoOutput{}, nil
-			}
-			return NoOutput{}, cancel(ctx, id)
-		})}
+		}, nil}
+		if cancel != nil {
+			c.task.cancel = writes(func(ctx WriteContext, id string) (NoOutput, error) { return NoOutput{}, cancel(ctx, id) })
+		}
 	})
 }
 
@@ -94,15 +92,8 @@ func NewTaskFunc[In, Out any](caller ToolCaller, call func(context.Context, Tool
 // Start calls the function and returns its task without waiting for the result, as a plain call does. The work goes on
 // when ctx ends. If Start fails without an answer, such as when the connection is lost, the work may still have started.
 func (f TaskFunc[In, Out]) Start(ctx context.Context, in In) (*Task[Out], error) {
-	p, session, err := peerOf(f.caller)
+	p, session, params, err := prepareCall(ctx, f.caller, f.call, in)
 	if err != nil {
-		return nil, err
-	}
-	params, err := paramsOf(func(c ToolCaller) error { _, err := f.call(ctx, c, in); return err })
-	if err != nil {
-		return nil, err
-	}
-	if params, err = p.outgoing(ctx, session, params); err != nil {
 		return nil, err
 	}
 	id, result, err := p.start(ctx, session, params)
@@ -173,10 +164,9 @@ func (t *Task[Out]) Cancel(ctx context.Context) error {
 	if err == nil {
 		err = p.check(ctx, session, "tasks/cancel")
 	}
-	if err != nil {
-		return err
+	if err == nil {
+		_, err = p.request(ctx, "tasks/cancel", t.id, map[string]any{"taskId": t.id})
 	}
-	_, err = p.request(ctx, "tasks/cancel", t.id, map[string]any{"taskId": t.id})
 	return err
 }
 
@@ -246,23 +236,8 @@ func (p *peer) finished(ctx context.Context, id string) (*mcp.CallToolResult, er
 	}
 }
 
-var errRecorded = errors.New("holon: recorded")
-
 func givenResult(result *mcp.CallToolResult) toolCallerFunc {
 	return func(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) { return result, nil }
-}
-
-// paramsOf returns the tool and arguments that invoke sends, without calling the tool.
-func paramsOf(invoke func(ToolCaller) error) (*mcp.CallToolParams, error) {
-	var sent *mcp.CallToolParams
-	err := invoke(toolCallerFunc(func(_ context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-		sent = params
-		return nil, errRecorded
-	}))
-	if !errors.Is(err, errRecorded) {
-		return nil, errors.Join(errors.New("holon: the client did not call its tool"), err)
-	}
-	return sent, nil
 }
 
 var taskID = regexp.MustCompile(`(?s)^([^:]+):(\d{1,14}):(.*)$`)
@@ -304,10 +279,8 @@ func (a *App) answerCalls(next mcp.MethodHandler) mcp.MethodHandler {
 				ClientCapabilities() *mcp.ClientCapabilities
 			}).ClientCapabilities()
 			if client == nil || client.Extensions[tasksExtension] == nil {
-				return nil, &jsonrpc.Error{
-					Code: mcp.CodeMissingRequiredClientCapabilities, Message: message,
-					Data: json.RawMessage(`{"requiredCapabilities":{"extensions":{"` + tasksExtension + `":{}}}}`),
-				}
+				required := json.RawMessage(`{"requiredCapabilities":{"extensions":{"` + tasksExtension + `":{}}}}`)
+				return nil, &jsonrpc.Error{Code: mcp.CodeMissingRequiredClientCapabilities, Message: message, Data: required}
 			}
 		}
 		result, err := next(ctx, method, req)
@@ -376,9 +349,11 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 
 // cancelTask answers tasks/cancel once the function's cancel has returned.
 func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
-	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, _ int64, id string, _ *TaskState[any]) error {
-		defer a.Changed(ctx)
-		_, err := function.task.cancel(ctx, id) // may do anything, whatever the function declares
+	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, _ int64, id string, _ *TaskState[any]) (err error) {
+		if cancel := function.task.cancel; cancel != nil {
+			defer a.Changed(ctx)
+			_, err = cancel(ctx, id) // may do anything, whatever the function declares
+		}
 		return err
 	})
 }

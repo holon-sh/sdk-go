@@ -253,11 +253,10 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			result, err := next(ctx, method, &mcp.ClientRequest[*mcp.CallToolParams]{Session: session, Params: sent, ID: request.GetID()})
 			if refused, ok := errors.AsType[*jsonrpc.Error](err); ok && refused.Code == mcp.CodeMissingRequiredClientCapabilities {
 				// The function answers with a task. The client can't say that it takes one, and start can.
-				id, answer, err := p.start(ctx, session, sent)
-				if id != "" {
+				var id string
+				if id, result, err = p.start(ctx, session, sent); id != "" {
 					return p.finished(ctx, id)
 				}
-				return answer, err
 			}
 			return result, err
 		case "subscriptions/listen":

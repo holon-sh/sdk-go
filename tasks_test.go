@@ -42,11 +42,7 @@ func call[In, Out any](tool string) func(context.Context, holon.ToolCaller, In) 
 		if result.IsError || result.NeedsInput() {
 			return out, &clientError{tool, result}
 		}
-		data, err := json.Marshal(result.StructuredContent)
-		if err != nil {
-			return out, err
-		}
-		return out, json.Unmarshal(data, &out)
+		return decode[Out](result.StructuredContent)
 	}
 }
 
@@ -232,7 +228,7 @@ func TestTaskBetweenApps(t *testing.T) {
 	if _, err := holon.NewTaskFunc(session, hello).Start(t.Context(), shopIn{"sf"}); err == nil || err.Error() != "shop.hello ran, but not as a task" {
 		t.Errorf("start of a function that is no task: %v", err)
 	}
-	web := holon.MustNewApp(holon.AppConfig{Name: "com.example/web", Version: "1", Description: "Starts exports"})
+	web := orders("")
 	reads := web.Fn.Read("Start an export.", func(ctx context.Context, in shopIn) (string, error) {
 		exports := holon.NewTaskFunc(session, export)
 		_, err := exports.Start(ctx, in)

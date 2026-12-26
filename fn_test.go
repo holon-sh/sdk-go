@@ -218,9 +218,7 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[sample](holon.WithPage("user")), "invalid page visibility"},
 		{reading[after](holon.WithNow[after](nil)), "nil function"},
 		{reading[after](holon.WithNow(func(context.Context, sample) (holon.Cursor, error) { return "", nil })), "WithNow expects"},
-		{func(fn holon.Fn) {
-			fn.Write("T.", func(holon.WriteContext, sample) (sample, error) { return sample{}, nil }, holon.WithName("f"), holon.WithTask[sample](nil, nil))
-		}, "returns the id of the task"},
+		{reading[sample](holon.WithTask[sample](nil, nil)), "returns the id of the task"},
 		{reading[string](holon.WithTask[sample](nil, nil), holon.WithNow[string](nil)), "rows at once and not the id of a task"},
 		{sourcing[sample, []row](), "Since holon.Cursor"},
 		{sourcing[holon.NoInput, []row](), "Since holon.Cursor"},
