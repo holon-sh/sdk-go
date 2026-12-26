@@ -41,8 +41,8 @@ type Cursor string
 // a place as an optional field of type [Cursor] named "since", and returns the rows after it, oldest first, as its only
 // list. Each row has an "id", a string or a whole number, which is its place. Without since it returns the first page.
 //
-// now returns the id of the newest row, or an empty Cursor if there are no rows. A new subscriber starts there, so it gets
-// only what comes next. now sees the caller's arguments and refuses a subscription by returning a [ToolError].
+// now returns the place of the newest row, or an empty Cursor if there are no rows. A new subscriber starts there, so it
+// gets only what comes next. now sees the caller's arguments and refuses a subscription by returning a [ToolError].
 //
 // The write that causes an event declares nothing: it stores the row. Holon reads again when a write ends or the app calls
 // [App.Changed], and at least once a minute. Rows must become visible in the order of their places, or one is missed, and
@@ -185,8 +185,8 @@ func Subscribe[Row, In, Out any](ctx context.Context, caller ToolCaller, call fu
 	return s, nil
 }
 
-// Cursor returns where the subscription is: the ID of the event that All yielded last, or where it started. Save it at once
-// and after each event, and a later [Subscribe] with it goes on from there. It is "start" for a source that has no rows yet.
+// Cursor returns where the subscription is: after the event that All yielded last, or where it started. Save it at once
+// and after each event, and a later [Subscribe] with it goes on from there.
 func (s *Subscription[Row]) Cursor() Cursor {
 	s.mu.Lock()
 	defer s.mu.Unlock()

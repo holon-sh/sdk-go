@@ -207,7 +207,7 @@ func reserveNewOrders(ctx context.Context) error {
 		if err := reserveStock(ctx, event.Data.Id); err != nil { // safe to repeat: an order can come again
 			return err
 		}
-		if err := saveCursor(ctx, string(placed.Cursor())); err != nil { // the ID of this order
+		if err := saveCursor(ctx, string(placed.Cursor())); err != nil { // now the place right after this order
 			return err
 		}
 	}
