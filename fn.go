@@ -75,12 +75,12 @@ func (f Func[In, Out]) Name() string { return f.name }
 
 // Read declares a function that changes nothing.
 func (f Fn) Read[In, Out any](description string, function func(context.Context, In) (Out, error), opts ...ReadOption) Func[In, Out] {
-	return offer(f.app, effectRead, description, function, nil, function, configured(opts, ReadOption.applyRead))
+	return offer(f.app, description, function, nil, function, configured(effectRead, opts, ReadOption.applyRead))
 }
 
 // Write declares a function that changes something.
 func (f Fn) Write[In, Out any](description string, function func(WriteContext, In) (Out, error), opts ...MutatingOption) Func[In, Out] {
-	return offer(f.app, effectDestructive, description, function, nil, writes(function), configured(opts, MutatingOption.applyWrite))
+	return offer(f.app, description, function, nil, writes(function), configured(effectDestructive, opts, MutatingOption.applyWrite))
 }
 
 // WriteConfirmed declares a function that changes something once the caller accepts the question confirm asks.
@@ -90,9 +90,9 @@ func (f Fn) WriteConfirmed[In, Out any](
 	confirm func(context.Context, In) (Question, error),
 	opts ...MutatingOption,
 ) Func[In, Out] {
-	cfg := configured(opts, MutatingOption.applyWrite)
+	cfg := configured(effectDestructive, opts, MutatingOption.applyWrite)
 	cfg.confirms = true
-	return offer(f.app, effectDestructive, description, function, confirm, writes(function), cfg)
+	return offer(f.app, description, function, confirm, writes(function), cfg)
 }
 
 // offered is what an app keeps of a function it offers.
@@ -102,12 +102,12 @@ type offered struct {
 }
 
 type config struct {
+	effect         effect
 	name           string
 	title          string
 	page           bool
 	pageVisibility []string
 	idempotent     bool
-	additive       bool
 	contentType    reflect.Type
 	contentFn      func(any) string
 	meta           map[string]any
@@ -183,11 +183,11 @@ func WithIdempotent() MutatingOption {
 
 // WithNonDestructive marks a Write function as only adding. It cannot be passed to Read.
 func WithNonDestructive() MutatingOption {
-	return mutatingOption(func(c *config) { c.additive = true })
+	return mutatingOption(func(c *config) { c.effect = effectWrite })
 }
 
-func configured[O any](opts []O, apply func(O, *config)) config {
-	var cfg config
+func configured[O any](does effect, opts []O, apply func(O, *config)) config {
+	cfg := config{effect: does}
 	for _, o := range opts {
 		apply(o, &cfg)
 	}
@@ -202,16 +202,12 @@ type WriteContext interface {
 	declaredWrite()
 }
 
-func requireWrite(ctx context.Context) {
-	if r := runningIn(ctx); r.effect < effectWrite {
-		panic(fmt.Sprintf("holon: WriteContext used inside a %s function", r.effect))
-	}
-}
-
 func verifyWrite(ctx context.Context) {
 	if w, ok := ctx.(WriteContext); ok {
 		w.declaredWrite()
-		requireWrite(ctx)
+		if r := runningIn(ctx); r.effect < effectWrite {
+			panic(fmt.Sprintf("holon: WriteContext used inside a %s function", r.effect))
+		}
 	}
 }
 
@@ -226,15 +222,6 @@ func (w *writing) declaredWrite() {
 	if w == nil || w.callContext == nil || w.ended == nil || w.ended.Load() {
 		panic("holon: unsealed WriteContext")
 	}
-	requireWrite(w.callContext)
-}
-
-func runWrite[In, Out any](ctx context.Context, in In, function func(WriteContext, In) (Out, error)) (Out, error) {
-	ended := new(atomic.Bool)
-	defer ended.Store(true)
-	w := &writing{ctx, ended}
-	w.declaredWrite()
-	return function(w, in)
 }
 
 // Question is what a confirmation callback asks the caller before a function runs. The zero Question asks nothing, and
@@ -257,12 +244,15 @@ func (q Question) Typed(text string) Question {
 }
 
 func writes[In, Out any](function func(WriteContext, In) (Out, error)) func(context.Context, In) (Out, error) {
-	return func(ctx context.Context, in In) (Out, error) { return runWrite(ctx, in, function) }
+	return func(ctx context.Context, in In) (Out, error) {
+		ended := new(atomic.Bool)
+		defer ended.Store(true)
+		return function(&writing{ctx, ended}, in)
+	}
 }
 
 func offer[In, Out any](
 	app *App,
-	does effect,
 	description string,
 	named any,
 	confirm func(context.Context, In) (Question, error),
@@ -270,9 +260,6 @@ func offer[In, Out any](
 	cfg config,
 ) Func[In, Out] {
 	name := cmp.Or(cfg.name, inferFuncName(named))
-	if cfg.additive && does != effectRead {
-		does = effectWrite
-	}
 	fail := func(format string, args ...any) { panic(fmt.Errorf("holon: "+format, args...)) }
 	switch {
 	case name == "":
@@ -303,7 +290,7 @@ func offer[In, Out any](
 		}
 		meta[k] = v
 	}
-	marks := map[string]any{"effect": does.String(), "output": outputKind, "confirm": cfg.confirms}
+	marks := map[string]any{"effect": cfg.effect.String(), "output": outputKind, "confirm": cfg.confirms}
 	if cfg.task {
 		marks["task"] = true
 	}
@@ -337,9 +324,9 @@ func offer[In, Out any](
 	if inline > 0 {
 		fileApps.Store(app.server, app)
 	}
-	hints := &mcp.ToolAnnotations{ReadOnlyHint: does == effectRead, IdempotentHint: cfg.idempotent}
-	if does != effectRead {
-		hints.DestructiveHint = new(does == effectDestructive)
+	hints := &mcp.ToolAnnotations{ReadOnlyHint: cfg.effect == effectRead, IdempotentHint: cfg.idempotent}
+	if cfg.effect != effectRead {
+		hints.DestructiveHint = new(cfg.effect == effectDestructive)
 	}
 	if _, taken := app.functions.LoadOrStore(name, offered{inline: int64(inline), now: cfg.now != nil}); taken {
 		fail("duplicate function name %q", name)
@@ -381,10 +368,10 @@ func offer[In, Out any](
 			}
 		}
 		readable = true
-		if does != effectRead {
+		if cfg.effect != effectRead {
 			defer app.Changed(ctx)
 		}
-		out, err := run(context.WithValue(ctx, runningKey{}, running{name, does}), in)
+		out, err := run(context.WithValue(ctx, runningKey{}, running{name, cfg.effect}), in)
 		if err != nil {
 			return nil, err
 		}
@@ -456,13 +443,12 @@ func packSuccess[Out any](out Out, outputKind string, validateOut func(json.RawM
 		}
 		text = string(encoded)
 		if outputKind == "value" {
-			structured = json.RawMessage(`{"result":` + text + `}`)
-		} else {
-			structured = json.RawMessage(encoded)
+			encoded = []byte(`{"result":` + text + `}`)
 		}
-		if err := validateOut(structured.(json.RawMessage)); err != nil {
+		if err := validateOut(encoded); err != nil {
 			return nil, fmt.Errorf("output validation error: %w", err)
 		}
+		structured = json.RawMessage(encoded)
 	}
 	if contentFn != nil {
 		text = contentFn(out)
