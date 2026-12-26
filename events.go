@@ -249,11 +249,11 @@ type Subscription[Row any] struct {
 // function's refusal as an error. The subscription is made as a plain call is, so one in a function that answers a request
 // ends with the request.
 func Subscribe[Row, In, Out any](ctx context.Context, caller ToolCaller, call func(context.Context, ToolCaller, In) (Out, error), in In) (*Subscription[Row], error) {
-	p, session, err := peerOf(ctx, caller)
+	p, session, err := peerOf(caller)
 	if err != nil {
 		return nil, err
 	}
-	params, err := paramsOf(ctx, call, in)
+	params, err := paramsOf(func(c ToolCaller) error { _, err := call(ctx, c, in); return err })
 	if err != nil {
 		return nil, err
 	}
@@ -329,11 +329,6 @@ type eventNotice struct {
 	Error       *jsonrpc.Error  `json:"error"`
 }
 
-// terminated is why a subscription ended for good.
-type terminated struct{ error }
-
-func (t terminated) Unwrap() error { return t.error }
-
 // read opens one stream at the cursor and reads it for [Subscription.follow].
 func (s *Subscription[Row]) read(ctx context.Context, tell func(*Event[Row]) bool) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -372,10 +367,10 @@ func (s *Subscription[Row]) read(ctx context.Context, tell func(*Event[Row]) boo
 		case "notifications/events/event":
 			event = &Event[Row]{ID: notice.EventID}
 			if err := json.Unmarshal(notice.Data, &event.Data); err != nil {
-				return terminated{fmt.Errorf("%s.%s: event %q: %w", s.peer.name, s.name, notice.EventID, err)}
+				return refusal{fmt.Errorf("%s.%s: event %q: %w", s.peer.name, s.name, notice.EventID, err)}
 			}
 		case "notifications/events/terminated":
-			return terminated{notice.Error}
+			return refusal{notice.Error}
 		default:
 			continue
 		}
