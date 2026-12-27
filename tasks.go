@@ -24,7 +24,6 @@ const (
 	taskHoldWindow      = 45 * time.Second
 	taskHoldPollStep    = 250 * time.Millisecond
 	taskHoldPollMax     = time.Second
-	taskFutureSkewMs    = 60_000
 	stillRunningMessage = "Still running. It goes on; do not start it again."
 )
 
@@ -119,19 +118,17 @@ func (t *Task[Out]) Status(ctx context.Context) (*TaskState[Out], error) {
 	if err != nil {
 		return nil, err
 	}
-	if task.Status == TaskWorking {
-		return &TaskState[Out]{Status: TaskWorking, Message: task.StatusMessage}, nil
+	switch {
+	case task.Status == TaskWorking || task.Status == TaskCancelled:
+		return &TaskState[Out]{Status: task.Status, Message: task.StatusMessage}, nil
+	case task.Error != nil:
+		return &TaskState[Out]{Status: TaskFailed, Message: task.Error.Message}, nil
 	}
 	res, err := task.outcome(p.name)
-	rpcErr, isRPC := errors.AsType[*jsonrpc.Error](err)
-	switch {
-	case errors.Is(err, ErrTaskCancelled):
-		return &TaskState[Out]{Status: TaskCancelled}, nil
-	case isRPC:
-		return &TaskState[Out]{Status: TaskFailed, Message: rpcErr.Message}, nil
-	case err != nil:
+	if err != nil {
 		return nil, err
-	case res.IsError:
+	}
+	if res.IsError {
 		return &TaskState[Out]{Status: TaskFailed, Message: textContent(res)}, nil
 	}
 	val, err := t.decode(res)
@@ -187,17 +184,22 @@ type taskWire struct {
 	LastUpdatedAt  time.Time           `json:"lastUpdatedAt"`
 	TTLMs          *int64              `json:"ttlMs"`
 	PollIntervalMs int64               `json:"pollIntervalMs,omitempty"`
+	InputRequests  json.RawMessage     `json:"inputRequests,omitempty"`
 	Result         *mcp.CallToolResult `json:"result,omitempty"`
 	Error          *jsonrpc.Error      `json:"error,omitempty"`
 }
 
-// outcome returns the result of a task that has ended, or how it ended without one.
+// outcome returns the result of a task that has ended or waits for input, or how it ended without one.
 func (t *taskWire) outcome(app string) (*mcp.CallToolResult, error) {
 	switch {
 	case t.Status == TaskCompleted && t.Result != nil:
 		return t.Result, nil
 	case t.Status == TaskFailed && t.Error != nil:
 		return nil, t.Error
+	case t.InputRequests != nil:
+		asks := new(mcp.CallToolResult) // only its JSON can say so
+		err := json.Unmarshal(fmt.Appendf(nil, `{"resultType": "input_required", "inputRequests": %s}`, t.InputRequests), asks)
+		return asks, err
 	case t.Status == TaskCancelled:
 		return nil, ErrTaskCancelled
 	}
@@ -267,6 +269,7 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 
 	runBounded := func(fn func(context.Context)) (released bool, err error) {
 		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -274,16 +277,12 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 		}()
 		select {
 		case <-done:
-			cancel()
 			return false, nil
 		case <-shuttingDown:
-			cancel()
 			return true, nil
 		case <-deadline.C:
-			cancel()
 			return true, nil
 		case <-ctx.Done():
-			cancel()
 			return false, ctx.Err()
 		}
 	}
@@ -336,18 +335,14 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 		default:
 			return nil, fmt.Errorf("holon: %s task returned invalid status %q", function.name, state.Status)
 		}
-		poll := time.NewTimer(min(taskHoldPollMax, taskHoldPollStep*time.Duration(step)))
 		select {
 		case <-shuttingDown:
-			poll.Stop()
 			return stillRunning(), nil
 		case <-deadline.C:
-			poll.Stop()
 			return stillRunning(), nil
 		case <-ctx.Done():
-			poll.Stop()
 			return nil, ctx.Err()
-		case <-poll.C:
+		case <-time.After(min(taskHoldPollMax, taskHoldPollStep*time.Duration(step))):
 		}
 	}
 }
@@ -385,8 +380,8 @@ func (a *App) aboutTask(ctx context.Context, id string, ask func(ctx context.Con
 		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: noTask}
 	}
 	function := a.function(parts[1])
-	began, parseErr := strconv.ParseInt(parts[2], 10, 64)
-	if function == nil || function.task == nil || parseErr != nil || began <= 0 || began > time.Now().UnixMilli()+taskFutureSkewMs {
+	began, _ := strconv.ParseInt(parts[2], 10, 64)
+	if function == nil || function.task == nil {
 		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: noTask}
 	}
 	refusal, err := handler(parts[1]+"'s task", func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -422,10 +417,7 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 		}
 		return err
 	})
-	if err != nil {
-		return nil, err
-	}
-	return answer, nil
+	return answer, err
 }
 
 // cancelTask answers tasks/cancel once the task's cancel callback has returned.
