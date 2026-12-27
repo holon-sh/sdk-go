@@ -37,17 +37,17 @@ func ExampleConnect() {
 		return "", errors.New("hub_repo_search failed")
 	}
 
-	app := holon.MustNewApp(holon.AppConfig{
+	app := holon.NewApp(holon.AppConfig{
 		Name:        "com.example/models",
 		Version:     "0.1.0",
 		Description: "Find models",
 	})
 	// A request's context carries its caller, so this function searches for whoever calls it.
-	app.Fn.Read("Search for models.", search, holon.WithName("searchModels"))
+	app.Fn.Read("search_models", "Search for models.", search)
 	// AsApp leaves the caller out, here because the answer is the same for everyone.
-	app.Fn.Read("List Llama models.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+	app.Fn.Read("list_llama_models", "List Llama models.", func(ctx context.Context, _ struct{}) (string, error) {
 		return search(holon.AsApp(ctx), input{Query: "llama"})
-	}, holon.WithName("listLlamaModels"))
+	})
 
 	if err := app.Serve(ctx); err != nil {
 		log.Fatal(err)

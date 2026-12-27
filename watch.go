@@ -47,8 +47,8 @@ func (a *App) Changed(ctx context.Context) {
 	})
 }
 
-// Watch calls another app's read, yields its answer, and yields again each time the answer changes. It is for the clients
-// that holon types generate, whose Watches has a method for each read.
+// Watch calls another app's read, yields its answer, and yields again each time the answer changes. It is for the
+// clients that holon types generate.
 //
 // It calls again when the app says that something in it changed, and at least once a minute. An error is the last thing it
 // yields: how the function refused the call, as from a plain call, or ctx.Err() once ctx has ended. When the function

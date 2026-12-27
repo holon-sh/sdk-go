@@ -40,32 +40,29 @@ func confirmCancel(ctx context.Context, in OrderID) (holon.Question, error) {
 }
 
 // cancelOrder runs once the caller accepts.
-func cancelOrder(ctx holon.WriteContext, in OrderID) (holon.NoOutput, error) {
+func cancelOrder(ctx context.Context, in OrderID) error {
 	_, err := db.ExecContext(ctx, "DELETE FROM orders WHERE id = $1", in.ID)
-	return holon.NoOutput{}, err
+	return err
 }
 
 // An app declares each function by what it can do, and [App.Serve] serves them all.
 func Example() {
-	app := holon.MustNewApp(holon.AppConfig{
+	app := holon.NewApp(holon.AppConfig{
 		Name:        "com.example/orders",
 		Version:     "0.1.0",
 		Description: "Find and cancel orders",
 	})
-	find := app.Fn.Read("Find an order.", findOrder)
-	cancel := app.Fn.WriteConfirmed("Cancel an order.", cancelOrder, confirmCancel)
+	find := app.Fn.Read("find_order", "Find an order.", findOrder)
+	cancel := app.Fn.Write("cancel_order", "Cancel an order.", holon.Void(cancelOrder)).
+		Confirm(confirmCancel)
 
 	fmt.Println(find.Name(), cancel.Name())
-	// Output: findOrder cancelOrder
-}
-
-type OrdersAfter struct {
-	Since holon.Cursor `json:"since,omitempty"`
+	// Output: find_order cancel_order
 }
 
 // ordersPlaced compares places, so an order that is deleted later leaves no gap.
-func ordersPlaced(ctx context.Context, in OrdersAfter) ([]Order, error) {
-	rows, err := db.QueryContext(ctx, "SELECT id, item FROM orders WHERE id > $1 ORDER BY id LIMIT 100", in.Since)
+func ordersPlaced(ctx context.Context, _ struct{}, since string) ([]Order, error) {
+	rows, err := db.QueryContext(ctx, "SELECT id, item FROM orders WHERE id > $1 ORDER BY id LIMIT 100", since)
 	if err != nil {
 		return nil, err
 	}
@@ -81,19 +78,19 @@ func ordersPlaced(ctx context.Context, in OrdersAfter) ([]Order, error) {
 	return orders, rows.Err()
 }
 
-func newestOrder(ctx context.Context, _ OrdersAfter) (newest holon.Cursor, err error) {
+func newestOrder(ctx context.Context, _ struct{}) (newest string, err error) {
 	return newest, db.QueryRowContext(ctx, "SELECT coalesce(max(id), '') FROM orders").Scan(&newest)
 }
 
-// An event source is a read that takes a place and returns the rows after it.
-func ExampleWithNow() {
-	app := holon.MustNewApp(holon.AppConfig{
+// An event source takes a poll callback and a now callback and appears only on events/list and events/poll.
+func ExampleApp_Event() {
+	app := holon.NewApp(holon.AppConfig{
 		Name:        "com.example/orders",
 		Version:     "0.1.0",
 		Description: "Find and cancel orders",
 	})
-	placed := app.Fn.Read("Orders placed, oldest first.", ordersPlaced, holon.WithNow(newestOrder))
+	app.Event("order_placed", "Orders placed, oldest first.", ordersPlaced, newestOrder)
 
-	fmt.Println(placed.Name())
-	// Output: ordersPlaced
+	fmt.Println(app.Err())
+	// Output: <nil>
 }

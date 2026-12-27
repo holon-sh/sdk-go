@@ -98,17 +98,17 @@ func text(result *mcp.CallToolResult) string {
 
 func TestListedFileFunctions(t *testing.T) {
 	app := orders("")
-	app.Fn.Read("File a report.", fileReport)
-	app.Fn.Read("Export orders.", exportOrders)
-	app.Fn.Read("Scan pages.", func(context.Context, scan) (string, error) { return "", nil }, holon.WithName("scan"))
-	app.Fn.Write("Add a note.", func(holon.WriteContext, struct {
+	app.Fn.Read("fileReport", "File a report.", fileReport)
+	app.Fn.Read("exportOrders", "Export orders.", exportOrders)
+	app.Fn.Read("scan", "Scan pages.", func(context.Context, scan) (string, error) { return "", nil })
+	app.Fn.Write("note", "Add a note.", func(context.Context, struct {
 		Text   string       `json:"text"`
 		Order  string       `json:"order,omitempty"`
 		Label  files.File   `json:"label,omitzero" maxSize:"4"`
 		Photos []files.File `json:"photos,omitempty" maxSize:"4" maxItems:"2"`
 	}) (filed, error) {
 		return filed{}, nil
-	}, holon.WithName("note"), holon.WithTitle("Note"))
+	})
 	session := connect(t, holontest.New(t, app))
 	if got, _ := json.Marshal(session.InitializeResult().Capabilities.Extensions[extension]); string(got) != `{"maxInlineBytes":4500000}` {
 		t.Errorf("settings = %s", got)
@@ -159,14 +159,14 @@ func TestListedFileFunctions(t *testing.T) {
 func TestFileArguments(t *testing.T) {
 	var asked atomic.Int32
 	app := orders("")
-	app.Fn.WriteConfirmed("File a report.", func(ctx holon.WriteContext, in filing) (filed, error) { return fileReport(ctx, in) },
+	app.Fn.Write("file", "File a report.", fileReport).Confirm(
 		func(ctx context.Context, in filing) (holon.Question, error) {
 			asked.Add(1)
 			if _, err := in.Report.Open(ctx); err == nil {
 				t.Error("confirm read the file")
 			}
 			return holon.Question{}, nil
-		}, holon.WithName("file"))
+		})
 	session := connect(t, holontest.New(t, app))
 	pdf, photo := []byte("%PDF"), sent("p", "a.png", "image/png", 4, []byte("\x89PNG"))
 	for _, tc := range []struct {
@@ -211,11 +211,11 @@ func TestFileArguments(t *testing.T) {
 
 func TestReceivedFileNames(t *testing.T) {
 	app := orders("")
-	app.Fn.Read("Name a file.", func(_ context.Context, in struct {
+	app.Fn.Read("name", "Name a file.", func(_ context.Context, in struct {
 		File files.File `json:"file" maxSize:"1"`
 	}) (string, error) {
 		return in.File.Name, nil
-	}, holon.WithName("name"))
+	})
 	session := connect(t, holontest.New(t, app))
 	for uri, want := range map[string]string{"https://x.org/dl/q3%20a.csv?sig=a/b#c": "q3 a.csv", "note://hello.md": "hello.md", "file:///%": ""} {
 		returned := files.Downloads(&mcp.CallToolResult{Content: []mcp.Content{&mcp.EmbeddedResource{Resource: &mcp.ResourceContents{URI: uri, Text: "hi"}}}})
@@ -243,11 +243,11 @@ func TestReceivedFileNames(t *testing.T) {
 func TestReturnedFile(t *testing.T) {
 	var closed atomic.Bool
 	app := orders("")
-	exports := app.Fn.Read("Export orders.", func(_ context.Context, in export) (files.File, error) {
+	exports := app.Fn.Read("export", "Export orders.", func(_ context.Context, in export) (files.File, error) {
 		return files.Reader(in.Name, in.Type, in.Size, &closing{
 			ReadCloser: io.NopCloser(strings.NewReader(content(max(4, int(in.Size))))), close: func() { closed.Store(true) },
 		}), nil
-	}, holon.WithName("export"))
+	})
 	client := holontest.New(t, app)
 	returned, err := holontest.Call(t.Context(), client, exports, export{"q3 orders.csv", "text/csv", 12 << 20})
 	if err != nil {
@@ -282,7 +282,7 @@ func TestReturnedFile(t *testing.T) {
 
 func TestFilesBetweenApps(t *testing.T) {
 	app := orders("")
-	app.Fn.Read("Export orders.", exportOrders)
+	app.Fn.Read("exportOrders", "Export orders.", exportOrders)
 	sum := sha256.Sum256([]byte(content(1 << 20)))
 	digest := `"digest":{"algorithm":"sha-256","value":"` + base64.RawURLEncoding.EncodeToString(sum[:]) + `"}`
 	app.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -304,8 +304,8 @@ func TestFilesBetweenApps(t *testing.T) {
 		t.Errorf("exported %d files", len(returned))
 	}
 
-	app.Fn.WriteConfirmed("File a report.", func(ctx holon.WriteContext, in filing) (filed, error) { return fileReport(ctx, in) },
-		func(context.Context, filing) (holon.Question, error) { return holon.Ask("File it?"), nil }, holon.WithName("file"))
+	app.Fn.Write("file", "File a report.", fileReport).Confirm(
+		func(context.Context, filing) (holon.Question, error) { return holon.Ask("File it?"), nil })
 	if listed, err := reports.ListTools(t.Context(), nil); err != nil || len(listed.Tools) != 2 {
 		t.Errorf("tools = %+v, %v", listed, err)
 	}
@@ -338,7 +338,7 @@ func TestFilesBetweenApps(t *testing.T) {
 	}
 
 	other := orders("")
-	other.Fn.Read("Health.", health)
+	other.Fn.Read("health", "Health.", health)
 	if _, err := connectApp(t, other).CallTool(t.Context(), &mcp.CallToolParams{Name: "health", Arguments: map[string]any{"file": files.File{}}}); err == nil || !strings.Contains(err.Error(), "does not take files") {
 		t.Errorf("a file for an app that takes none = %v", err)
 	}

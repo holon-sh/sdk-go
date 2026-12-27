@@ -83,7 +83,7 @@ func inlineBytes(schema *jsonschema.Schema, where string) (float64, error) {
 
 func (a *App) maxInlineBytes() (largest int64) {
 	for _, function := range a.functions.Range {
-		largest = max(largest, function.(offered).inline)
+		largest = max(largest, function.(*offered).inline)
 	}
 	return largest
 }
@@ -195,16 +195,13 @@ func fileUnmarshalers(schema *jsonschema.Schema, readable *bool) *jsonv2.Unmarsh
 	}), inputUnmarshalers)
 }
 
-func embedFile(ctx context.Context, returned file.File, format func(any) string) (*mcp.CallToolResult, error) {
+func embedFile(ctx context.Context, returned file.File) (*mcp.CallToolResult, error) {
 	data, err := file.Read(ctx, returned)
 	if err != nil {
 		return nil, err
 	}
 	name := cmp.Or(returned.Name, "file")
 	text := fmt.Sprintf("%s (%s, %d bytes)", name, returned.MIMEType, returned.Size)
-	if format != nil {
-		text = format(returned)
-	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}, &mcp.EmbeddedResource{
 		Resource: &mcp.ResourceContents{URI: "file:///" + url.PathEscape(name), MIMEType: returned.MIMEType, Blob: data},
 	}}}, nil

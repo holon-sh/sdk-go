@@ -25,9 +25,8 @@ type (
 	placed struct {
 		Store string `json:"store"`
 	}
-	after struct {
-		Store string       `json:"store,omitempty"`
-		Since holon.Cursor `json:"since,omitempty"`
+	storeFilter struct {
+		Store string `json:"store,omitempty"`
 	}
 )
 
@@ -37,41 +36,44 @@ type shop struct {
 	rows  atomic.Pointer[[]row]
 	reads atomic.Int32
 	fail  atomic.Pointer[error] // what the next read returns
-	place holon.Func[placed, holon.NoOutput]
+	place *holon.WriteFn[placed, struct{}]
 }
 
 func newShop() *shop {
-	s := &shop{App: holon.MustNewApp(holon.AppConfig{Name: "com.example/shop", Version: "1", Description: "Takes orders"})}
+	s := &shop{App: holon.NewApp(holon.AppConfig{Name: "com.example/shop", Version: "1", Description: "Takes orders"})}
 	s.rows.Store(&[]row{})
-	s.Fn.Read("List the orders.", func(context.Context, holon.NoInput) ([]row, error) {
+	s.Fn.Read("list", "List the orders.", func(context.Context, struct{}) ([]row, error) {
 		s.reads.Add(1)
 		if fail := s.fail.Swap(nil); fail != nil {
 			return nil, *fail
 		}
 		return *s.rows.Load(), nil
-	}, holon.WithName("list"))
-	s.Fn.Read("Orders placed in a store, oldest first.", func(_ context.Context, in after) ([]row, error) {
-		since, _ := strconv.ParseInt(string(in.Since), 10, 64)
-		return slices.DeleteFunc(slices.Clone(*s.rows.Load()), func(r row) bool { return r.ID <= since }), nil
-	}, holon.WithName("placed"), holon.WithNow(func(_ context.Context, in after) (holon.Cursor, error) {
-		rows := *s.rows.Load()
-		switch {
-		case in.Store == "secret":
-			return "", &holon.ToolError{Message: "You can't see this store."}
-		case in.Store == "broken":
-			return "", errors.New("the database is away")
-		case len(rows) == 0:
-			return "", nil
-		}
-		return holon.Cursor(strconv.FormatInt(rows[len(rows)-1].ID, 10)), nil
-	}))
-	s.place = s.Fn.Write("Place an order.", func(_ holon.WriteContext, in placed) (holon.NoOutput, error) {
+	})
+	s.Event("placed", "Orders placed in a store, oldest first.",
+		func(_ context.Context, _ storeFilter, since string) ([]row, error) {
+			after, _ := strconv.ParseInt(since, 10, 64)
+			return slices.DeleteFunc(slices.Clone(*s.rows.Load()), func(r row) bool { return r.ID <= after }), nil
+		},
+		func(_ context.Context, in storeFilter) (string, error) {
+			rows := *s.rows.Load()
+			switch {
+			case in.Store == "secret":
+				return "", &holon.ToolError{Message: "You can't see this store."}
+			case in.Store == "broken":
+				return "", errors.New("the database is away")
+			case len(rows) == 0:
+				return "", nil
+			}
+			return strconv.FormatInt(rows[len(rows)-1].ID, 10), nil
+		},
+	)
+	s.place = s.Fn.Write("place", "Place an order.", holon.Void(func(_ context.Context, in placed) error {
 		if in.Store == "closed" {
-			return holon.NoOutput{}, errors.New("closed")
+			return errors.New("closed")
 		}
 		s.add()
-		return holon.NoOutput{}, nil
-	}, holon.WithName("place"))
+		return nil
+	}))
 	return s
 }
 
@@ -97,7 +99,7 @@ func watchList(ctx context.Context, session holon.ToolCaller) <-chan answered {
 	answers, start := make(chan answered, 100), time.Now()
 	go func() {
 		defer close(answers)
-		for out, err := range holon.Watch(ctx, session, call[holon.NoInput, struct{ Result []row }]("list"), holon.NoInput{}) {
+		for out, err := range holon.Watch(ctx, session, call[struct{}, struct{ Result []row }]("list"), struct{}{}) {
 			answers <- answered{len(out.Result), err, time.Since(start)}
 		}
 	}()
@@ -185,7 +187,7 @@ func TestWatchEnds(t *testing.T) {
 		if got := <-answers; !errors.Is(got.err, context.DeadlineExceeded) || got.at != 10*time.Second {
 			t.Errorf("end of the context: %+v", got)
 		}
-		for range holon.Watch(t.Context(), session, call[holon.NoInput, struct{ Result []row }]("list"), holon.NoInput{}) {
+		for range holon.Watch(t.Context(), session, call[struct{}, struct{ Result []row }]("list"), struct{}{}) {
 			break
 		}
 		synctest.Wait()

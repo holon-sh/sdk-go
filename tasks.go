@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -18,7 +19,12 @@ const (
 	tasksExtension = "io.modelcontextprotocol/tasks"
 	noTask         = "Task not found"
 	// taskPollRetries is how many failures in a row the wait for a task outlasts, for one to three minutes.
-	taskPollRetries = 10
+	taskPollRetries     = 10
+	taskHoldWindow      = 45 * time.Second
+	taskHoldPollStep    = 250 * time.Millisecond
+	taskHoldPollMax     = time.Second
+	taskFutureSkewMs    = 60_000
+	stillRunningMessage = "Still running. It goes on; do not start it again."
 )
 
 // ErrTaskCancelled says that the task was cancelled.
@@ -34,42 +40,18 @@ const (
 	TaskCancelled TaskStatus = "cancelled"
 )
 
-// TaskState is where a task is, as the get function of [WithTask] reports from the app's own store.
+// TaskState is where a task is, as the status callback of [Tasks.Read] or [Tasks.Write] reports from the app's own
+// store, and as [Task.Status] returns to callers.
 type TaskState[Out any] struct {
 	Status  TaskStatus
 	Message string // how far a working task is, or why a task failed
 	Value   Out    // what callers get of a completed task
 }
 
-// WithTask says that a function starts work and returns the work's id, a string that nobody can guess. The app does the
-// work and keeps its state itself, and callers see it as an MCP [task]. get returns the state, or nil if whoever
-// ctx is a call for has no such task, and cancel stops the work. cancel can be nil. What callers get of the function is
-// the Value of the completed task.
-//
-// [task]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
-func WithTask[Out any](get func(ctx context.Context, id string) (*TaskState[Out], error), cancel func(ctx WriteContext, id string) error) FnOption {
-	return fnOption(func(c *config) {
-		c.task = &taskFuncs{output: outputOf[Out]}
-		if get != nil {
-			c.task.get = func(ctx context.Context, id string) (*TaskState[any], error) {
-				state, err := get(ctx, id)
-				if state == nil || err != nil {
-					return nil, err
-				}
-				return &TaskState[any]{state.Status, state.Message, state.Value}, nil
-			}
-		}
-		if cancel != nil {
-			c.task.cancel = writes(func(ctx WriteContext, id string) (NoOutput, error) { return NoOutput{}, cancel(ctx, id) })
-		}
-	})
-}
-
-// taskFuncs is what [WithTask] says of a function.
 type taskFuncs struct {
-	output func(name string, cfg config) (output, error)
+	output func(name string) (output, error)
 	get    func(context.Context, string) (*TaskState[any], error)
-	cancel func(context.Context, string) (NoOutput, error)
+	cancel func(context.Context, string) error
 }
 
 // ToolCaller calls a server's tools. The one that the clients of holon types generate need for tasks, watches and events is
@@ -78,22 +60,20 @@ type ToolCaller interface {
 	CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error)
 }
 
-// TaskFunc is another app's function that is declared [WithTask]. The Tasks client that holon types generate writes has
-// one for each.
-type TaskFunc[In, Out any] struct {
-	caller ToolCaller
-	call   func(context.Context, ToolCaller, In) (Out, error)
-}
-
-// NewTaskFunc returns the task function that call calls plainly. It is for the clients that holon types generate.
-func NewTaskFunc[In, Out any](caller ToolCaller, call func(context.Context, ToolCaller, In) (Out, error)) TaskFunc[In, Out] {
-	return TaskFunc[In, Out]{caller, call}
-}
-
-// Start calls the function and returns its task without waiting for the result, as a plain call does. The work goes on
-// when ctx ends. If Start fails without an answer, such as when the connection is lost, the work may still have started.
-func (f TaskFunc[In, Out]) Start(ctx context.Context, in In) (*Task[Out], error) {
-	p, session, params, err := prepareCall(ctx, f.caller, f.call, in)
+// StartTask calls a peer's task tool and returns its handle without waiting for completion. The work goes on when ctx
+// ends. It is for the clients that holon types generate.
+func StartTask[In, Out any](
+	ctx context.Context,
+	caller ToolCaller,
+	tool string,
+	in In,
+	decode func(*mcp.CallToolResult) (Out, error),
+) (*Task[Out], error) {
+	p, session, err := peerOf(caller)
+	if err != nil {
+		return nil, err
+	}
+	params, err := p.outgoing(ctx, session, &mcp.CallToolParams{Name: tool, Arguments: in})
 	if err != nil {
 		return nil, err
 	}
@@ -102,34 +82,63 @@ func (f TaskFunc[In, Out]) Start(ctx context.Context, in In) (*Task[Out], error)
 		return nil, err
 	}
 	if id == "" {
-		if _, err := f.call(ctx, givenResult(result), in); err != nil {
+		if _, err := decode(result); err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%s.%s ran, but not as a task", p.name, params.Name)
+		return nil, fmt.Errorf("%s.%s ran, but not as a task", p.name, tool)
 	}
-	return f.Get(id), nil
+	return TaskOf(caller, tool, id, decode), nil
 }
 
-// Get returns the task that [Task.ID] gave id. It asks nothing, so an ID that is not a task's shows in the first call.
-func (f TaskFunc[In, Out]) Get(id string) *Task[Out] {
-	return &Task[Out]{id: id, caller: f.caller, decode: func(ctx context.Context, result *mcp.CallToolResult, err error) (Out, error) {
-		if err != nil {
-			return *new(Out), err
-		}
-		return f.call(ctx, givenResult(result), *new(In))
-	}}
+// TaskOf returns the task handle for an existing task ID without making a network call. It is for the clients that
+// holon types generate.
+func TaskOf[Out any](caller ToolCaller, tool, id string, decode func(*mcp.CallToolResult) (Out, error)) *Task[Out] {
+	return &Task[Out]{id: id, tool: tool, caller: caller, decode: decode}
 }
 
-// Task is a task that another app's function started. Its ID can be saved, and [TaskFunc.Get] gives the task again later,
+// Task is a task that another app's function started. Its ID can be saved, and [TaskOf] returns a handle for it later,
 // in another request or process.
 type Task[Out any] struct {
 	id     string
+	tool   string
 	caller ToolCaller
-	decode func(context.Context, *mcp.CallToolResult, error) (Out, error)
+	decode func(*mcp.CallToolResult) (Out, error)
 }
 
 // ID returns the task's ID.
 func (t *Task[Out]) ID() string { return t.id }
+
+// Status asks once how the task is. It returns [TaskState] for working, completed, failed, and cancelled tasks.
+func (t *Task[Out]) Status(ctx context.Context) (*TaskState[Out], error) {
+	p, _, err := peerOf(t.caller)
+	if err != nil {
+		return nil, err
+	}
+	task, err := p.task(ctx, t.id)
+	if err != nil {
+		return nil, err
+	}
+	if task.Status == TaskWorking {
+		return &TaskState[Out]{Status: TaskWorking, Message: task.StatusMessage}, nil
+	}
+	res, err := task.outcome(p.name)
+	rpcErr, isRPC := errors.AsType[*jsonrpc.Error](err)
+	switch {
+	case errors.Is(err, ErrTaskCancelled):
+		return &TaskState[Out]{Status: TaskCancelled}, nil
+	case isRPC:
+		return &TaskState[Out]{Status: TaskFailed, Message: rpcErr.Message}, nil
+	case err != nil:
+		return nil, err
+	case res.IsError:
+		return &TaskState[Out]{Status: TaskFailed, Message: textContent(res)}, nil
+	}
+	val, err := t.decode(res)
+	if err != nil {
+		return nil, err
+	}
+	return &TaskState[Out]{Status: TaskCompleted, Value: val}, nil
+}
 
 // Result waits for the task to end and returns its value. A failed task is an error as from a plain call of a function
 // that refused, a cancelled one is [ErrTaskCancelled], and one that the app does not know is a [jsonrpc.Error]. The end of
@@ -140,34 +149,24 @@ func (t *Task[Out]) Result(ctx context.Context) (out Out, err error) {
 		return out, err
 	}
 	result, err := p.finished(ctx, t.id)
-	return t.decode(ctx, result, err)
-}
-
-// Poll asks once whether the task has ended. If done is true, the other results are those of [Task.Result]. If it is
-// false, the task is still running, unless err says why that isn't known.
-func (t *Task[Out]) Poll(ctx context.Context) (out Out, done bool, err error) {
-	p, _, err := peerOf(t.caller)
 	if err != nil {
-		return out, false, err
+		return out, err
 	}
-	task, err := p.task(ctx, t.id)
-	if err != nil || task.Status == TaskWorking {
-		return out, false, err
-	}
-	result, err := task.outcome(p.name)
-	out, err = t.decode(ctx, result, err)
-	return out, true, err
+	return t.decode(result)
 }
 
 // Cancel asks the app to stop the work, which may end otherwise all the same.
 func (t *Task[Out]) Cancel(ctx context.Context) error {
 	p, session, err := peerOf(t.caller)
-	if err == nil {
-		err = p.check(ctx, session, "tasks/cancel")
+	if err != nil {
+		return err
 	}
-	if err == nil {
-		_, err = p.request(ctx, "tasks/cancel", t.id, map[string]any{"taskId": t.id})
+	if tool, _, _ := strings.Cut(cmp.Or(t.tool, t.id), ":"); tool != "" {
+		if err := p.check(ctx, session, tool); err != nil {
+			return err
+		}
 	}
+	_, err = p.request(ctx, "tasks/cancel", t.id, map[string]any{"taskId": t.id})
 	return err
 }
 
@@ -237,17 +236,78 @@ func (p *peer) finished(ctx context.Context, id string) (*mcp.CallToolResult, er
 	}
 }
 
-func givenResult(result *mcp.CallToolResult) toolCallerFunc {
-	return func(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error) { return result, nil }
+func textContent(result *mcp.CallToolResult) string {
+	for _, c := range result.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			return tc.Text
+		}
+	}
+	return ""
+}
+
+func stillRunning() *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		IsError: true,
+		Content: []mcp.Content{&mcp.TextContent{Text: stillRunningMessage}},
+	}
+}
+
+// holdTask waits up to 45s for a task started by a client that does not support MCP tasks, emitting progress
+// notifications when requested and releasing immediately if the server begins shutting down.
+func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *offered, rawID string) (*mcp.CallToolResult, error) {
+	deadline := time.NewTimer(taskHoldWindow)
+	defer deadline.Stop()
+	shuttingDown, _ := ctx.Value(shuttingDownKey{}).(<-chan struct{})
+	progressToken := req.Params.GetProgressToken()
+	for step := 1; ; step++ {
+		state, err := function.task.get(context.WithValue(ctx, runningKey{}, running{function.name + "'s status", effectRead}), rawID)
+		if err != nil {
+			return nil, err
+		}
+		if state == nil {
+			return stillRunning(), nil
+		}
+		switch state.Status {
+		case TaskCompleted:
+			return function.output.pack(ctx, state.Value)
+		case TaskFailed:
+			return failure(ctx, function.name, &ToolError{Message: state.Message})
+		case TaskCancelled:
+			return failure(ctx, function.name, &ToolError{Message: function.name + " was cancelled."})
+		case TaskWorking:
+			if progressToken != nil && req.Session != nil {
+				_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
+					ProgressToken: progressToken,
+					Progress:      float64(step),
+					Message:       state.Message,
+				})
+			}
+		default:
+			return nil, fmt.Errorf("holon: %s task returned invalid status %q", function.name, state.Status)
+		}
+		poll := time.NewTimer(min(taskHoldPollMax, taskHoldPollStep*time.Duration(step)))
+		select {
+		case <-shuttingDown:
+			poll.Stop()
+			return stillRunning(), nil
+		case <-deadline.C:
+			poll.Stop()
+			return stillRunning(), nil
+		case <-ctx.Done():
+			poll.Stop()
+			return nil, ctx.Err()
+		case <-poll.C:
+		}
+	}
 }
 
 var taskID = regexp.MustCompile(`(?s)^([^:]+):(\d{1,14}):(.*)$`)
 
 // started answers a call of a function that started a task. The task's ID carries what taskAt needs to know of it: the
 // function, by whose access rules Holon lets a caller ask about the task, and when it began.
-func started(function string, id any) *mcp.CallToolResult {
+func started(function, id string) *mcp.CallToolResult {
 	began := time.Now().UnixMilli()
-	return &mcp.CallToolResult{StructuredContent: taskAt(fmt.Sprintf("%s:%d:%v", function, began, id), began, "task")}
+	return &mcp.CallToolResult{StructuredContent: taskAt(fmt.Sprintf("%s:%d:%s", function, began, id), began, "task")}
 }
 
 func taskAt(id string, began int64, resultType string) *taskWire {
@@ -268,22 +328,25 @@ type cancelResult struct {
 
 // aboutTask calls ask with a task's state if whoever ctx is a call for has that task, and returns the protocol error that
 // the caller gets for its error.
-func (a *App) aboutTask(ctx context.Context, id string, ask func(ctx context.Context, function offered, began int64, id string, state *TaskState[any]) error) error {
+func (a *App) aboutTask(ctx context.Context, id string, ask func(ctx context.Context, function *offered, began int64, id string, state *TaskState[any]) error) error {
 	parts := taskID.FindStringSubmatch(id)
-	if parts == nil || a.function(parts[1]).task == nil {
+	if parts == nil {
 		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: noTask}
 	}
 	function := a.function(parts[1])
-	began, _ := strconv.ParseInt(parts[2], 10, 64)
+	began, parseErr := strconv.ParseInt(parts[2], 10, 64)
+	if function == nil || function.task == nil || parseErr != nil || began <= 0 || began > time.Now().UnixMilli()+taskFutureSkewMs {
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: noTask}
+	}
 	refusal, err := handler(parts[1]+"'s task", func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		state, err := function.task.get(context.WithValue(ctx, runningKey{}, running{parts[1] + "'s get", effectRead}), parts[3])
+		state, err := function.task.get(context.WithValue(ctx, runningKey{}, running{parts[1] + "'s status", effectRead}), parts[3])
 		if err != nil || state == nil {
 			return nil, cmp.Or[error](err, &ToolError{Message: noTask})
 		}
 		return nil, ask(ctx, function, began, parts[3], state)
 	})(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}})
 	if refusal != nil {
-		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: refusal.Content[0].(*mcp.TextContent).Text}
+		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: textContent(refusal)}
 	}
 	return err
 }
@@ -291,7 +354,7 @@ func (a *App) aboutTask(ctx context.Context, id string, ask func(ctx context.Con
 // getTask answers tasks/get with what the function that started the task says of it.
 func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*taskWire, error) {
 	var answer *taskWire
-	err := a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, began int64, _ string, state *TaskState[any]) (err error) {
+	err := a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function *offered, began int64, _ string, state *TaskState[any]) (err error) {
 		answer = taskAt(params.TaskID, began, "complete")
 		answer.Status = state.Status
 		switch state.Status {
@@ -302,19 +365,28 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 		case TaskFailed: // MCP keeps its own failed for a protocol error.
 			answer.Status = TaskCompleted
 			answer.Result, err = failure(ctx, "", &ToolError{Message: state.Message})
+		case TaskCancelled:
+		default:
+			return fmt.Errorf("holon: %s task returned invalid status %q", function.name, state.Status)
 		}
 		return err
 	})
-	return answer, err
+	if err != nil {
+		return nil, err
+	}
+	return answer, nil
 }
 
-// cancelTask answers tasks/cancel once the function's cancel has returned.
+// cancelTask answers tasks/cancel once the task's cancel callback has returned.
 func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
-	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function offered, _ int64, id string, state *TaskState[any]) (err error) {
-		if cancel := function.task.cancel; cancel != nil && state.Status == TaskWorking {
+	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function *offered, _ int64, id string, state *TaskState[any]) error {
+		a.mu.Lock()
+		does, cancel := function.effect, function.task.cancel
+		a.mu.Unlock()
+		if cancel != nil && state.Status == TaskWorking {
 			defer a.Changed(ctx)
-			_, err = cancel(ctx, id) // may do anything, whatever the function declares
+			return cancel(context.WithValue(ctx, runningKey{}, running{function.name, does}), id)
 		}
-		return err
+		return nil
 	})
 }

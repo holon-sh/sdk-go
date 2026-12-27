@@ -322,8 +322,8 @@ func TestRequestContext(t *testing.T) {
 		{"signed-out person", platformOrigin, "/mcp", token(`{"iss":"urn:holon:identity","exp":4102444800,"sub":"workload","scope":"","tctx":{"session":"uid"}}`), "", anonymous},
 		{"16 KiB context", platformOrigin, "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`},
 		{"actor that is null", platformOrigin, "/mcp", token(strings.Replace(person, `{"sub":"agent"}`, "null", 1)), "", `{"principal":` + strings.Replace(user, `,"actor":{"sub":"agent"}`, "", 1) + `,"caller":null}`},
-		{"outside Holon", localOrigin, "/mcp", token(person), reporter, anonymous},
-		{"behind middleware that sets lowercase keys", wrapped.URL, "/mcp", token(person), reporter, anonymous},
+		{"outside Holon", localOrigin, "/mcp", token(person), reporter, `{"principal":null,"caller":` + reporting + `}`},
+		{"behind middleware that sets lowercase keys", wrapped.URL, "/mcp", token(person), reporter, `{"principal":null,"caller":` + reporting + `}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			retained = make(chan context.Context, 1)
@@ -401,9 +401,9 @@ func TestRequestContext(t *testing.T) {
 		wg.Wait()
 	})
 	t.Run("expired context fails locally", func(t *testing.T) {
-		hosted.Fn.Read("Call another app.", func(ctx context.Context, _ holon.NoInput) (credentials, error) {
+		hosted.Fn.Read("call", "Call another app.", func(ctx context.Context, _ struct{}) (credentials, error) {
 			return readFrom(ctx, shared)
-		}, holon.WithName("call"))
+		})
 		for _, exp := range []string{"1", "-1"} {
 			res, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Txn-Token": {token(`{"exp":` + exp + `,"sub_id":{"iss":"issuer","sub":"alice"}}`)}}, "call")
 			if err != nil || !res.IsError || !strings.HasPrefix(text(res), "The caller's identity has expired") {
@@ -575,12 +575,12 @@ func TestPeerCalls(t *testing.T) {
 func TestPeerCallEndsWithItsRequest(t *testing.T) {
 	started, ended := make(chan struct{}, 1), make(chan struct{}, 1)
 	peer := orders("")
-	peer.Fn.Read("Wait until the caller hangs up.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+	peer.Fn.Read("wait", "Wait until the caller hangs up.", func(ctx context.Context, _ struct{}) (string, error) {
 		started <- struct{}{}
 		<-ctx.Done()
 		ended <- struct{}{}
 		return "", ctx.Err()
-	}, holon.WithName("wait"))
+	})
 	served := httptest.NewServer(peer.Handler(true))
 	defer served.Close()
 	t.Setenv("PEER_MCP_URL", served.URL+"/mcp")
@@ -593,10 +593,10 @@ func TestPeerCallEndsWithItsRequest(t *testing.T) {
 		"actAs":  func(ctx context.Context) context.Context { return holon.ActAs(ctx, "alice") },
 		"asApp":  holon.AsApp,
 	} {
-		app.Fn.Read("Wait for the peer.", func(ctx context.Context, _ holon.NoInput) (string, error) {
+		app.Fn.Read(name, "Wait for the peer.", func(ctx context.Context, _ struct{}) (string, error) {
 			_, err := session.CallTool(acting(ctx), &mcp.CallToolParams{Name: "wait"})
 			return "", err
-		}, holon.WithName(name))
+		})
 		t.Run(name, func(t *testing.T) {
 			ctx, hangUp := context.WithCancel(t.Context())
 			defer hangUp()

@@ -36,6 +36,7 @@ const (
 	// shutdownTimeout is what Holon leaves a pod after SIGTERM, 55 of its 60 seconds, less the time to exit.
 	shutdownTimeout = 50 * time.Second
 	txnTokenHeader  = "Txn-Token" // https://datatracker.ietf.org/doc/html/draft-ietf-oauth-transaction-tokens-11#section-12.1
+	localIssuer     = "https://holon.local"
 )
 
 // Principal is the signed-in person or service that made a request.
@@ -70,8 +71,8 @@ func (c Caller) Identifier() (string, error) {
 	return protocol.BindingIdentifier(c.App, c.Session)
 }
 
-// Binding is what a binding provider's bind tool returns for the app that [RequireCaller] names: Env, the environment
-// variables to set for that app, and Egress, the network destinations to let it reach.
+// Binding is what a binding provider's bind tool returns for the calling app: Env, the environment variables to set for
+// that app, and Egress, the network destinations to let it reach.
 type Binding = protocol.Binding
 
 // EgressDestination is a network destination in a [Binding]: Host, an exact DNS name or public IP address, and Ports,
@@ -85,35 +86,40 @@ type RequestContext struct {
 	Caller    *Caller    `json:"caller"`
 }
 
-type scopeKey struct{}
+type (
+	scopeKey        struct{}
+	shuttingDownKey struct{}
+)
 
 type requestScope struct {
-	token     string
-	identity  RequestContext
-	expiresAt time.Time
-	ended     atomic.Bool
+	token      string
+	localActor string
+	identity   RequestContext
+	expiresAt  time.Time
+	ended      atomic.Bool
 }
 
 // Context returns who made the request a function is running for. It returns the zero [RequestContext] if ctx does not
-// belong to a request, or if the app does not run on the platform (see [App.Handler]). The result shares memory with
-// the request, so it must not be modified.
+// belong to a request. The result shares memory with the request, so it must not be modified.
 func Context(ctx context.Context) RequestContext {
-	verifyWrite(ctx)
 	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
 		return scope.identity
 	}
 	return RequestContext{}
 }
 
-// RequireCaller returns the app that made the request ctx belongs to. It is for the bind and unbind tools of a binding
-// provider, which the platform calls as the app being bound. If [Context] gives no Caller for ctx, it returns a
-// [ToolError] that says those tools need one.
-func RequireCaller(ctx context.Context) (Caller, error) {
-	caller := Context(ctx).Caller
-	if caller == nil {
-		return Caller{}, &ToolError{Message: "Binding tools require a Holon caller context."}
+// Owner returns a stable identifier for who made the request ctx belongs to: "user:<issuer>:<subject>" for a signed-in
+// principal, or [Caller.Identifier] when an app called without one. If neither is present, it returns a [ToolError]
+// asking the caller to sign in first.
+func Owner(ctx context.Context) (string, error) {
+	who := Context(ctx)
+	if who.Principal != nil && who.Principal.Issuer != "" && who.Principal.Subject != "" {
+		return "user:" + who.Principal.Issuer + ":" + who.Principal.Subject, nil
 	}
-	return *caller, nil
+	if who.Caller != nil {
+		return who.Caller.Identifier()
+	}
+	return "", &ToolError{Message: "Sign in first."}
 }
 
 var (
@@ -178,6 +184,22 @@ func admit(r *http.Request) (*requestScope, bool) {
 		}
 	}
 	return scope, true
+}
+
+func admitLocal(r *http.Request) *requestScope {
+	scope := &requestScope{}
+	if sub := strings.TrimSpace(r.Header.Get(runtimecontract.SubjectHeader)); sub != "" {
+		p := &Principal{Issuer: localIssuer, Subject: sub}
+		if actor := strings.TrimSpace(r.Header.Get(runtimecontract.ActorHeader)); actor != "" {
+			scope.localActor = actor
+			p.Actor, _ = json.Marshal(map[string]string{"sub": actor})
+		}
+		scope.identity.Principal = p
+	}
+	if session, app, ok := runtimecontract.ParseCallerHeader(r.Header.Get(runtimecontract.CallerHeader)); ok {
+		scope.identity.Caller = &Caller{App: app, Session: session}
+	}
+	return scope
 }
 
 // Option configures Serve.
@@ -296,11 +318,15 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	defer app.Close()
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method == "subscriptions/listen" && ctx.Value(http.ServerContextKey) == app {
-				var end context.CancelFunc
-				ctx, end = context.WithCancel(ctx)
-				defer end()
-				defer context.AfterFunc(terminated, end)()
+			if ctx.Value(http.ServerContextKey) == app {
+				if method == "subscriptions/listen" {
+					var end context.CancelFunc
+					ctx, end = context.WithCancel(ctx)
+					defer end()
+					defer context.AfterFunc(terminated, end)()
+				} else {
+					ctx = context.WithValue(ctx, shuttingDownKey{}, terminated.Done())
+				}
 			}
 			return next(ctx, method, req)
 		}
@@ -329,7 +355,7 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 		switch {
 		case escaped == protocol.MCPPath || strings.HasPrefix(escaped, protocol.MCPPathPrefix) && dir == protocol.MCPPathPrefix &&
 			file != "" && file != "." && file != "..":
-			scope := &requestScope{}
+			var scope *requestScope
 			if platform {
 				var ok bool
 				// A context the waypoint could not have sent is a malformed request (RFC 9110 §15.5.1).
@@ -337,6 +363,8 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 					http.Error(w, "Malformed Holon context", http.StatusBadRequest)
 					return
 				}
+			} else {
+				scope = admitLocal(r)
 			}
 			defer scope.ended.Store(true)
 			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
