@@ -450,6 +450,9 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 	if err == nil {
 		err = unmarshalInput(raw, &in, unmarshalers)
 	}
+	if v, ok := any(&in).(interface{ Validate() error }); ok && err == nil {
+		err = v.Validate()
+	}
 	if _, ok := errors.AsType[*ToolError](err); err != nil && !ok {
 		err = &ToolError{Message: "Input validation error: " + err.Error()}
 	}

@@ -7,7 +7,8 @@
 // An app is made with [NewApp], declares functions through [App.Fn], tasks through [App.Task], and event sources
 // through [App.Event], and is served with [App.Serve]. [Fn] declares reads, which change nothing, and writes, which
 // may destroy something unless chained with [WriteFn.NonDestructive]. A function learns who called it from [Context]
-// or [Owner]. Callers see an error a function returns only if it is a [ToolError]; any other is redacted.
+// or [Owner]. Callers see an error a function returns only if it is a [ToolError]; any other is redacted. If an input
+// type has a Validate() error method, it runs before the function, and callers see its error.
 //
 // Every read can be watched: a watcher reads again when a write ends or the app calls [App.Changed].
 //
