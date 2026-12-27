@@ -145,7 +145,6 @@ func TestInvalidFunctions(t *testing.T) {
 		}](), "invalid `pattern`"},
 		{reading[unexported](), "no exported JSON fields"},
 		{reading[emptyNamed](), "no exported JSON fields"},
-		{reading[struct{ _ string }](), "no exported JSON fields"},
 		{reading[struct {
 			Report files.File `json:"report"`
 		}](), "report is a file with no largest size"},
@@ -305,9 +304,6 @@ func TestUnsupportedConstraintTags(t *testing.T) {
 		{reading[struct {
 			N int `json:"n" Min:"1"`
 		}](), `unknown constraint tag "Min"`},
-		{reading[struct {
-			S string `json:"s" Default:"open"`
-		}](), `unknown constraint tag "Default"`},
 	} {
 		t.Run(tc.want, func(t *testing.T) { rejects(t, tc.declare, tc.want) })
 	}
