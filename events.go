@@ -443,14 +443,11 @@ func pollEventLoop[Row any](
 			started = true
 			listener.Go(func() { p.listen(listening, changed) })
 		}
-		timer := time.NewTimer(cmp.Or(time.Duration(res.NextPollMs)*time.Millisecond, 10*time.Second))
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return ctx.Err()
 		case <-changed:
-			timer.Stop()
-		case <-timer.C:
+		case <-time.After(cmp.Or(time.Duration(res.NextPollMs)*time.Millisecond, 10*time.Second)):
 		}
 	}
 }
