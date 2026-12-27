@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -161,7 +162,11 @@ func (t *Task[Out]) Cancel(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if tool, _, _ := strings.Cut(cmp.Or(t.tool, t.id), ":"); tool != "" {
+	tool, _, hasPrefix := strings.Cut(t.id, ":")
+	if !hasPrefix || tool == "" {
+		tool = t.tool
+	}
+	if tool != "" {
 		if err := p.check(ctx, session, tool); err != nil {
 			return err
 		}
@@ -259,13 +264,51 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 	defer deadline.Stop()
 	shuttingDown, _ := ctx.Value(shuttingDownKey{}).(<-chan struct{})
 	progressToken := req.Params.GetProgressToken()
-	for step := 1; ; step++ {
-		state, err := function.task.get(context.WithValue(ctx, runningKey{}, running{function.name + "'s status", effectRead}), rawID)
-		if err != nil {
-			return nil, err
+
+	runBounded := func(fn func(context.Context)) (released bool, err error) {
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn(runCtx)
+		}()
+		select {
+		case <-done:
+			cancel()
+			return false, nil
+		case <-shuttingDown:
+			cancel()
+			return true, nil
+		case <-deadline.C:
+			cancel()
+			return true, nil
+		case <-ctx.Done():
+			cancel()
+			return false, ctx.Err()
 		}
-		if state == nil {
+	}
+
+	for step := 1; ; step++ {
+		var (
+			state     *TaskState[any]
+			statusErr error
+		)
+		released, waitErr := runBounded(func(statusCtx context.Context) {
+			defer func() {
+				if r := recover(); r != nil {
+					statusErr = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
+				}
+			}()
+			state, statusErr = function.task.get(context.WithValue(statusCtx, runningKey{}, running{function.name + "'s status", effectRead}), rawID)
+		})
+		if waitErr != nil {
+			return nil, waitErr
+		}
+		if released || statusErr == nil && state == nil {
 			return stillRunning(), nil
+		}
+		if statusErr != nil {
+			return nil, statusErr
 		}
 		switch state.Status {
 		case TaskCompleted:
@@ -276,11 +319,19 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 			return failure(ctx, function.name, &ToolError{Message: function.name + " was cancelled."})
 		case TaskWorking:
 			if progressToken != nil && req.Session != nil {
-				_ = req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
-					ProgressToken: progressToken,
-					Progress:      float64(step),
-					Message:       state.Message,
+				released, waitErr = runBounded(func(notifyCtx context.Context) {
+					_ = req.Session.NotifyProgress(notifyCtx, &mcp.ProgressNotificationParams{
+						ProgressToken: progressToken,
+						Progress:      float64(step),
+						Message:       state.Message,
+					})
 				})
+				if waitErr != nil {
+					return nil, waitErr
+				}
+				if released {
+					return stillRunning(), nil
+				}
 			}
 		default:
 			return nil, fmt.Errorf("holon: %s task returned invalid status %q", function.name, state.Status)

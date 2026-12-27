@@ -36,7 +36,6 @@ const (
 	// shutdownTimeout is what Holon leaves a pod after SIGTERM, 55 of its 60 seconds, less the time to exit.
 	shutdownTimeout = 50 * time.Second
 	txnTokenHeader  = "Txn-Token" // https://datatracker.ietf.org/doc/html/draft-ietf-oauth-transaction-tokens-11#section-12.1
-	localIssuer     = "https://holon.local"
 )
 
 // Principal is the signed-in person or service that made a request.
@@ -92,15 +91,15 @@ type (
 )
 
 type requestScope struct {
-	token      string
-	localActor string
-	identity   RequestContext
-	expiresAt  time.Time
-	ended      atomic.Bool
+	token     string
+	identity  RequestContext
+	expiresAt time.Time
+	ended     atomic.Bool
 }
 
 // Context returns who made the request a function is running for. It returns the zero [RequestContext] if ctx does not
-// belong to a request. The result shares memory with the request, so it must not be modified.
+// belong to a request, or if the app does not run on the platform (see [App.Handler]). The result shares memory with
+// the request, so it must not be modified.
 func Context(ctx context.Context) RequestContext {
 	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
 		return scope.identity
@@ -186,26 +185,13 @@ func admit(r *http.Request) (*requestScope, bool) {
 	return scope, true
 }
 
-func admitLocal(r *http.Request) *requestScope {
-	scope := &requestScope{}
-	if sub := strings.TrimSpace(r.Header.Get(runtimecontract.SubjectHeader)); sub != "" {
-		p := &Principal{Issuer: localIssuer, Subject: sub}
-		if actor := strings.TrimSpace(r.Header.Get(runtimecontract.ActorHeader)); actor != "" {
-			scope.localActor = actor
-			p.Actor, _ = json.Marshal(map[string]string{"sub": actor})
-		}
-		scope.identity.Principal = p
-	}
-	if session, app, ok := runtimecontract.ParseCallerHeader(r.Header.Get(runtimecontract.CallerHeader)); ok {
-		scope.identity.Caller = &Caller{App: app, Session: session}
-	}
-	return scope
-}
-
 // Option configures Serve.
 type Option func(*options)
 
-type options struct{ frontend frontendConfig }
+type options struct {
+	frontend frontendConfig
+	checkErr func() error
+}
 
 // FrontendOption configures how a frontend's files are served, by [WithFrontend] or [AppConfig.FrontendOptions].
 type FrontendOption func(*frontendConfig)
@@ -313,7 +299,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	app := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
-		Handler:           newHandler(server, platform, o.frontend),
+		Handler:           newHandler(server, platform, o.frontend, o.checkErr),
 	}
 	defer app.Close()
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -348,14 +334,20 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	return cmp.Or(ctx.Err(), err)
 }
 
-func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Handler {
+func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr func() error) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if checkErr != nil {
+			if err := checkErr(); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
 		dir, file := path.Split(r.URL.Path)
 		escaped := r.URL.EscapedPath()
 		switch {
 		case escaped == protocol.MCPPath || strings.HasPrefix(escaped, protocol.MCPPathPrefix) && dir == protocol.MCPPathPrefix &&
 			file != "" && file != "." && file != "..":
-			var scope *requestScope
+			scope := &requestScope{}
 			if platform {
 				var ok bool
 				// A context the waypoint could not have sent is a malformed request (RFC 9110 §15.5.1).
@@ -363,8 +355,6 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Han
 					http.Error(w, "Malformed Holon context", http.StatusBadRequest)
 					return
 				}
-			} else {
-				scope = admitLocal(r)
 			}
 			defer scope.ended.Store(true)
 			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))

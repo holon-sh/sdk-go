@@ -340,6 +340,9 @@ func applyServerDefaults(cfg *AppConfig) error {
 
 func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		if err := a.Err(); err != nil {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: err.Error()}
+		}
 		switch method {
 		case "resources/subscribe", "resources/unsubscribe":
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound}
@@ -416,20 +419,13 @@ func (a *App) Server() *mcp.Server { return a.server }
 //
 // With platform set, it takes who made a request from the Txn-Token and X-Holon-Caller headers without verifying them.
 // Set it only in a test, or where every request arrives through Holon's waypoint, which replaces any Txn-Token or
-// X-Holon-* header a client sent. [Serve] assumes that when HOLON_PLATFORM is 1. Without platform, Txn-Token is ignored
-// while X-Holon-Subject, X-Holon-Actor, and X-Holon-Caller are honored for local development.
+// X-Holon-* header a client sent. [Serve] assumes that when HOLON_PLATFORM is 1. Without platform the headers are
+// ignored and [Context] returns the zero [RequestContext].
 func (a *App) Handler(platform bool) http.Handler {
 	if err := a.Err(); err != nil {
 		panic(err)
 	}
-	base := newHandler(a.server, platform, a.frontend)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := a.Err(); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		base.ServeHTTP(w, r)
-	})
+	return newHandler(a.server, platform, a.frontend, a.Err)
 }
 
 // Serve serves the app, with any page it has, as the package's [Serve] does: on HOST and PORT, until ctx ends or the
@@ -438,7 +434,7 @@ func (a *App) Serve(ctx context.Context) error {
 	if err := a.Err(); err != nil {
 		return err
 	}
-	return Serve(ctx, a.server, func(o *options) { o.frontend = a.frontend })
+	return Serve(ctx, a.server, func(o *options) { o.frontend, o.checkErr = a.frontend, a.Err })
 }
 
 func (a *App) function(name string) *offered {

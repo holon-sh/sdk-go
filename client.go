@@ -356,9 +356,6 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	case t.unbound != nil:
 		return refuse(r, t.unbound)
 	case as != nil && as.asApp:
-		if os.Getenv(protocol.PlatformEnv) != "1" {
-			r.Header.Set(runtimecontract.CallerHeader, runtimecontract.FormatCallerHeader("local", "app"))
-		}
 	case as != nil:
 		if as.subject == "" {
 			return refuse(r, refusal{errors.New("ActAs needs the subject of a person")})
@@ -381,11 +378,6 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			})
 		}
 		r.Header.Set(txnTokenHeader, scope.token)
-	case scope != nil && scope.identity.Principal != nil && !scope.ended.Load():
-		r.Header.Set(runtimecontract.SubjectHeader, scope.identity.Principal.Subject)
-		if scope.localActor != "" {
-			r.Header.Set(runtimecontract.ActorHeader, scope.localActor)
-		}
 	}
 	if t.token != "" && ctx.Value(holonKey{}) == nil {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)

@@ -81,7 +81,18 @@ type transport Client
 func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.URL = &url.URL{Scheme: "http", Host: "app.test", Path: "/mcp"}
-	if p := c.principal; p.Subject != "" {
+	p := c.principal
+	if p.Subject == "" {
+		if sub := strings.TrimSpace(r.Header.Get(runtimecontract.SubjectHeader)); sub != "" {
+			p.Subject = sub
+			if actor := strings.TrimSpace(r.Header.Get(runtimecontract.ActorHeader)); actor != "" {
+				p.Actor, _ = json.Marshal(map[string]string{"sub": actor})
+			}
+		}
+	}
+	r.Header.Del(runtimecontract.SubjectHeader)
+	r.Header.Del(runtimecontract.ActorHeader)
+	if p.Subject != "" {
 		claims := map[string]any{
 			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": p.Subject},
 			"client_id": cmp.Or(p.ClientID, "holon-testing"),

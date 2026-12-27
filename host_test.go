@@ -322,12 +322,17 @@ func TestRequestContext(t *testing.T) {
 		{"signed-out person", platformOrigin, "/mcp", token(`{"iss":"urn:holon:identity","exp":4102444800,"sub":"workload","scope":"","tctx":{"session":"uid"}}`), "", anonymous},
 		{"16 KiB context", platformOrigin, "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`},
 		{"actor that is null", platformOrigin, "/mcp", token(strings.Replace(person, `{"sub":"agent"}`, "null", 1)), "", `{"principal":` + strings.Replace(user, `,"actor":{"sub":"agent"}`, "", 1) + `,"caller":null}`},
-		{"outside Holon", localOrigin, "/mcp", token(person), reporter, `{"principal":null,"caller":` + reporting + `}`},
-		{"behind middleware that sets lowercase keys", wrapped.URL, "/mcp", token(person), reporter, `{"principal":null,"caller":` + reporting + `}`},
+		{"outside Holon", localOrigin, "/mcp", token(person), reporter, anonymous},
+		{"behind middleware that sets lowercase keys", wrapped.URL, "/mcp", token(person), reporter, anonymous},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			retained = make(chan context.Context, 1)
-			header := http.Header{"Authorization": {"Bearer forged"}, "X-Holon-Scope": {"forged"}}
+			header := http.Header{
+				"Authorization":   {"Bearer forged"},
+				"X-Holon-Scope":   {"forged"},
+				"X-Holon-Subject": {"spoofed"},
+				"X-Holon-Actor":   {"spoofed-actor"},
+			}
 			if tc.context != "" {
 				header.Set("Txn-Token", tc.context)
 			}
@@ -409,6 +414,24 @@ func TestRequestContext(t *testing.T) {
 			if err != nil || !res.IsError || !strings.HasPrefix(text(res), "The caller's identity has expired") {
 				t.Errorf("exp=%s: expected peer call to fail locally, got %+v, %v", exp, res, err)
 			}
+		}
+	})
+	t.Run("standalone server ignores identity headers for Owner", func(t *testing.T) {
+		standalone := orders("")
+		standalone.Fn.Read("who", "Return owner.", func(ctx context.Context, _ struct{}) (string, error) {
+			return holon.Owner(ctx)
+		})
+		server := httptest.NewServer(standalone.Handler(false))
+		defer server.Close()
+		headers := http.Header{
+			"Txn-Token":       {token(person)},
+			"X-Holon-Subject": {"spoofed"},
+			"X-Holon-Actor":   {"spoofed-actor"},
+			"X-Holon-Caller":  {reporter},
+		}
+		res, err := tryTool(t.Context(), server.URL+"/mcp", headers, "who")
+		if err != nil || !res.IsError || text(res) != "Sign in first." {
+			t.Errorf("standalone Owner with spoofed headers = %+v, %v; want Sign in first.", res, err)
 		}
 	})
 	t.Run("malformed", func(t *testing.T) {

@@ -7,7 +7,6 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
@@ -69,7 +68,7 @@ func TestAppConfig(t *testing.T) {
 	}
 }
 
-func TestOwnerAndLocalDevIdentity(t *testing.T) {
+func TestOwner(t *testing.T) {
 	app := orders("")
 	who := app.Fn.Read("who", "Return caller owner.", func(ctx context.Context, _ struct{}) (string, error) {
 		return holon.Owner(ctx)
@@ -91,32 +90,45 @@ func TestOwnerAndLocalDevIdentity(t *testing.T) {
 	if got, err := holontest.Call(t.Context(), client.With(holontest.As("ada"), holontest.FromCaller("production", "digest")), who, struct{}{}); err != nil || got != "user:https://issuer.test:ada" {
 		t.Errorf("both principal and caller = %q, %v", got, err)
 	}
+}
 
-	// Local dev (!platform): ActAs and AsApp work between apps without a gateway, while signed-out fails.
-	t.Setenv("HOLON_PLATFORM", "")
-	local := httptest.NewServer(app.Handler(false))
-	defer local.Close()
-	t.Setenv("REPORTS_MCP_URL", local.URL+"/mcp")
-	session := open(t, "reports")
+func TestServeChecksLateDeclarationErrors(t *testing.T) {
+	app := orders("")
+	app.Fn.Read("health", "Health.", health)
+	origin, _ := serving(t.Context(), t, app.Serve)
 
-	callWho := func(ctx context.Context) (string, error) {
-		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "who", Arguments: map[string]any{}})
-		if err != nil {
-			return "", err
-		}
-		if res.IsError {
-			return "", &holon.ToolError{Message: text(res)}
-		}
-		return text(res), nil
+	// Valid runtime declarations keep working.
+	app.Fn.Read("ping", "Ping.", func(context.Context, struct{}) (string, error) { return "pong", nil })
+	if res := callTool(t, origin+"/mcp", nil, "ping"); text(res) != "pong" {
+		t.Fatalf("runtime read = %+v, want pong", res)
 	}
-	if _, err := callWho(t.Context()); err == nil || err.Error() != "Sign in first." {
-		t.Errorf("local signed-out = %v", err)
+
+	// Open an in-memory session before the late declaration error.
+	near, far := mcp.NewInMemoryTransports()
+	if _, err := app.Server().Connect(t.Context(), far, nil); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := callWho(holon.ActAs(t.Context(), "alice", holon.WithActor("shop"))); err != nil || got != "user:https://holon.local:alice" {
-		t.Errorf("local ActAs = %q, %v", got, err)
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(t.Context(), near, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got, err := callWho(holon.AsApp(t.Context())); err != nil || !strings.HasPrefix(got, "dev_app_local_") {
-		t.Errorf("local AsApp = %q, %v", got, err)
+	defer session.Close()
+
+	// A late declaration error (e.g. Confirm(nil)) must reject subsequent requests and never run the write.
+	ran := false
+	app.Fn.Write("danger", "Danger.", holon.Void(func(context.Context, struct{}) error {
+		ran = true
+		return nil
+	})).Confirm(nil)
+
+	resp, _ := postMCP(t, origin+"/mcp", "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"danger","arguments":{}}}`)
+	if resp.StatusCode != http.StatusInternalServerError || ran {
+		t.Errorf("Serve after Confirm(nil): status=%d ran=%v, want 500 and false", resp.StatusCode, ran)
+	}
+
+	// Already-open direct in-memory server sessions must also fail once App.Err() is non-nil.
+	if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "danger", Arguments: map[string]any{}}); err == nil || ran {
+		t.Errorf("in-memory CallTool after Confirm(nil): err=%v ran=%v", err, ran)
 	}
 }
 

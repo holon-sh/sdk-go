@@ -303,8 +303,13 @@ func TestTaskBetweenApps(t *testing.T) {
 	reads := web.Fn.Read("reads", "Try task calls from read.", func(ctx context.Context, in shopIn) (string, error) {
 		_, startErr := holon.StartTask(ctx, session, "export", in, decodeCall[exported]("export"))
 		cancelWriteErr := holon.TaskOf(session, "export", exportStarted.ID(), decodeCall[exported]("export")).Cancel(ctx)
+		// Mismatched read handle name with a write task's prefixed ID must still check the ID prefix ("export").
+		cancelMismatchedErr := holon.TaskOf(session, "audit", exportStarted.ID(), decodeCall[exported]("audit")).Cancel(ctx)
+		// Unprefixed ID falls back to the handle's tool name ("export").
+		cancelFallbackErr := holon.TaskOf(session, "export", "raw-id", decodeCall[exported]("export")).Cancel(ctx)
 		cancelReadErr := holon.TaskOf(session, "audit", auditStarted.ID(), decodeCall[exported]("audit")).Cancel(ctx)
-		return "", &holon.ToolError{Message: fmt.Sprintf("start=%v|cancelWrite=%v|cancelRead=%v", startErr, cancelWriteErr, cancelReadErr)}
+		return "", &holon.ToolError{Message: fmt.Sprintf("start=%v|cancelWrite=%v|cancelMismatched=%v|cancelFallback=%v|cancelRead=%v",
+			startErr, cancelWriteErr, cancelMismatchedErr, cancelFallbackErr, cancelReadErr)}
 	})
 	nonDestructive := web.Fn.Write("non_destructive", "Try task cancels from non-destructive write.", func(ctx context.Context, _ struct{}) (string, error) {
 		cancelExportErr := holon.TaskOf(session, "export", exportStarted.ID(), decodeCall[exported]("export")).Cancel(ctx)
@@ -316,6 +321,8 @@ func TestTaskBetweenApps(t *testing.T) {
 	if _, err := holontest.Call(t.Context(), webClient, reads, shopIn{"la"}); err == nil ||
 		!strings.Contains(err.Error(), "start=reads is declared read and called shop.export") ||
 		!strings.Contains(err.Error(), "cancelWrite=reads is declared read and called shop.export") ||
+		!strings.Contains(err.Error(), "cancelMismatched=reads is declared read and called shop.export") ||
+		!strings.Contains(err.Error(), "cancelFallback=reads is declared read and called shop.export") ||
 		!strings.Contains(err.Error(), "cancelRead=<nil>") {
 		t.Errorf("read caller task effect check: %v", err)
 	}
@@ -425,7 +432,92 @@ func TestTaskHoldWithoutTasksCapability(t *testing.T) {
 		if waited < 45*time.Second || waited > 46*time.Second {
 			t.Errorf("45s hold waited %v, want ~45s", waited)
 		}
+		// 5. Blocked status callback (ignoring ctx.Done()) still releases at 45s and cancels statusCtx.
+		unblock := make(chan struct{})
+		defer close(unblock)
+		gotCtx := make(chan context.Context, 1)
+		blockedApp := orders("")
+		blockedApp.Task.Write("hung", "Hung status.",
+			func(context.Context, struct{}) (string, error) { return "h1", nil },
+			func(ctx context.Context, _ string) (*holon.TaskState[string], error) {
+				select {
+				case gotCtx <- ctx:
+				default:
+				}
+				<-unblock
+				return &holon.TaskState[string]{Status: holon.TaskWorking}, nil
+			},
+		)
+		blockedRaw := connect(t, holontest.New(t, blockedApp))
+		began = time.Now()
+		res, err = blockedRaw.CallTool(t.Context(), &mcp.CallToolParams{Name: "hung", Arguments: map[string]any{}})
+		waited = time.Since(began)
+		if err != nil || !res.IsError || text(res) != "Still running. It goes on; do not start it again." {
+			t.Errorf("blocked status 45s hold = %+v, %v", res, err)
+		}
+		if waited < 45*time.Second || waited > 46*time.Second {
+			t.Errorf("blocked status hold waited %v, want ~45s", waited)
+		}
+		blockedCtx := <-gotCtx
+		if !errors.Is(blockedCtx.Err(), context.Canceled) {
+			t.Errorf("blocked status ctx err = %v, want context.Canceled", blockedCtx.Err())
+		}
 	})
+}
+
+func TestTaskHoldBlockedStatusReleasesOnSIGTERM(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	unblock := make(chan struct{})
+	defer close(unblock)
+	var statusCtx atomic.Pointer[context.Context]
+
+	app := orders("")
+	app.Task.Write("stuck_job", "Stuck job.",
+		func(context.Context, struct{}) (string, error) { return "j1", nil },
+		func(ctx context.Context, _ string) (*holon.TaskState[string], error) {
+			statusCtx.Store(&ctx)
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-unblock
+			return &holon.TaskState[string]{Status: holon.TaskWorking}, nil
+		},
+	)
+	origin, done := serving(t.Context(), t, app.Serve)
+
+	callDone := make(chan struct {
+		res *mcp.CallToolResult
+		err error
+	}, 1)
+	began := time.Now()
+	go func() {
+		res, err := tryTool(t.Context(), origin+"/mcp", nil, "stuck_job")
+		callDone <- struct {
+			res *mcp.CallToolResult
+			err error
+		}{res, err}
+	}()
+
+	receive(t, entered)
+	proc, _ := os.FindProcess(os.Getpid())
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	got := receive(t, callDone)
+	if got.err != nil || got.res == nil || !got.res.IsError || text(got.res) != "Still running. It goes on; do not start it again." {
+		t.Errorf("SIGTERM on blocked status = %+v, %v", got.res, got.err)
+	}
+	if time.Since(began) > 5*time.Second {
+		t.Errorf("SIGTERM on blocked status took %v", time.Since(began))
+	}
+	if ctxPtr := statusCtx.Load(); ctxPtr == nil || !errors.Is((*ctxPtr).Err(), context.Canceled) {
+		t.Errorf("blocked status ctx was not cancelled on SIGTERM")
+	}
+	http.DefaultClient.CloseIdleConnections()
+	if err := receive(t, done); err != nil {
+		t.Errorf("Serve after SIGTERM = %v, want nil", err)
+	}
 }
 
 func TestTaskHoldReleasesOnSIGTERMAndEmitsProgress(t *testing.T) {
