@@ -600,7 +600,9 @@ func TestTaskAnswers(t *testing.T) {
 			object{"status": "completed", "result": object{"content": []any{}, "structuredContent": object{"url": "/sf"}}}}, "/sf <nil>"},
 		"refused":        {[]any{403}, "rejected by transport"},
 		"protocol error": {[]any{object{"status": "failed", "error": rpcError{Code: -32000, Message: "It broke."}}}, "It broke."},
-		"no result":      {[]any{object{"status": "input_required"}}, "nothing to go with it"},
+		"no result":      {[]any{object{"status": "completed"}}, "nothing to go with it"},
+		"cancelled":      {[]any{object{"status": "cancelled", "inputRequests": nil}}, "cancelled"},
+		"question":       {[]any{object{"status": "input_required", "inputRequests": object{"connect": object{"method": "elicitation/create", "params": object{"mode": "url", "message": "Connect."}}}}}, "export asks"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			session := caller(t, nil, func(w http.ResponseWriter, _ *http.Request, asked message) bool {
