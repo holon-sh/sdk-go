@@ -255,99 +255,68 @@ func textContent(result *mcp.CallToolResult) string {
 	return ""
 }
 
-func stillRunning() *mcp.CallToolResult {
-	return &mcp.CallToolResult{
-		IsError: true,
-		Content: []mcp.Content{&mcp.TextContent{Text: stillRunningMessage}},
-	}
-}
-
 // holdTask waits up to 45s for a task started by a client that does not support MCP tasks, emitting progress
 // notifications when requested and releasing immediately if the server begins shutting down.
 func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *offered, rawID string) (*mcp.CallToolResult, error) {
-	deadline := time.NewTimer(taskHoldWindow)
-	defer deadline.Stop()
 	shuttingDown, _ := ctx.Value(shuttingDownKey{}).(<-chan struct{})
 	progressToken := req.Params.GetProgressToken()
-
-	runBounded := func(fn func(context.Context)) (released bool, err error) {
-		runCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			fn(runCtx)
-		}()
-		select {
-		case <-done:
-			return false, nil
-		case <-shuttingDown:
-			return true, nil
-		case <-deadline.C:
-			return true, nil
-		case <-ctx.Done():
-			return false, ctx.Err()
-		}
+	type polled struct {
+		state *TaskState[any]
+		err   error
 	}
-
-	for step := 1; ; step++ {
-		var (
-			state     *TaskState[any]
-			statusErr error
-		)
-		released, waitErr := runBounded(func(statusCtx context.Context) {
-			defer func() {
-				if r := recover(); r != nil {
-					statusErr = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
-				}
-			}()
-			state, statusErr = function.task.get(context.WithValue(statusCtx, runningKey{}, running{function.name + "'s status", effectRead}), rawID)
-		})
-		if waitErr != nil {
-			return nil, waitErr
-		}
-		if released || statusErr == nil && state == nil {
-			return stillRunning(), nil
-		}
-		if statusErr != nil {
-			return nil, statusErr
-		}
-		switch state.Status {
-		case TaskCompleted:
-			return function.output.pack(ctx, state.Value)
-		case TaskFailed:
-			return failure(ctx, function.name, &ToolError{Message: state.Message})
-		case TaskCancelled:
-			return failure(ctx, function.name, &ToolError{Message: function.name + " was cancelled."})
-		case TaskWorking:
-			if progressToken != nil && req.Session != nil {
-				released, waitErr = runBounded(func(notifyCtx context.Context) {
-					_ = req.Session.NotifyProgress(notifyCtx, &mcp.ProgressNotificationParams{
-						ProgressToken: progressToken,
-						Progress:      float64(step),
-						Message:       state.Message,
-					})
-				})
-				if waitErr != nil {
-					return nil, waitErr
-				}
-				if released {
-					return stillRunning(), nil
-				}
+	// The status callback and the notification may block, so the wait does not depend on either returning.
+	polling, stop := context.WithCancel(ctx)
+	defer stop()
+	ended := make(chan polled, 1)
+	go func() {
+		var last polled
+		defer func() {
+			if r := recover(); r != nil {
+				last = polled{err: fmt.Errorf("panic: %v\n%s", r, debug.Stack())}
 			}
-		default:
-			return nil, fmt.Errorf("holon: %s task returned invalid status %q", function.name, state.Status)
+			ended <- last
+		}()
+		for step := 1; ; step++ {
+			last.state, last.err = function.task.get(context.WithValue(polling, runningKey{}, running{function.name + "'s status", effectRead}), rawID)
+			if last.err != nil || last.state == nil || last.state.Status != TaskWorking {
+				return
+			}
+			if progressToken != nil && req.Session != nil {
+				_ = req.Session.NotifyProgress(polling, &mcp.ProgressNotificationParams{
+					ProgressToken: progressToken,
+					Progress:      float64(step),
+					Message:       last.state.Message,
+				})
+			}
+			if last.err = sleep(polling, min(taskHoldPollMax, taskHoldPollStep*time.Duration(step))); last.err != nil {
+				return
+			}
 		}
-		select {
-		case <-shuttingDown:
-			return stillRunning(), nil
-		case <-deadline.C:
-			return stillRunning(), nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(min(taskHoldPollMax, taskHoldPollStep*time.Duration(step))):
+	}()
+	var state *TaskState[any]
+	select {
+	case last := <-ended:
+		if last.err != nil {
+			return nil, last.err
 		}
+		state = last.state
+	case <-shuttingDown:
+	case <-time.After(taskHoldWindow):
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
+	// The function's handler answers a ToolError as the result the caller sees.
+	switch {
+	case state == nil:
+		return nil, &ToolError{Message: stillRunningMessage}
+	case state.Status == TaskCompleted:
+		return function.output.pack(ctx, state.Value)
+	case state.Status == TaskFailed:
+		return nil, &ToolError{Message: state.Message}
+	case state.Status == TaskCancelled:
+		return nil, &ToolError{Message: function.name + " was cancelled."}
+	}
+	return nil, fmt.Errorf("holon: %s task returned invalid status %q", function.name, state.Status)
 }
 
 var taskID = regexp.MustCompile(`(?s)^([^:]+):(\d{1,14}):(.*)$`)
