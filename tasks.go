@@ -176,17 +176,17 @@ func (t *Task[Out]) Cancel(ctx context.Context) error {
 type taskWire struct {
 	mcp.ResultBase
 
-	ResultType     string              `json:"resultType"`
-	TaskID         string              `json:"taskId"`
-	Status         TaskStatus          `json:"status"`
-	StatusMessage  string              `json:"statusMessage,omitempty"`
-	CreatedAt      time.Time           `json:"createdAt"`
-	LastUpdatedAt  time.Time           `json:"lastUpdatedAt"`
-	TTLMs          *int64              `json:"ttlMs"`
-	PollIntervalMs int64               `json:"pollIntervalMs,omitempty"`
-	InputRequests  json.RawMessage     `json:"inputRequests,omitempty"`
-	Result         *mcp.CallToolResult `json:"result,omitempty"`
-	Error          *jsonrpc.Error      `json:"error,omitempty"`
+	ResultType     string                     `json:"resultType"`
+	TaskID         string                     `json:"taskId"`
+	Status         TaskStatus                 `json:"status"`
+	StatusMessage  string                     `json:"statusMessage,omitempty"`
+	CreatedAt      time.Time                  `json:"createdAt"`
+	LastUpdatedAt  time.Time                  `json:"lastUpdatedAt"`
+	TTLMs          *int64                     `json:"ttlMs"`
+	PollIntervalMs int64                      `json:"pollIntervalMs,omitempty"`
+	InputRequests  map[string]json.RawMessage `json:"inputRequests,omitempty"`
+	Result         *mcp.CallToolResult        `json:"result,omitempty"`
+	Error          *jsonrpc.Error             `json:"error,omitempty"`
 }
 
 // outcome returns the result of a task that has ended or waits for input, or how it ended without one.
@@ -196,9 +196,12 @@ func (t *taskWire) outcome(app string) (*mcp.CallToolResult, error) {
 		return t.Result, nil
 	case t.Status == TaskFailed && t.Error != nil:
 		return nil, t.Error
-	case t.InputRequests != nil:
+	case len(t.InputRequests) > 0:
 		asks := new(mcp.CallToolResult) // only its JSON can say so
-		err := json.Unmarshal(fmt.Appendf(nil, `{"resultType": "input_required", "inputRequests": %s}`, t.InputRequests), asks)
+		data, err := json.Marshal(map[string]any{"resultType": "input_required", "inputRequests": t.InputRequests})
+		if err == nil {
+			err = json.Unmarshal(data, asks)
+		}
 		return asks, err
 	case t.Status == TaskCancelled:
 		return nil, ErrTaskCancelled
