@@ -60,18 +60,6 @@ var (
 	}
 )
 
-// NoInput represents an empty input object (`additionalProperties: false`) for zero-argument functions.
-type NoInput struct{}
-
-// NoOutput is the output type of a function that returns nothing (`output: "void"`).
-type NoOutput struct{}
-
-// Validator may be implemented by an input struct (value or pointer receiver) for cross-field validation. Callers see
-// its errors.
-type Validator interface {
-	Validate() error
-}
-
 // ToolError is the only error of a function whose message and optional Data are returned to callers.
 // All other errors and panics are redacted behind a logged correlation UUID.
 type ToolError struct {
@@ -118,37 +106,38 @@ type AppConfig struct {
 	ConfirmWithin time.Duration
 }
 
-// App wraps an *mcp.Server with typed Holon functions, optional UI page serving, and confirmation sealing. Make one
-// with [NewApp] or [MustNewApp]; the zero value is not usable.
+// App wraps an *mcp.Server with typed Holon functions, tasks, events, optional UI page serving, and confirmation
+// sealing. Make one with [NewApp]; the zero value is not usable.
 type App struct {
 	// Fn declares the functions the app offers.
-	Fn            Fn
+	Fn Fn
+	// Task declares the tasks the app offers.
+	Task Tasks
+
+	mu            sync.Mutex
+	err           error
+	taken         map[string]bool
 	server        *mcp.Server
-	functions     sync.Map // offered by function name
+	functions     sync.Map // *offered by function name
+	events        sync.Map // *eventSource by event name
 	changes       notices
 	frontend      frontendConfig
 	hmacKey       []byte
 	confirmWithin time.Duration
 }
 
-// NewApp validates cfg, registers any UI page, and returns the configured App.
-func NewApp(cfg AppConfig) (*App, error) {
-	if err := applyServerDefaults(&cfg); err != nil {
-		return nil, err
+// NewApp validates cfg, registers any UI page, and returns the configured App. Any configuration or declaration error
+// is accumulated on the App, available from [App.Err] and returned immediately by [App.Serve].
+func NewApp(cfg AppConfig) *App {
+	app := &App{taken: map[string]bool{}}
+	app.Fn = Fn{app}
+	app.Task = Tasks{app}
+
+	if err := validateAppConfig(&cfg); err != nil {
+		app.record(err)
+		return app
 	}
 	within := cmp.Or(cfg.ConfirmWithin, defaultConfirmWithin)
-	switch {
-	case len(cfg.Name) > 200 || !serverNameRe.MatchString(cfg.Name):
-		return nil, fmt.Errorf("holon: AppConfig.Name %q must match namespace/name and be at most 200 bytes", cfg.Name)
-	case strings.TrimSpace(cfg.Version) == "":
-		return nil, errors.New("holon: AppConfig.Version must be non-empty")
-	case strings.TrimSpace(cfg.Description) == "" || utf8.RuneCountInString(cfg.Description) > 100:
-		return nil, errors.New("holon: AppConfig.Description must be 1 to 100 runes")
-	case cfg.Page != nil && cfg.PageDir != "":
-		return nil, errors.New("holon: set either AppConfig.Page or AppConfig.PageDir, not both")
-	case within < time.Second:
-		return nil, errors.New("holon: AppConfig.ConfirmWithin must be at least 1s")
-	}
 
 	key := make([]byte, 32)
 	rand.Read(key)
@@ -185,13 +174,8 @@ func NewApp(cfg AppConfig) (*App, error) {
 		Title:       cfg.Title,
 		WebsiteURL:  cfg.WebsiteURL,
 	}, serverOpts)
-	app := &App{
-		server:        srv,
-		frontend:      site,
-		hmacKey:       key,
-		confirmWithin: within,
-	}
-	app.Fn = Fn{app}
+	app.server, app.frontend, app.hmacKey, app.confirmWithin = srv, site, key, within
+
 	srv.AddReceivingMiddleware(app.middleware)
 	if err := errors.Join(
 		mcp.AddReceivingCustomMethod(srv, "tasks/get", app.getTask),
@@ -199,7 +183,8 @@ func NewApp(cfg AppConfig) (*App, error) {
 		mcp.AddReceivingCustomMethod(srv, "events/list", app.listEvents),
 		mcp.AddReceivingCustomMethod(srv, "events/poll", app.pollEvents),
 	); err != nil {
-		return nil, err
+		app.record(err)
+		return app
 	}
 
 	if site.files != nil {
@@ -223,16 +208,62 @@ func NewApp(cfg AppConfig) (*App, error) {
 			})
 	}
 
-	return app, nil
+	return app
 }
 
-// MustNewApp calls NewApp and panics on configuration error.
-func MustNewApp(cfg AppConfig) *App {
-	app, err := NewApp(cfg)
-	if err != nil {
-		panic(err)
+func validateAppConfig(cfg *AppConfig) error {
+	if err := applyServerDefaults(cfg); err != nil {
+		return err
 	}
-	return app
+	switch {
+	case len(cfg.Name) > 200 || !serverNameRe.MatchString(cfg.Name):
+		return fmt.Errorf("holon: AppConfig.Name %q must match namespace/name and be at most 200 bytes", cfg.Name)
+	case strings.TrimSpace(cfg.Version) == "":
+		return errors.New("holon: AppConfig.Version must be non-empty")
+	case strings.TrimSpace(cfg.Description) == "" || utf8.RuneCountInString(cfg.Description) > 100:
+		return errors.New("holon: AppConfig.Description must be 1 to 100 runes")
+	case cfg.Page != nil && cfg.PageDir != "":
+		return errors.New("holon: set either AppConfig.Page or AppConfig.PageDir, not both")
+	case cmp.Or(cfg.ConfirmWithin, defaultConfirmWithin) < time.Second:
+		return errors.New("holon: AppConfig.ConfirmWithin must be at least 1s")
+	}
+	return nil
+}
+
+// Err returns any configuration or declaration error accumulated on the App.
+func (a *App) Err() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.err
+}
+
+func (a *App) record(err error) {
+	a.mu.Lock()
+	a.err = errors.Join(a.err, err)
+	a.mu.Unlock()
+}
+
+func (a *App) checkDecl(kind, name, description string) error {
+	switch {
+	case !toolNameRe.MatchString(name):
+		return fmt.Errorf("holon: invalid %s name %q", kind, name)
+	case reservedNames[name]:
+		return fmt.Errorf("holon: %s name %q is reserved", kind, name)
+	case strings.TrimSpace(description) == "":
+		return fmt.Errorf("holon: %s requires a non-empty description", name)
+	}
+	return nil
+}
+
+func (a *App) claimName(name string, store func()) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.taken[name] {
+		return fmt.Errorf("holon: duplicate name %q", name)
+	}
+	a.taken[name] = true
+	store()
+	return nil
 }
 
 var _, appSourceFile, _, _ = runtime.Caller(0)
@@ -309,6 +340,9 @@ func applyServerDefaults(cfg *AppConfig) error {
 
 func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		if err := a.Err(); err != nil {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: err.Error()}
+		}
 		switch method {
 		case "resources/subscribe", "resources/unsubscribe":
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound}
@@ -317,13 +351,10 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: method + " needs params"}
 			}
 		}
-		needsTasks, message, about := false, "The client does not support MCP tasks", ""
+		about := ""
 		switch params := req.GetParams().(type) {
-		case *mcp.CallToolParamsRaw:
-			needsTasks = a.function(params.Name).task != nil
-			message = params.Name + " answers with a task, so it needs a client that supports MCP tasks"
 		case *taskParams:
-			needsTasks, about = true, params.TaskID
+			about = params.TaskID
 		case *pollEventsParams:
 			about = params.Name
 		}
@@ -331,13 +362,13 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		if http := req.GetExtra(); about != "" && http != nil && nameIn(http.Header) != about {
 			return nil, &jsonrpc.Error{Code: mcp.CodeHeaderMismatch, Message: "Mcp-Name header does not match the request's body"}
 		}
-		if needsTasks {
+		if _, isTask := req.GetParams().(*taskParams); isTask {
 			client := req.(interface {
 				ClientCapabilities() *mcp.ClientCapabilities
 			}).ClientCapabilities()
 			if client == nil || client.Extensions[tasksExtension] == nil {
 				required := json.RawMessage(`{"requiredCapabilities":{"extensions":{"` + tasksExtension + `":{}}}}`)
-				return nil, &jsonrpc.Error{Code: mcp.CodeMissingRequiredClientCapabilities, Message: message, Data: required}
+				return nil, &jsonrpc.Error{Code: mcp.CodeMissingRequiredClientCapabilities, Message: "The client does not support MCP tasks", Data: required}
 			}
 		}
 		result, err := next(ctx, method, req)
@@ -354,12 +385,14 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
 			}
 			for _, function := range a.functions.Range {
-				if function.(offered).task != nil {
+				if function.(*offered).task != nil {
 					r.Capabilities.AddExtension(tasksExtension, nil)
+					break
 				}
-				if function.(offered).source != nil {
-					r.Capabilities.AddExtension(eventsExtension, nil)
-				}
+			}
+			for range a.events.Range {
+				r.Capabilities.AddExtension(eventsExtension, nil)
+				break
 			}
 		case *mcp.CallToolResult:
 			if task, ok := r.StructuredContent.(*taskWire); ok {
@@ -381,25 +414,38 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 // errors of tools added to it as they are. A tool added under a function's name replaces the function, and the reverse.
 func (a *App) Server() *mcp.Server { return a.server }
 
-// Handler returns the HTTP handler serving /mcp, /mcp/<app>, and any configured page assets.
+// Handler returns the HTTP handler serving /mcp, /mcp/<app>, and any configured page assets. It panics if the App has
+// accumulated any configuration or declaration error.
 //
 // With platform set, it takes who made a request from the Txn-Token and X-Holon-Caller headers without verifying them.
 // Set it only in a test, or where every request arrives through Holon's waypoint, which replaces any Txn-Token or
 // X-Holon-* header a client sent. [Serve] assumes that when HOLON_PLATFORM is 1. Without platform the headers are
 // ignored and [Context] returns the zero [RequestContext].
 func (a *App) Handler(platform bool) http.Handler {
-	return newHandler(a.server, platform, a.frontend)
+	if err := a.Err(); err != nil {
+		panic(err)
+	}
+	return newHandler(a.server, platform, a.frontend, a.Err)
 }
 
 // Serve serves the app, with any page it has, as the package's [Serve] does: on HOST and PORT, until ctx ends or the
-// process receives SIGTERM.
+// process receives SIGTERM. If the App has any configuration or declaration error, Serve returns it immediately.
 func (a *App) Serve(ctx context.Context) error {
-	return Serve(ctx, a.server, func(o *options) { o.frontend = a.frontend })
+	if err := a.Err(); err != nil {
+		return err
+	}
+	return Serve(ctx, a.server, func(o *options) { o.frontend, o.checkErr = a.frontend, a.Err })
 }
 
-func (a *App) function(name string) offered {
+func (a *App) function(name string) *offered {
 	function, _ := a.functions.Load(name)
-	found, _ := function.(offered)
+	found, _ := function.(*offered)
+	return found
+}
+
+func (a *App) event(name string) *eventSource {
+	source, _ := a.events.Load(name)
+	found, _ := source.(*eventSource)
 	return found
 }
 
@@ -423,7 +469,7 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 				result, err = failure(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
 			}
 		}()
-		if len(req.Params.Arguments) == 0 {
+		if len(req.Params.Arguments) == 0 || string(req.Params.Arguments) == "null" {
 			req.Params.Arguments = json.RawMessage("{}")
 		}
 		if result, err = run(ctx, req); err != nil {

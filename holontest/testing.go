@@ -1,8 +1,9 @@
-// Package holontest calls the functions of a [holon.App] in tests, over HTTP and with the headers the Holon platform
-// sends, so a test sees a function's schema, validation, confirmation and errors as a caller does.
+// Package holontest calls the functions and tasks of a [holon.App] in tests, over HTTP and with the headers the Holon
+// platform sends, so a test sees a function's schema, validation, confirmation and errors as a caller does.
 //
-// [New] serves the app in memory, as the platform would, until the test ends. [Call] and [CallConfirmed] call one of
-// its functions, and [Task] is a task that one started.
+// [New] serves the app in memory, as the platform would, until the test ends. [Call] and [CallConfirmed] invoke a
+// declared function or await a declared task, [Start] and [StartConfirmed] start a task without waiting, and [Task]
+// inspects a task by ID.
 package holontest
 
 import (
@@ -56,9 +57,13 @@ type Client struct {
 	caller    holon.Caller
 }
 
-// New serves app until the test ends and returns a client of it.
+// New serves app until the test ends and returns a client of it. It fails the test immediately if app has any
+// accumulated configuration or declaration error.
 func New(t testing.TB, app *holon.App, opts ...Option) *Client {
 	t.Helper()
+	if err := app.Err(); err != nil {
+		t.Fatal(err)
+	}
 	return (&Client{t: t, app: httptest.NewTestServer(t, app.Handler(true)).Client().Transport}).With(opts...)
 }
 
@@ -76,7 +81,18 @@ type transport Client
 func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.URL = &url.URL{Scheme: "http", Host: "app.test", Path: "/mcp"}
-	if p := c.principal; p.Subject != "" {
+	p := c.principal
+	if p.Subject == "" {
+		if sub := strings.TrimSpace(r.Header.Get(runtimecontract.SubjectHeader)); sub != "" {
+			p.Subject = sub
+			if actor := strings.TrimSpace(r.Header.Get(runtimecontract.ActorHeader)); actor != "" {
+				p.Actor, _ = json.Marshal(map[string]string{"sub": actor})
+			}
+		}
+	}
+	r.Header.Del(runtimecontract.SubjectHeader)
+	r.Header.Del(runtimecontract.ActorHeader)
+	if p.Subject != "" {
 		claims := map[string]any{
 			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": p.Subject},
 			"client_id": cmp.Or(p.ClientID, "holon-testing"),
@@ -120,28 +136,36 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 	}, nil)
 }
 
-// Call invokes a typed Holon function and decodes its typed output. A tool error is returned as a *holon.ToolError. If
-// the function asks its caller first, Call returns an error and the function does not run; use [CallConfirmed]. If it has
-// [holon.WithTask], Call returns the id by which callers know the task that it started; see [Task].
-func Call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In) (Out, error) {
+// Call invokes a typed Holon function or awaits a typed Holon task, decoding its typed output. A tool error is returned
+// as a *holon.ToolError. If the function asks its caller first, Call returns an error and the function does not run;
+// use [CallConfirmed].
+func Call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In) (Out, error) {
 	return call(ctx, c, tool, in, nil, nil)
 }
 
-// CallConfirmed invokes a confirmed Holon function, asserting that it prompts with expectedQuestion before accepting.
-// It answers a question that wants text typed with typed.
-func CallConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In, expectedQuestion string, typed ...string) (Out, error) {
+// CallConfirmed invokes a confirmed Holon function or task, asserting that it prompts with expectedQuestion before
+// accepting. It answers a question that wants text typed with typed.
+func CallConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion string, typed ...string) (Out, error) {
 	return call(ctx, c, tool, in, &expectedQuestion, typed)
 }
 
-// Task returns the task whose id [Call] returned, as c sees it. Out is the type of its value.
-func Task[Out any](c *Client, id string) *holon.Task[Out] {
-	c.t.Helper()
-	return holon.NewTaskFunc(c.peer(nil), func(ctx context.Context, caller holon.ToolCaller, _ holon.NoInput) (Out, error) {
-		return decodeOutput[Out](caller.CallTool(ctx, nil))
-	}).Get(id)
+// Start starts a typed Holon task and returns its handle without waiting for completion.
+func Start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In) (*holon.Task[Out], error) {
+	return start(ctx, c, tool, in, nil, nil)
 }
 
-// peer connects as another app does, which can have tasks.
+// StartConfirmed starts a confirmed Holon task, asserting expectedQuestion before accepting, and returns its handle.
+func StartConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion string, typed ...string) (*holon.Task[Out], error) {
+	return start(ctx, c, tool, in, &expectedQuestion, typed)
+}
+
+// Task returns the task handle for id as c sees it. Out is the type of its completed value.
+func Task[Out any](c *Client, id string) *holon.Task[Out] {
+	c.t.Helper()
+	return holon.TaskOf(c.peer(nil), "", id, decodeResult[Out])
+}
+
+// peer connects as another app does, which supports tasks.
 func (c *Client) peer(elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) *mcp.ClientSession {
 	c.t.Helper()
 	session, err := holon.Connect(c.t.Context(), "app", holon.WithElicitation(elicit), holon.WithTransport(func(http.RoundTripper) http.RoundTripper { return (*transport)(c) }))
@@ -152,47 +176,55 @@ func (c *Client) peer(elicit func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 	return session
 }
 
-func call[In, Out any](ctx context.Context, c *Client, tool holon.Func[In, Out], in In, expectedQuestion *string, typed []string) (out Out, err error) {
-	plain, asked := false, false
-	session := c.peer(func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-		asked = true
+func elicitHandler(tool string, expectedQuestion *string, typed []string, asked *bool) func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+	return func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		*asked = true
 		switch {
 		case expectedQuestion == nil:
 			return nil, fmt.Errorf("confirmation required: %s", req.Params.Message)
 		case req.Params.Message != *expectedQuestion:
-			return nil, fmt.Errorf("%s asked %q, expected %q", tool.Name(), req.Params.Message, *expectedQuestion)
+			return nil, fmt.Errorf("%s asked %q, expected %q", tool, req.Params.Message, *expectedQuestion)
 		}
 		content := map[string]any{}
 		if len(typed) > 0 {
 			content["confirmation"] = typed[0]
 		}
 		return &mcp.ElicitResult{Action: "accept", Content: content}, nil
-	})
-	started, err := holon.NewTaskFunc(session, func(ctx context.Context, caller holon.ToolCaller, in In) (Out, error) {
-		out, err = decodeOutput[Out](caller.CallTool(ctx, &mcp.CallToolParams{Name: tool.Name(), Arguments: in}))
-		plain = err == nil
-		return out, err
-	}).Start(ctx, in)
-	switch {
-	case (plain || err == nil) && expectedQuestion != nil && !asked:
-		return out, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
-	case plain: // Start's error says only that the function has no task.
-		return out, nil
-	case err == nil:
-		return any(started.ID()).(Out), nil
 	}
-	return out, err
 }
 
-func decodeOutput[Out any](res *mcp.CallToolResult, err error) (out Out, _ error) {
+func call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (out Out, err error) {
+	var asked bool
+	session := c.peer(elicitHandler(tool.Name(), expectedQuestion, typed, &asked))
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool.Name(), Arguments: in})
 	if err != nil {
 		return out, err
 	}
+	if expectedQuestion != nil && !asked && !res.IsError {
+		return out, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
+	}
+	return decodeResult[Out](res)
+}
+
+func start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (*holon.Task[Out], error) {
+	var asked bool
+	session := c.peer(elicitHandler(tool.Name(), expectedQuestion, typed, &asked))
+	task, err := holon.StartTask(ctx, session, tool.Name(), in, decodeResult[Out])
+	if err == nil && expectedQuestion != nil && !asked {
+		return nil, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
+	}
+	return task, err
+}
+
+func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
 	if res.IsError {
 		return out, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
 	}
 	rt := reflect.TypeFor[Out]()
-	if rt == reflect.TypeFor[files.File]() {
+	switch rt {
+	case reflect.TypeFor[struct{}]():
+		return out, nil
+	case reflect.TypeFor[files.File]():
 		returned := files.Downloads(res)
 		if len(returned) != 1 {
 			return out, fmt.Errorf("the result holds %d files, not one", len(returned))

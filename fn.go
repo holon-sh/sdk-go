@@ -1,20 +1,13 @@
 package holon
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"maps"
-	"reflect"
-	"regexp"
-	"runtime"
 	"slices"
 	"strings"
-	"sync/atomic"
-	"unicode"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/holon-sh/sdk-go/internal/file"
@@ -22,8 +15,6 @@ import (
 )
 
 const fnMetaKey = "sh.holon/fn"
-
-var anonFuncRe = regexp.MustCompile(`\.func[0-9]+(\.[0-9]+)*$`)
 
 type effect int
 
@@ -49,172 +40,174 @@ func runningIn(ctx context.Context) running {
 	return running{effect: effectDestructive}
 }
 
+// Void adapts a function that returns only an error to return struct{}, so it can be declared with [Fn.Write] or
+// [Fn.Read] as a void tool.
+func Void[In any](fn func(context.Context, In) error) func(context.Context, In) (struct{}, error) {
+	if fn == nil {
+		return nil
+	}
+	return func(ctx context.Context, in In) (struct{}, error) {
+		return struct{}{}, fn(ctx, in)
+	}
+}
+
+// Callable is a function or task declared on an [App], which package holontest can call.
+type Callable[In, Out any] interface {
+	Name() string
+	callable(In, Out)
+}
+
 // Fn declares the functions an app offers: Read one that changes nothing and Write one that changes something. Callers
-// see which as MCP's readOnlyHint and destructiveHint: a write may destroy something unless it has WithNonDestructive.
+// see which as MCP's readOnlyHint and destructiveHint: a write may destroy something unless it is marked
+// [WriteFn.NonDestructive].
 //
-// A function can't call one that does more than it declares, and a confirmation callback can call only what a Read
-// function can. In the same app a read that calls a write doesn't compile, because Write functions take a
-// [WriteContext]. A call to another app's tool returns an error. These calls are not refused:
-//   - to a tool without MCP annotations, or whose annotations changed since the app last listed them
-//   - when the caller connects or allows the other app during the call
-//   - with a context that doesn't come from the function's own, such as context.Background()
-//   - to Go code that changes something but takes a context.Context
-//   - in the same app, from a write with WithNonDestructive to one without
-//
-// A function that asks its caller first runs only as a tool call; code it shares goes in a function that takes a
-// WriteContext. A function declared in another package is offered once the program imports that package.
-//
-// Its methods panic if the function can't be offered, for example because another function has that name. An Fn comes
-// from [App.Fn]; the methods of the zero value always panic.
+// A function cannot call another app's tool that does more than it declares, and a confirmation callback can call only
+// what a Read function can. Any declaration error is accumulated on the [App] (see [App.Err]).
 type Fn struct{ app *App }
 
-// Func is a function an app offers, which package holontest can call.
-type Func[In, Out any] struct{ name string }
-
-// Name returns the function's MCP tool name.
-func (f Func[In, Out]) Name() string { return f.name }
-
 // Read declares a function that changes nothing.
-func (f Fn) Read[In, Out any](description string, function func(context.Context, In) (Out, error), opts ...ReadOption) Func[In, Out] {
-	return offer(f.app, description, function, nil, function, configured(effectRead, opts, ReadOption.applyRead))
+func (f Fn) Read[In, Out any](name, description string, fn func(context.Context, In) (Out, error)) *ReadFn[In, Out] {
+	return &ReadFn[In, Out]{decl[In, Out]{offer[In, Out](f.app, name, description, effectRead, fn, nil)}}
 }
 
 // Write declares a function that changes something.
-func (f Fn) Write[In, Out any](description string, function func(WriteContext, In) (Out, error), opts ...MutatingOption) Func[In, Out] {
-	return offer(f.app, description, function, nil, writes(function), configured(effectDestructive, opts, MutatingOption.applyWrite))
+func (f Fn) Write[In, Out any](name, description string, fn func(context.Context, In) (Out, error)) *WriteFn[In, Out] {
+	return &WriteFn[In, Out]{decl[In, Out]{offer[In, Out](f.app, name, description, effectDestructive, fn, nil)}}
 }
 
-// WriteConfirmed declares a function that changes something once the caller accepts the question confirm asks.
-func (f Fn) WriteConfirmed[In, Out any](
-	description string,
-	function func(WriteContext, In) (Out, error),
-	confirm func(context.Context, In) (Question, error),
-	opts ...MutatingOption,
-) Func[In, Out] {
-	cfg := configured(effectDestructive, opts, MutatingOption.applyWrite)
-	cfg.confirms = true
-	return offer(f.app, description, function, confirm, writes(function), cfg)
+// Tasks declares the long-running tasks an app offers: Read one that changes nothing and Write one that changes
+// something. The app does the work and keeps its state itself, and callers see it as an MCP [task].
+//
+// [task]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
+type Tasks struct{ app *App }
+
+// Read declares a read-only task. start mints and stores a random ID, and status returns the task's state or nil if the
+// caller has no such task.
+func (t Tasks) Read[In, Out any](
+	name, description string,
+	start func(context.Context, In) (string, error),
+	status func(context.Context, string) (*TaskState[Out], error),
+) *ReadTask[In, Out] {
+	return &ReadTask[In, Out]{decl[In, Out]{offerTask(t.app, name, description, effectRead, start, status)}}
 }
 
-// offered is what an app keeps of a function it offers.
-type offered struct {
-	inline int64        // the most bytes of files a call can hold
-	source *eventSource // set if it has WithNow
-	task   *taskFuncs   // set if it has WithTask
-	output output
+// Write declares a mutating task. start mints and stores a random ID, and status returns the task's state or nil if the
+// caller has no such task.
+func (t Tasks) Write[In, Out any](
+	name, description string,
+	start func(context.Context, In) (string, error),
+	status func(context.Context, string) (*TaskState[Out], error),
+) *WriteTask[In, Out] {
+	return &WriteTask[In, Out]{decl[In, Out]{offerTask(t.app, name, description, effectDestructive, start, status)}}
 }
 
-type config struct {
-	effect         effect
-	name           string
-	title          string
-	page           bool
-	pageVisibility []string
-	idempotent     bool
-	contentType    reflect.Type
-	contentFn      func(any) string
-	meta           map[string]any
-	confirms       bool
-	task           *taskFuncs
-	nowType        reflect.Type
-	now            func(context.Context, any) (Cursor, error)
+type decl[In, Out any] struct{ fn *offered }
+
+// Name returns the function or task's MCP tool name.
+func (d *decl[In, Out]) Name() string   { return d.fn.name }
+func (*decl[In, Out]) callable(In, Out) {}
+
+// ReadFn is a declared read function.
+type ReadFn[In, Out any] struct{ decl[In, Out] }
+
+// Page binds the tool to the application's ui://page MCP App view.
+func (r *ReadFn[In, Out]) Page() *ReadFn[In, Out] { r.fn.setPage(nil); return r }
+
+// PageVisibility binds the tool to ui://page and limits which of "model" or "app" can call it.
+func (r *ReadFn[In, Out]) PageVisibility(visibility ...string) *ReadFn[In, Out] {
+	r.fn.setPage(slices.Clone(visibility))
+	return r
 }
 
-// ReadOption configures a Read function.
-type ReadOption interface{ applyRead(*config) }
+// WriteFn is a declared write function.
+type WriteFn[In, Out any] struct{ decl[In, Out] }
 
-// MutatingOption configures a Write function.
-type MutatingOption interface{ applyWrite(*config) }
-
-// FnOption configures any function.
-type FnOption interface {
-	ReadOption
-	MutatingOption
+// NonDestructive marks the write function as non-destructive.
+func (w *WriteFn[In, Out]) NonDestructive() *WriteFn[In, Out] {
+	w.fn.mutate(func() { w.fn.effect = effectWrite })
+	return w
 }
 
-type readOption func(*config)
-
-func (o readOption) applyRead(c *config) { o(c) }
-
-type mutatingOption func(*config)
-
-func (o mutatingOption) applyWrite(c *config) { o(c) }
-
-type fnOption func(*config)
-
-func (o fnOption) applyRead(c *config)  { o(c) }
-func (o fnOption) applyWrite(c *config) { o(c) }
-
-// WithName overrides the MCP tool name inferred from the Go function symbol.
-func WithName(name string) FnOption { return fnOption(func(c *config) { c.name = name }) }
-
-// WithTitle sets the human-readable tool title.
-func WithTitle(title string) FnOption { return fnOption(func(c *config) { c.title = title }) }
-
-// WithPage binds the tool to the application's ui://page MCP App view. Naming "model" or "app" limits which of them can
-// call the tool.
-func WithPage(visibility ...string) FnOption {
-	visibility = slices.Clone(visibility)
-	return fnOption(func(c *config) { c.page, c.pageVisibility = true, visibility })
+// Idempotent marks the write function as idempotent.
+func (w *WriteFn[In, Out]) Idempotent() *WriteFn[In, Out] {
+	w.fn.mutate(func() { w.fn.idempotent = true })
+	return w
 }
 
-// WithContent formats the text content returned alongside a tool's structured result.
-func WithContent[Out any](format func(Out) string) FnOption {
-	return fnOption(func(c *config) {
-		c.contentType = reflect.TypeFor[Out]()
-		c.contentFn = func(v any) string { return format(v.(Out)) }
-	})
+// Confirm asks the caller the question returned by fn before running the write function.
+func (w *WriteFn[In, Out]) Confirm(fn func(context.Context, In) (Question, error)) *WriteFn[In, Out] {
+	w.fn.setConfirm(wrapConfirm(fn))
+	return w
 }
 
-// WithMeta attaches custom key-value pairs to mcp.Tool.Meta alongside Holon metadata.
-func WithMeta(meta map[string]any) FnOption {
-	return fnOption(func(c *config) { c.meta = meta })
+// Page binds the tool to the application's ui://page MCP App view.
+func (w *WriteFn[In, Out]) Page() *WriteFn[In, Out] { w.fn.setPage(nil); return w }
+
+// PageVisibility binds the tool to ui://page and limits which of "model" or "app" can call it.
+func (w *WriteFn[In, Out]) PageVisibility(visibility ...string) *WriteFn[In, Out] {
+	w.fn.setPage(slices.Clone(visibility))
+	return w
 }
 
-// WithIdempotent marks a Write function as idempotent. It cannot be passed to Read.
-func WithIdempotent() MutatingOption {
-	return mutatingOption(func(c *config) { c.idempotent = true })
+// ReadTask is a declared read-only task.
+type ReadTask[In, Out any] struct{ decl[In, Out] }
+
+// Cancel registers the handler that stops a working task.
+func (r *ReadTask[In, Out]) Cancel(fn func(context.Context, string) error) *ReadTask[In, Out] {
+	r.fn.setCancel(fn)
+	return r
 }
 
-// WithNonDestructive marks a Write function as only adding. It cannot be passed to Read.
-func WithNonDestructive() MutatingOption {
-	return mutatingOption(func(c *config) { c.effect = effectWrite })
+// Page binds the task tool to the application's ui://page MCP App view.
+func (r *ReadTask[In, Out]) Page() *ReadTask[In, Out] { r.fn.setPage(nil); return r }
+
+// PageVisibility binds the task tool to ui://page and limits which of "model" or "app" can call it.
+func (r *ReadTask[In, Out]) PageVisibility(visibility ...string) *ReadTask[In, Out] {
+	r.fn.setPage(slices.Clone(visibility))
+	return r
 }
 
-func configured[O any](does effect, opts []O, apply func(O, *config)) config {
-	cfg := config{effect: does}
-	for _, o := range opts {
-		apply(o, &cfg)
+// WriteTask is a declared mutating task.
+type WriteTask[In, Out any] struct{ decl[In, Out] }
+
+// NonDestructive marks the task as non-destructive.
+func (w *WriteTask[In, Out]) NonDestructive() *WriteTask[In, Out] {
+	w.fn.mutate(func() { w.fn.effect = effectWrite })
+	return w
+}
+
+// Idempotent marks the task as idempotent.
+func (w *WriteTask[In, Out]) Idempotent() *WriteTask[In, Out] {
+	w.fn.mutate(func() { w.fn.idempotent = true })
+	return w
+}
+
+// Confirm asks the caller the question returned by fn before starting the task.
+func (w *WriteTask[In, Out]) Confirm(fn func(context.Context, In) (Question, error)) *WriteTask[In, Out] {
+	w.fn.setConfirm(wrapConfirm(fn))
+	return w
+}
+
+// Cancel registers the handler that stops a working task.
+func (w *WriteTask[In, Out]) Cancel(fn func(context.Context, string) error) *WriteTask[In, Out] {
+	w.fn.setCancel(fn)
+	return w
+}
+
+// Page binds the task tool to the application's ui://page MCP App view.
+func (w *WriteTask[In, Out]) Page() *WriteTask[In, Out] { w.fn.setPage(nil); return w }
+
+// PageVisibility binds the task tool to ui://page and limits which of "model" or "app" can call it.
+func (w *WriteTask[In, Out]) PageVisibility(visibility ...string) *WriteTask[In, Out] {
+	w.fn.setPage(slices.Clone(visibility))
+	return w
+}
+
+func wrapConfirm[In any](fn func(context.Context, In) (Question, error)) func(context.Context, any) (Question, error) {
+	if fn == nil {
+		return nil
 	}
-	return cfg
-}
-
-// WriteContext is the context of a running write function. Go code that takes one, such as a store's method, can be
-// called from those and not from a read function or a confirmation callback. A context derived from one, as by
-// context.WithTimeout, is an ordinary context.Context.
-type WriteContext interface {
-	context.Context
-	declaredWrite()
-}
-
-func verifyWrite(ctx context.Context) {
-	if w, ok := ctx.(WriteContext); ok {
-		w.declaredWrite()
-		if r := runningIn(ctx); r.effect < effectWrite {
-			panic(fmt.Sprintf("holon: WriteContext used inside a %s function", r.effect))
-		}
-	}
-}
-
-type writing struct {
-	context.Context
-	ended atomic.Bool
-}
-
-func (w *writing) declaredWrite() {
-	if w.ended.Load() {
-		panic("holon: unsealed WriteContext")
-	}
+	return func(ctx context.Context, in any) (Question, error) { return fn(ctx, in.(In)) }
 }
 
 // Question is what a confirmation callback asks the caller before a function runs. The zero Question asks nothing, and
@@ -236,115 +229,188 @@ func (q Question) Typed(text string) Question {
 	return q
 }
 
-func writes[In, Out any](function func(WriteContext, In) (Out, error)) func(context.Context, In) (Out, error) {
-	return func(ctx context.Context, in In) (Out, error) {
-		w := &writing{Context: ctx}
-		defer w.ended.Store(true)
-		return function(w, in)
+// offered is what an app keeps of a function or task it offers.
+type offered struct {
+	app            *App
+	name           string
+	description    string
+	effect         effect
+	idempotent     bool
+	page           bool
+	pageVisibility []string
+	confirm        func(context.Context, any) (Question, error)
+	inline         int64 // the most bytes of files a call can hold
+	task           *taskFuncs
+	output         output
+	inSchema       any
+	serve          mcp.ToolHandler
+}
+
+func (o *offered) publish() {
+	if o.serve == nil || o.app.server == nil {
+		return
 	}
+	marks := map[string]any{"effect": o.effect.String(), "output": o.output.kind, "confirm": o.confirm != nil}
+	if o.task != nil {
+		marks["task"] = true
+	}
+	meta := mcp.Meta{fnMetaKey: marks}
+	if o.page {
+		ui := map[string]any{"resourceUri": pageURI}
+		if len(o.pageVisibility) > 0 {
+			ui["visibility"] = o.pageVisibility
+		}
+		meta["ui"] = ui
+	}
+	hints := &mcp.ToolAnnotations{ReadOnlyHint: o.effect == effectRead, IdempotentHint: o.idempotent || o.effect == effectRead}
+	if o.effect != effectRead {
+		hints.DestructiveHint = new(o.effect == effectDestructive)
+	}
+	o.app.server.AddTool(&mcp.Tool{
+		Name:         o.name,
+		Description:  o.description,
+		Annotations:  hints,
+		Meta:         meta,
+		InputSchema:  o.inSchema,
+		OutputSchema: o.output.schema,
+	}, o.serve)
+}
+
+func (o *offered) mutate(fn func()) {
+	o.app.mu.Lock()
+	fn()
+	o.publish()
+	o.app.mu.Unlock()
+}
+
+func (o *offered) setConfirm(fn func(context.Context, any) (Question, error)) {
+	if fn == nil {
+		o.app.record(fmt.Errorf("holon: %s Confirm was given a nil function", o.name))
+		return
+	}
+	o.mutate(func() { o.confirm = fn })
+}
+
+func (o *offered) setCancel(fn func(context.Context, string) error) {
+	if fn == nil {
+		o.app.record(fmt.Errorf("holon: %s Cancel was given a nil function", o.name))
+		return
+	}
+	o.app.mu.Lock()
+	if o.task != nil {
+		o.task.cancel = fn
+	}
+	o.app.mu.Unlock()
+}
+
+func (o *offered) setPage(visibility []string) {
+	if o.app.server != nil && o.app.frontend.files == nil {
+		o.app.record(fmt.Errorf("holon: %s enables Page(), but AppConfig.Page and PageDir are unset", o.name))
+		return
+	}
+	for _, v := range visibility {
+		if v != "model" && v != "app" {
+			o.app.record(fmt.Errorf("holon: %s invalid page visibility %q (expected \"model\" or \"app\")", o.name, v))
+			return
+		}
+	}
+	o.mutate(func() {
+		o.page = true
+		if visibility != nil {
+			o.pageVisibility = visibility
+		}
+	})
+}
+
+func offerTask[In, Out any](
+	app *App,
+	name, description string,
+	does effect,
+	start func(context.Context, In) (string, error),
+	status func(context.Context, string) (*TaskState[Out], error),
+) *offered {
+	if status == nil {
+		app.record(fmt.Errorf("holon: %s was given a nil status function", name))
+		return &offered{app: app, name: name}
+	}
+	tf := &taskFuncs{
+		output: outputOf[Out],
+		get: func(ctx context.Context, id string) (*TaskState[any], error) {
+			state, err := status(ctx, id)
+			if state == nil || err != nil {
+				return nil, err
+			}
+			return &TaskState[any]{Status: state.Status, Message: state.Message, Value: state.Value}, nil
+		},
+	}
+	return offer[In, string](app, name, description, does, start, tf)
 }
 
 func offer[In, Out any](
 	app *App,
-	description string,
-	named any,
-	confirm func(context.Context, In) (Question, error),
+	name, description string,
+	does effect,
 	run func(context.Context, In) (Out, error),
-	cfg config,
-) Func[In, Out] {
-	name := cmp.Or(cfg.name, inferFuncName(named))
-	fail := func(format string, args ...any) { panic(fmt.Errorf("holon: "+format, args...)) }
-	switch {
-	case name == "":
-		fail("anonymous function requires holon.WithName(...)")
-	case !toolNameRe.MatchString(name):
-		fail("invalid function name %q", name)
-	case reservedNames[name]:
-		fail("function name %q is reserved", name)
-	case reflect.ValueOf(named).IsNil() || cfg.confirms && confirm == nil:
-		fail("%s was given a nil function", name)
-	case strings.TrimSpace(description) == "":
-		fail("%s requires a non-empty description", name)
-	case cfg.task != nil && cfg.nowType != nil:
-		fail("%s has WithNow, so it returns rows at once and not the id of a task", name)
-	case cfg.task != nil && reflect.TypeFor[Out]() != reflect.TypeFor[string]():
-		fail("%s has WithTask, so it returns the id of the task that it started, a string, and not %v", name, reflect.TypeFor[Out]())
-	case cfg.task != nil && cfg.task.get == nil:
-		fail("%s has WithTask with a nil get", name)
+	task *taskFuncs,
+) *offered {
+	fail := func(err error) *offered {
+		app.record(err)
+		return &offered{app: app, name: name}
+	}
+	if err := app.checkDecl("function", name, description); err != nil {
+		return fail(err)
+	}
+	if run == nil {
+		return fail(fmt.Errorf("holon: %s was given a nil function", name))
 	}
 	inSchema, validateRaw, err := inputSchema[In](name)
 	if err != nil {
-		panic(err)
+		return fail(err)
 	}
 	describe := outputOf[Out]
-	if cfg.task != nil {
-		describe = cfg.task.output
+	if task != nil {
+		describe = task.output
 	}
-	output, err := describe(name, cfg)
+	out, err := describe(name)
 	if err != nil {
-		panic(err)
-	}
-	meta := mcp.Meta{}
-	for k, v := range cfg.meta {
-		if k == fnMetaKey || k == "ui" && cfg.page {
-			fail("%s WithMeta cannot set reserved key %q", name, k)
-		}
-		meta[k] = v
-	}
-	marks := map[string]any{"effect": cfg.effect.String(), "output": output.kind, "confirm": cfg.confirms}
-	if cfg.task != nil {
-		marks["task"] = true
-	}
-	if cfg.nowType != nil {
-		marks["now"] = true
-	}
-	meta[fnMetaKey] = marks
-	if cfg.page {
-		if app.frontend.files == nil {
-			fail("%s enables WithPage(), but AppConfig.Page and PageDir are unset", name)
-		}
-		ui := map[string]any{"resourceUri": pageURI}
-		for _, v := range cfg.pageVisibility {
-			if v != "model" && v != "app" {
-				fail("%s invalid page visibility %q (expected \"model\" or \"app\")", name, v)
-			}
-		}
-		if len(cfg.pageVisibility) > 0 {
-			ui["visibility"] = cfg.pageVisibility
-		}
-		meta["ui"] = ui
+		return fail(err)
 	}
 	inputs, _ := inSchema.(*jsonschema.Schema)
 	inline, err := inlineBytes(inputs, name+" input")
 	if err != nil {
-		panic(err)
+		return fail(err)
 	}
-	if inline > 0 {
+	if inline > 0 && app.server != nil {
 		fileApps.Store(app.server, app)
 	}
-	hints := &mcp.ToolAnnotations{ReadOnlyHint: cfg.effect == effectRead, IdempotentHint: cfg.idempotent || cfg.effect == effectRead}
-	if cfg.effect != effectRead {
-		hints.DestructiveHint = new(cfg.effect == effectDestructive)
+	o := &offered{
+		app:         app,
+		name:        name,
+		description: strings.TrimSpace(description),
+		effect:      does,
+		inline:      int64(inline),
+		task:        task,
+		output:      out,
+		inSchema:    inSchema,
 	}
-	description = strings.TrimSpace(description)
-	decode := func(raw json.RawMessage, readable *bool) (In, error) {
+	o.serve = handler(name, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		readable := false
 		unmarshalers := inputUnmarshalers
 		if inline > 0 {
-			unmarshalers = fileUnmarshalers(inputs, readable)
+			unmarshalers = fileUnmarshalers(inputs, &readable)
 		}
-		return decodeAndValidate[In](validateRaw, raw, unmarshalers)
-	}
-	serve := handler(name, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		readable := false
-		in, err := decode(req.Params.Arguments, &readable)
+		in, err := decodeAndValidate[In](validateRaw, req.Params.Arguments, unmarshalers)
 		if err != nil {
 			return nil, err
 		}
-		if cfg.confirms {
+		app.mu.Lock()
+		does, confirmFn := o.effect, o.confirm
+		app.mu.Unlock()
+		if confirmFn != nil {
 			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
 				return nil, &ToolError{Message: name + " was not confirmed, so it did nothing."}
 			}
-			question, err := confirm(context.WithValue(ctx, runningKey{}, running{name + "'s confirm", effectRead}), in)
+			question, err := confirmFn(context.WithValue(ctx, runningKey{}, running{name + "'s confirm", effectRead}), in)
 			if err != nil {
 				return nil, err
 			}
@@ -353,69 +419,29 @@ func offer[In, Out any](
 			}
 		}
 		readable = true
-		if cfg.effect != effectRead {
+		if does != effectRead {
 			defer app.Changed(ctx)
 		}
-		out, err := run(context.WithValue(ctx, runningKey{}, running{name, cfg.effect}), in)
+		result, err := run(context.WithValue(ctx, runningKey{}, running{name, does}), in)
 		if err != nil {
 			return nil, err
 		}
-		if cfg.task != nil {
-			return started(name, out), nil
-		}
-		return output.pack(ctx, out)
-	})
-	offers := offered{inline: int64(inline), task: cfg.task, output: output}
-	if cfg.nowType != nil {
-		rows, row, err := checkEventSource[In](cfg, inputs, output.schema)
-		if err != nil {
-			fail("%s %w", name, err)
-		}
-		takes := *inputs
-		takes.Properties = maps.Clone(inputs.Properties)
-		delete(takes.Properties, sinceField)
-		now := handler(name+"'s now", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			in, err := decode(req.Params.Arguments, new(bool))
-			if err != nil {
-				return nil, err
+		if o.task != nil {
+			rawID := any(result).(string)
+			if client := req.ClientCapabilities(); client != nil && client.Extensions[tasksExtension] != nil {
+				return started(name, rawID), nil
 			}
-			at, err := cfg.now(context.WithValue(ctx, runningKey{}, running{name + "'s now", effectRead}), in)
-			return &mcp.CallToolResult{StructuredContent: at}, err
-		})
-		offers.source = &eventSource{listedEvent{name, description, []string{"poll"}, &takes, row}, rows, now, serve}
+			return app.holdTask(ctx, req, o, rawID)
+		}
+		return o.output.pack(ctx, result)
+	})
+	if err := app.claimName(name, func() {
+		app.functions.Store(name, o)
+		o.publish()
+	}); err != nil {
+		return fail(err)
 	}
-	if _, taken := app.functions.LoadOrStore(name, offers); taken {
-		fail("duplicate function name %q", name)
-	}
-	app.server.AddTool(&mcp.Tool{
-		Name:         name,
-		Title:        cfg.title,
-		Description:  description,
-		Annotations:  hints,
-		Meta:         meta,
-		InputSchema:  inSchema,
-		OutputSchema: output.schema,
-	}, serve)
-	return Func[In, Out]{name}
-}
-
-func inferFuncName(f any) string {
-	name := strings.ReplaceAll(strings.TrimSuffix(runtime.FuncForPC(reflect.ValueOf(f).Pointer()).Name(), "-fm"), "[...]", "")
-	if anonFuncRe.MatchString(name) {
-		return ""
-	}
-	runes := []rune(name[strings.LastIndexByte(name, '.')+1:])
-	upper := 0
-	for upper < len(runes) && unicode.IsUpper(runes[upper]) {
-		upper++
-	}
-	if upper > 1 && upper < len(runes) {
-		upper--
-	}
-	for i := range upper {
-		runes[i] = unicode.ToLower(runes[i])
-	}
-	return string(runes)
+	return o
 }
 
 func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json.RawMessage, unmarshalers *jsonv2.Unmarshalers) (In, error) {
@@ -423,9 +449,6 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 	err := validateRaw(raw)
 	if err == nil {
 		err = unmarshalInput(raw, &in, unmarshalers)
-	}
-	if v, ok := any(&in).(Validator); ok && err == nil {
-		err = v.Validate()
 	}
 	if _, ok := errors.AsType[*ToolError](err); err != nil && !ok {
 		err = &ToolError{Message: "Input validation error: " + err.Error()}
@@ -438,43 +461,32 @@ type output struct {
 	kind     string
 	schema   any
 	validate func(json.RawMessage) error
-	content  func(any) string
 }
 
 func (o output) pack(ctx context.Context, out any) (*mcp.CallToolResult, error) {
 	if returned, ok := out.(file.File); ok {
-		return embedFile(ctx, returned, o.content)
+		return embedFile(ctx, returned)
 	}
-	if o.kind == "void" && o.content == nil {
+	if o.kind == "void" {
 		return &mcp.CallToolResult{Content: []mcp.Content{}}, nil
 	}
-	var (
-		text       string
-		structured any
-	)
-	if o.kind != "void" {
-		// Output schemas declare maps as objects and non-pointer slices as arrays (or strings for []byte), so nil values are written as {}, [] or "" rather than null.
-		encoded, err := jsonv2.Marshal(out, json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
-		if err != nil {
-			return nil, err
-		}
-		text = string(encoded)
-		if o.kind == "value" {
-			encoded = []byte(`{"result":` + text + `}`)
-		}
-		if err := o.validate(encoded); err != nil {
-			return nil, fmt.Errorf("output validation error: %w", err)
-		}
-		structured = json.RawMessage(encoded)
-		if bare, ok := out.(string); ok {
-			text = bare
-		}
+	// Output schemas declare maps as objects and non-pointer slices as arrays (or strings for []byte), so nil values are written as {}, [] or "" rather than null.
+	encoded, err := jsonv2.Marshal(out, json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
+	if err != nil {
+		return nil, err
 	}
-	if o.content != nil {
-		text = o.content(out)
+	text := string(encoded)
+	if o.kind == "value" {
+		encoded = []byte(`{"result":` + text + `}`)
+	}
+	if err := o.validate(encoded); err != nil {
+		return nil, fmt.Errorf("output validation error: %w", err)
+	}
+	if bare, ok := out.(string); ok {
+		text = bare
 	}
 	return &mcp.CallToolResult{
 		Content:           []mcp.Content{&mcp.TextContent{Text: text}},
-		StructuredContent: structured,
+		StructuredContent: json.RawMessage(encoded),
 	}, nil
 }

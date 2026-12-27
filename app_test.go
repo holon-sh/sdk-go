@@ -20,7 +20,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func health(context.Context, holon.NoInput) (string, error) { return "ok", nil }
+func health(context.Context, struct{}) (string, error) { return "ok", nil }
 
 func TestAppConfig(t *testing.T) {
 	valid := func() holon.AppConfig {
@@ -28,7 +28,9 @@ func TestAppConfig(t *testing.T) {
 			Name: "com.example/orders", Version: "0.1.0", Description: strings.Repeat("é", 100),
 		}
 	}
-	holon.MustNewApp(valid())
+	if err := holon.NewApp(valid()).Err(); err != nil {
+		t.Fatalf("valid config failed: %v", err)
+	}
 	for _, tc := range []struct {
 		want   string
 		mutate func(*holon.AppConfig)
@@ -45,59 +47,88 @@ func TestAppConfig(t *testing.T) {
 		t.Run(tc.want, func(t *testing.T) {
 			cfg := valid()
 			tc.mutate(&cfg)
-			defer func() {
-				if err, _ := recover().(error); err == nil || !strings.Contains(err.Error(), tc.want) {
-					t.Fatalf("MustNewApp error = %v, want %q", err, tc.want)
-				}
+			app := holon.NewApp(cfg)
+			// Declarations chained onto a misconfigured App must not panic.
+			app.Fn.Write("noop", "Noop.", holon.Void(func(context.Context, struct{}) error { return nil })).NonDestructive()
+			if err := app.Err(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Err() = %v, want %q", err, tc.want)
+			}
+			if err := app.Serve(t.Context()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Serve() = %v, want %q", err, tc.want)
+			}
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				app.Handler(false)
 			}()
-			holon.MustNewApp(cfg)
+			if err, _ := panicked.(error); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Handler() panic = %v, want %q", panicked, tc.want)
+			}
 		})
 	}
 }
 
-func TestContextsDoNotPassForStronger(t *testing.T) {
-	if reflect.TypeFor[context.Context]().Implements(reflect.TypeFor[holon.WriteContext]()) {
-		t.Error("a context passes for one that may do more")
-	}
-
-	type embedWrite struct{ holon.WriteContext }
-	var (
-		mutated bool
-		stashed holon.WriteContext
-	)
-	writeHelper := func(ctx holon.WriteContext) string {
-		who := holon.Context(ctx).Principal.Subject
-		mutated = true
-		return "write:" + who
-	}
-
+func TestOwner(t *testing.T) {
 	app := orders("")
-	writeTool := app.Fn.Write("Write.", func(ctx holon.WriteContext, _ holon.NoInput) (string, error) {
-		stashed = ctx
-		return writeHelper(ctx), nil
-	}, holon.WithName("write"), holon.WithNonDestructive())
+	who := app.Fn.Read("who", "Return caller owner.", func(ctx context.Context, _ struct{}) (string, error) {
+		return holon.Owner(ctx)
+	})
 
-	ada := holontest.New(t, app, holontest.As("ada"))
-	if got, err := holontest.Call(t.Context(), ada, writeTool, holon.NoInput{}); err != nil || got != "write:ada" {
-		t.Fatalf("write = %q, %v", got, err)
+	client := holontest.New(t, app)
+	if _, err := holontest.Call(t.Context(), client, who, struct{}{}); err == nil {
+		t.Error("signed-out caller got an owner")
+	} else if refused, ok := errors.AsType[*holon.ToolError](err); !ok || refused.Message != "Sign in first." {
+		t.Errorf("signed-out error = %T %v", err, err)
+	}
+	if got, err := holontest.Call(t.Context(), client.With(holontest.As("ada")), who, struct{}{}); err != nil || got != "user:https://issuer.test:ada" {
+		t.Errorf("principal owner = %q, %v", got, err)
+	}
+	if got, err := holontest.Call(t.Context(), client.With(holontest.FromCaller("production", "digest")), who, struct{}{}); err != nil || got != "app_digest" {
+		t.Errorf("caller owner = %q, %v", got, err)
+	}
+	// Principal takes precedence when both principal and caller are present.
+	if got, err := holontest.Call(t.Context(), client.With(holontest.As("ada"), holontest.FromCaller("production", "digest")), who, struct{}{}); err != nil || got != "user:https://issuer.test:ada" {
+		t.Errorf("both principal and caller = %q, %v", got, err)
+	}
+}
+
+func TestServeChecksLateDeclarationErrors(t *testing.T) {
+	app := orders("")
+	app.Fn.Read("health", "Health.", health)
+	origin, _ := serving(t.Context(), t, app.Serve)
+
+	// Valid runtime declarations keep working.
+	app.Fn.Read("ping", "Ping.", func(context.Context, struct{}) (string, error) { return "pong", nil })
+	if res := callTool(t, origin+"/mcp", nil, "ping"); text(res) != "pong" {
+		t.Fatalf("runtime read = %+v, want pong", res)
 	}
 
-	for name, forge := range map[string]func(context.Context) holon.WriteContext{
-		"embedNilWriteIface": func(ctx context.Context) holon.WriteContext {
-			return struct {
-				context.Context
-				embedWrite
-			}{Context: ctx}
-		},
-		"stashedWrite": func(context.Context) holon.WriteContext { return stashed },
-	} {
-		tool := app.Fn.Read("Forge.", func(ctx context.Context, _ holon.NoInput) (string, error) {
-			return writeHelper(forge(ctx)), nil
-		}, holon.WithName(name))
-		mutated = false
-		if got, err := holontest.Call(t.Context(), ada, tool, holon.NoInput{}); err == nil || mutated {
-			t.Errorf("%s succeeded (got=%q, err=%v, mutated=%v)", name, got, err, mutated)
-		}
+	// Open an in-memory session before the late declaration error.
+	near, far := mcp.NewInMemoryTransports()
+	if _, err := app.Server().Connect(t.Context(), far, nil); err != nil {
+		t.Fatal(err)
+	}
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(t.Context(), near, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	// A late declaration error (e.g. Confirm(nil)) must reject subsequent requests and never run the write.
+	ran := false
+	app.Fn.Write("danger", "Danger.", holon.Void(func(context.Context, struct{}) error {
+		ran = true
+		return nil
+	})).Confirm(nil)
+
+	resp, _ := postMCP(t, origin+"/mcp", "", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"danger","arguments":{}}}`)
+	if resp.StatusCode != http.StatusInternalServerError || ran {
+		t.Errorf("Serve after Confirm(nil): status=%d ran=%v, want 500 and false", resp.StatusCode, ran)
+	}
+
+	// Already-open direct in-memory server sessions must also fail once App.Err() is non-nil.
+	if _, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "danger", Arguments: map[string]any{}}); err == nil || ran {
+		t.Errorf("in-memory CallTool after Confirm(nil): err=%v ran=%v", err, ran)
 	}
 }
 
@@ -118,7 +149,7 @@ func readPage(t *testing.T, app *holon.App) (string, error) {
 }
 
 func TestAppServe(t *testing.T) {
-	app := holon.MustNewApp(holon.AppConfig{
+	app := holon.NewApp(holon.AppConfig{
 		Name: "com.example/orders", Version: "2.0.0", Description: "Customer orders",
 		Page: fstest.MapFS{
 			"dist/index.html":         {Data: []byte("<h1>Orders</h1>")},
@@ -131,7 +162,7 @@ func TestAppServe(t *testing.T) {
 			return holon.Fallback{}
 		})},
 	})
-	app.Fn.Read("Health.", health)
+	app.Fn.Read("health", "Health.", health)
 	origin, _ := serving(t.Context(), t, app.Serve)
 
 	for path, want := range map[string]string{"/": "<h1>Orders</h1>", "/reports/acme/": "<h1>Reports</h1>"} {
@@ -207,7 +238,7 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 		}
 	}
 	writeFiles(t, dist, map[string]string{"mcp/index.html": "<h1>MCP</h1>", "web/index.html": "<h1>Web</h1>", "web/index.md": "# Web\n"})
-	embedded := holon.MustNewApp(holon.AppConfig{
+	embedded := holon.NewApp(holon.AppConfig{
 		Name: "com.example/orders", Version: "1", Description: "Orders",
 		Page: fstest.MapFS{
 			"dist/mcp/index.html": {Data: []byte("<h1>MCP</h1>")},
@@ -232,24 +263,24 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 }
 
 func TestBindingProvider(t *testing.T) {
-	app := holon.MustNewApp(holon.AppConfig{Name: "com.example/postgres", Version: "0.1.0", Description: "Postgres bindings"})
-	bind := app.Fn.Write("Provision a database.", func(ctx holon.WriteContext, _ holon.NoInput) (holon.Binding, error) {
-		caller, err := holon.RequireCaller(ctx)
-		if err != nil {
-			return holon.Binding{}, err
+	app := holon.NewApp(holon.AppConfig{Name: "com.example/postgres", Version: "0.1.0", Description: "Postgres bindings"})
+	bind := app.Fn.Write("bind", "Provision a database.", func(ctx context.Context, _ struct{}) (holon.Binding, error) {
+		caller := holon.Context(ctx).Caller
+		if caller == nil {
+			return holon.Binding{}, &holon.ToolError{Message: "Binding tools require a Holon caller context."}
 		}
 		return holon.Binding{
 			Env:    map[string]string{"DATABASE_NAME": caller.App},
 			Egress: []holon.EgressDestination{{Host: caller.Session + ".example", Ports: []int32{5432}}},
 		}, nil
-	}, holon.WithName("bind"))
+	})
 
 	client := holontest.New(t, app)
-	_, err := holontest.Call(t.Context(), client, bind, holon.NoInput{})
+	_, err := holontest.Call(t.Context(), client, bind, struct{}{})
 	if refused, ok := errors.AsType[*holon.ToolError](err); !ok || refused.Message != "Binding tools require a Holon caller context." {
 		t.Errorf("bind without caller = %v", err)
 	}
-	got, err := holontest.Call(t.Context(), client.With(holontest.FromCaller("production", "digest")), bind, holon.NoInput{})
+	got, err := holontest.Call(t.Context(), client.With(holontest.FromCaller("production", "digest")), bind, struct{}{})
 	want := holon.Binding{
 		Env:    map[string]string{"DATABASE_NAME": "digest"},
 		Egress: []holon.EgressDestination{{Host: "production.example", Ports: []int32{5432}}},
@@ -280,7 +311,7 @@ func TestServerJSONDefaults(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
 			writeFiles(t, ".", map[string]string{"server.json": tc.file})
-			session := connect(t, holontest.New(t, holon.MustNewApp(tc.config)))
+			session := connect(t, holontest.New(t, holon.NewApp(tc.config)))
 			if info := session.InitializeResult().ServerInfo; !reflect.DeepEqual(*info, tc.want) {
 				t.Errorf("serverInfo = %+v, want %+v", *info, tc.want)
 			}
@@ -290,8 +321,8 @@ func TestServerJSONDefaults(t *testing.T) {
 		t.Run(invalid, func(t *testing.T) {
 			t.Chdir(t.TempDir())
 			writeFiles(t, ".", map[string]string{"server.json": invalid})
-			if _, err := holon.NewApp(holon.AppConfig{Name: "com.example/orders", Version: "1", Description: "Orders"}); err == nil {
-				t.Error("NewApp accepted it")
+			if err := holon.NewApp(holon.AppConfig{Name: "com.example/orders", Version: "1", Description: "Orders"}).Err(); err == nil {
+				t.Error("NewApp accepted invalid server.json")
 			}
 		})
 	}

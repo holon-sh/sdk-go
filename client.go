@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"weak"
 
@@ -60,6 +61,29 @@ func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 	return func(c *connecting) { c.elicit = handler }
 }
 
+type closeTrack struct {
+	mcp.Transport
+	closed *atomic.Bool
+}
+
+func (t closeTrack) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return closeConn{conn, t.closed}, nil
+}
+
+type closeConn struct {
+	mcp.Connection
+	closed *atomic.Bool
+}
+
+func (c closeConn) Close() error {
+	c.closed.Store(true)
+	return c.Connection.Close()
+}
+
 // Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
 // endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
 // "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset, as when Holon starts the app to read
@@ -70,8 +94,8 @@ func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 // The session can be shared across requests. Each call is made for the [Principal] of the request its ctx belongs to,
 // or as this app alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal
 // fails once that request has ended, so work that outlives the request needs one of those. A call from a function
-// declared through [Fn] to a tool that does more than the function declares returns an error, with the exceptions Fn
-// lists. Resource subscriptions are not supported. The caller closes the session.
+// declared through [Fn] or [Tasks] to a tool that does more than the function declares returns an error. Resource
+// subscriptions are not supported. The caller closes the session.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
 	endpoint, unbound := os.Getenv(variable), error(nil)
@@ -112,17 +136,20 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 			mcp.MetaKeyClientInfo:         implementation,
 			mcp.MetaKeyClientCapabilities: &openCaps,
 		},
-		effects: map[string]effect{"tasks/cancel": effectDestructive},
+		effects: map[string]effect{},
 	}
 	if apps := os.Getenv(appsURLEnv); apps != "" {
 		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
 	}
 	client.AddSendingMiddleware(p.middleware)
-	session, err := client.Connect(context.WithValue(ctx, connectingKey{}, true), &mcp.StreamableClientTransport{
-		Endpoint:     endpoint,
-		HTTPClient:   httpClient,
-		MaxRetries:   -1,
-		MaxEventSize: -1,
+	session, err := client.Connect(context.WithValue(ctx, connectingKey{}, true), closeTrack{
+		Transport: &mcp.StreamableClientTransport{
+			Endpoint:     endpoint,
+			HTTPClient:   httpClient,
+			MaxRetries:   -1,
+			MaxEventSize: -1,
+		},
+		closed: &p.closed,
 	}, nil)
 	if err != nil {
 		return nil, err
@@ -142,9 +169,10 @@ type peer struct {
 	http     *http.Client
 	elicit   func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 	openMeta map[string]any
+	closed   atomic.Bool
 
 	mu      sync.Mutex
-	effects map[string]effect // by tool name, or tasks/cancel; guarded by mu
+	effects map[string]effect // by tool name; guarded by mu
 }
 
 func (p *peer) effect(tool string) (does effect, listed bool) {
@@ -179,7 +207,6 @@ func effectOf(hints *mcp.ToolAnnotations) effect {
 }
 
 func (p *peer) check(ctx context.Context, session *mcp.ClientSession, tool string) error {
-	verifyWrite(ctx)
 	caller := runningIn(ctx)
 	if caller.effect == effectDestructive {
 		return nil
@@ -250,13 +277,9 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if err != nil {
 				return nil, err
 			}
-			result, err := next(ctx, method, &mcp.ClientRequest[*mcp.CallToolParams]{Session: session, Params: sent, ID: request.GetID()})
-			if refused, ok := errors.AsType[*jsonrpc.Error](err); ok && refused.Code == mcp.CodeMissingRequiredClientCapabilities {
-				// The function answers with a task. The client can't say that it takes one, and start can.
-				var id string
-				if id, result, err = p.start(ctx, session, sent); id != "" {
-					return p.finished(ctx, id)
-				}
+			id, result, err := p.start(ctx, session, sent)
+			if id != "" {
+				return p.finished(ctx, id)
 			}
 			return result, err
 		case "subscriptions/listen":
@@ -299,7 +322,6 @@ type ActAsOption func(*acting)
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
 func ActAs(ctx context.Context, subject string, opts ...ActAsOption) context.Context {
-	verifyWrite(ctx)
 	a := &acting{subject: strings.TrimSpace(subject)}
 	for _, opt := range opts {
 		opt(a)
@@ -317,7 +339,6 @@ func WithActor(app string) ActAsOption {
 
 // AsApp returns a context in which calls to other apps are made as this app alone, carrying no person.
 func AsApp(ctx context.Context) context.Context {
-	verifyWrite(ctx)
 	return context.WithValue(ctx, actingKey{}, &acting{asApp: true})
 }
 

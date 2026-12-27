@@ -17,47 +17,32 @@ type sample struct {
 	Value string `json:"value"`
 }
 
-func HTTPStatus(context.Context, holon.NoInput) (sample, error) { return sample{}, nil }
-func ID(context.Context, holon.NoInput) (sample, error)         { return sample{}, nil }
-
-func fetchGeneric[T any](context.Context, holon.NoInput) (T, error) { return *new(T), nil }
-
-type store[T any] struct{}
-
-func (*store[T]) DeleteItem(context.Context, holon.NoInput) (sample, error) { return sample{}, nil }
-
 func orders(pageDir string) *holon.App {
-	return holon.MustNewApp(holon.AppConfig{Name: "com.example/orders", Version: "0.1.0", Description: "Orders", PageDir: pageDir})
+	return holon.NewApp(holon.AppConfig{Name: "com.example/orders", Version: "0.1.0", Description: "Orders", PageDir: pageDir})
 }
 
-func TestInferredNames(t *testing.T) {
-	app := orders("")
-	for want, function := range map[string]func(context.Context, holon.NoInput) (sample, error){
-		"httpStatus":   HTTPStatus,
-		"id":           ID,
-		"fetchGeneric": fetchGeneric[sample],
-		"deleteItem":   (&store[string]{}).DeleteItem,
-	} {
-		if got := app.Fn.Read("T.", function).Name(); got != want {
-			t.Errorf("name = %q, want %q", got, want)
-		}
-	}
-}
-
-func TestReadIsNotIdempotent(t *testing.T) {
-	if _, ok := any(holon.WithIdempotent()).(holon.FnOption); ok {
-		t.Error("WithIdempotent can be passed to Read")
+func reading[In any]() func(*holon.App) {
+	return func(app *holon.App) {
+		app.Fn.Read("f", "T.", func(context.Context, In) (sample, error) { return sample{}, nil })
 	}
 }
 
 func TestIntegerBoundPrecision(t *testing.T) {
-	reading[struct {
-		N int64 `json:"n" min:"-9007199254740992" max:"9007199254740992"`
-	}]()(orders("web").Fn)
-	reading[struct {
-		F float64 `json:"f" min:"-1e20" max:"1e20"`
-	}]()(orders("web").Fn)
-	for name, declare := range map[string]func(holon.Fn){
+	for _, declare := range []func(*holon.App){
+		reading[struct {
+			N int64 `json:"n" min:"-9007199254740992" max:"9007199254740992"`
+		}](),
+		reading[struct {
+			F float64 `json:"f" min:"-1e20" max:"1e20"`
+		}](),
+	} {
+		app := orders("web")
+		declare(app)
+		if err := app.Err(); err != nil {
+			t.Errorf("valid bound failed: %v", err)
+		}
+	}
+	for name, declare := range map[string]func(*holon.App){
 		"2^53+1": reading[struct {
 			N int64 `json:"n" max:"9007199254740993"`
 		}](),
@@ -72,26 +57,12 @@ func TestIntegerBoundPrecision(t *testing.T) {
 	}
 }
 
-func reading[In any](opts ...holon.ReadOption) func(holon.Fn) {
-	return func(fn holon.Fn) {
-		fn.Read("T.", func(context.Context, In) (sample, error) { return sample{}, nil }, append([]holon.ReadOption{holon.WithName("f")}, opts...)...)
-	}
-}
-
-func sourcing[In, Out any]() func(holon.Fn) {
-	now := func(context.Context, In) (holon.Cursor, error) { return "", nil }
-	return func(fn holon.Fn) {
-		fn.Read("T.", func(context.Context, In) (Out, error) { return *new(Out), nil }, holon.WithName("f"), holon.WithNow(now))
-	}
-}
-
 func TestMarks(t *testing.T) {
-	type orders struct {
-		Orders []*row `json:"orders"`
-		Total  int    `json:"total"`
-	}
 	app := newReports()
-	sourcing[after, orders]()(app.Fn)
+	app.Event("placed", "Orders placed.",
+		func(context.Context, shopIn, string) ([]row, error) { return nil, nil },
+		func(context.Context, shopIn) (string, error) { return "", nil },
+	)
 	listed, err := connect(t, holontest.New(t, app.App)).ListTools(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -101,25 +72,23 @@ func TestMarks(t *testing.T) {
 		got[tool.Name] = tool.Meta["sh.holon/fn"]
 	}
 	want := map[string]any{
-		"export": map[string]any{"effect": "destructive", "output": "object", "confirm": false, "task": true},
+		"export": map[string]any{"effect": "write", "output": "object", "confirm": false, "task": true},
 		"wipe":   map[string]any{"effect": "destructive", "output": "object", "confirm": true, "task": true},
 		"audit":  map[string]any{"effect": "read", "output": "object", "confirm": false, "task": true},
 		"hello":  map[string]any{"effect": "read", "output": "object", "confirm": false},
-		"f":      map[string]any{"effect": "read", "output": "object", "confirm": false, "now": true},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("marks = %v, want %v", got, want)
 	}
 }
 
-func rejects(t *testing.T, declare func(holon.Fn), want string) {
+func rejects(t *testing.T, declare func(*holon.App), want string) {
 	t.Helper()
-	defer func() {
-		if err, _ := recover().(error); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("error = %v, want %q", err, want)
-		}
-	}()
-	declare(orders("web").Fn)
+	app := orders("web")
+	declare(app)
+	if err := app.Err(); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Err() = %v, want %q", err, want)
+	}
 }
 
 func TestInvalidFunctions(t *testing.T) {
@@ -131,12 +100,15 @@ func TestInvalidFunctions(t *testing.T) {
 			S string `json:"s" format:"emial"`
 		}
 		unexported struct{ _ string }
+		emptyNamed struct{}
 		sized      struct {
 			Photo files.File `json:"photo" maxSize:"5"`
 		}
 	)
+	noopPoll := func(context.Context, sample, string) ([]row, error) { return nil, nil }
+	noopNow := func(context.Context, sample) (string, error) { return "", nil }
 	for _, tc := range []struct {
-		declare func(holon.Fn)
+		declare func(*holon.App)
 		want    string
 	}{
 		{reading[struct {
@@ -172,6 +144,8 @@ func TestInvalidFunctions(t *testing.T) {
 			Value int `json:"value"`
 		}](), "invalid `pattern`"},
 		{reading[unexported](), "no exported JSON fields"},
+		{reading[emptyNamed](), "no exported JSON fields"},
+		{reading[struct{ _ string }](), "no exported JSON fields"},
 		{reading[struct {
 			Report files.File `json:"report"`
 		}](), "report is a file with no largest size"},
@@ -193,65 +167,96 @@ func TestInvalidFunctions(t *testing.T) {
 		{reading[struct {
 			Report files.File `json:"report" maxSize:"5MB"`
 		}](), "invalid `maxSize`"},
-		{func(fn holon.Fn) {
-			fn.Read("T.", func(context.Context, holon.NoInput) (struct{ Report files.File }, error) { panic("") }, holon.WithName("f"))
+		{func(app *holon.App) {
+			app.Fn.Read("f", "T.", func(context.Context, struct{}) (struct{ Report files.File }, error) { panic("") })
 		}, "whole result"},
 		{reading[map[string]string](), "concrete struct"},
 		{reading[time.Time](), "concrete struct"},
-		{func(fn holon.Fn) {
-			fn.Read("T.", func(context.Context, holon.NoInput) (*unexported, error) { return nil, nil }, holon.WithName("f"))
+		{func(app *holon.App) {
+			app.Fn.Read("f", "T.", func(context.Context, struct{}) (*unexported, error) { return nil, nil })
 		}, "no exported JSON fields"},
-		{func(fn holon.Fn) { fn.Read(" ", ID) }, "non-empty description"},
-		{func(fn holon.Fn) { fn.Read("T.", ID); fn.Read("T.", ID) }, "duplicate"},
-		{func(fn holon.Fn) {
-			fn.Read("T.", func(context.Context, sample) (sample, error) { return sample{}, nil })
-		}, "requires holon.WithName"},
-		{func(fn holon.Fn) { fn.Read[sample, sample]("T.", nil, holon.WithName("f")) }, "nil function"},
-		{func(fn holon.Fn) {
-			fn.WriteConfirmed("T.", func(holon.WriteContext, sample) (sample, error) { return sample{}, nil }, nil, holon.WithName("f"))
-		}, "given a nil function"},
-		{reading[sample](holon.WithName("then")), "reserved"},
-		{reading[sample](holon.WithName("get sample")), "invalid function name"},
-		{reading[sample](holon.WithContent(func(string) string { return "" })), "WithContent expects"},
-		{reading[sample](holon.WithMeta(map[string]any{"sh.holon/fn": "forged"})), `reserved key "sh.holon/fn"`},
-		{func(holon.Fn) { reading[sample](holon.WithPage())(orders("").Fn) }, "AppConfig.Page and PageDir are unset"},
-		{reading[sample](holon.WithPage("user")), "invalid page visibility"},
-		{reading[after](holon.WithNow[after](nil)), "nil function"},
-		{reading[after](holon.WithNow(func(context.Context, sample) (holon.Cursor, error) { return "", nil })), "WithNow expects"},
-		{reading[sample](holon.WithTask[sample](nil, nil)), "returns the id of the task"},
-		{func(fn holon.Fn) { fn.Read("T.", health, holon.WithTask[sample](nil, nil)) }, "WithTask with a nil get"},
-		{reading[string](holon.WithTask[sample](nil, nil), holon.WithNow[string](nil)), "rows at once and not the id of a task"},
-		{sourcing[sample, []row](), "Since holon.Cursor"},
-		{sourcing[holon.NoInput, []row](), "Since holon.Cursor"},
-		{sourcing[struct {
-			Since string `json:"since,omitempty"`
-		}, []row](), "Since holon.Cursor"},
-		{sourcing[struct {
-			Since holon.Cursor `json:"since"`
-		}, []row](), "Since holon.Cursor"},
-		{sourcing[after, string](), "this one holds 0"},
-		{sourcing[after, struct {
-			Rows []row    `json:"rows"`
-			Tags []string `json:"tags"`
-		}](), "this one holds 2"},
-		{sourcing[after, struct{ Rows *[]row }](), "this one holds 0"},
-		{sourcing[after, []sample](), "rows that each have an id"},
-		{sourcing[after, []struct {
-			ID string `json:"id,omitempty"`
-		}](), "rows that each have an id"},
-		{sourcing[after, []struct {
-			ID float64 `json:"id"`
-		}](), "rows that each have an id"},
-		{reading[sample](holon.WithPage(), holon.WithMeta(map[string]any{"ui": ""})), `reserved key "ui"`},
+		{func(app *holon.App) { app.Fn.Read("f", " ", health) }, "non-empty description"},
+		{func(app *holon.App) { app.Fn.Read("f", "T.", health); app.Fn.Read("f", "T.", health) }, "duplicate"},
+		{func(app *holon.App) {
+			app.Fn.Read("f", "T.", health)
+			app.Event("f", "T.", noopPoll, noopNow)
+		}, "duplicate"},
+		{func(app *holon.App) { app.Fn.Read[sample, sample]("f", "T.", nil) }, "nil function"},
+		{func(app *holon.App) { app.Fn.Write("f", "T.", holon.Void[sample](nil)) }, "nil function"},
+		{func(app *holon.App) {
+			app.Fn.Write("f", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil }).Confirm(nil)
+		}, "Confirm was given a nil function"},
+		{func(app *holon.App) {
+			app.Fn.Read("then", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil })
+		}, "reserved"},
+		{func(app *holon.App) {
+			app.Fn.Read("get sample", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil })
+		}, "invalid function name"},
+		{func(app *holon.App) {
+			app.Fn.Read("f", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil }).PageVisibility("user")
+		}, "invalid page visibility"},
+		{func(app *holon.App) {
+			app.Task.Read[sample, sample]("f", "T.", func(context.Context, sample) (string, error) { return "", nil }, nil)
+		}, "nil status function"},
+		{func(app *holon.App) {
+			app.Task.Write("f", "T.",
+				func(context.Context, sample) (string, error) { return "", nil },
+				func(context.Context, string) (*holon.TaskState[sample], error) { return nil, nil },
+			).Cancel(nil)
+		}, "Cancel was given a nil function"},
+		{func(app *holon.App) { app.Event("then", "T.", noopPoll, noopNow) }, "reserved"},
+		{func(app *holon.App) { app.Event("bad name", "T.", noopPoll, noopNow) }, "invalid event name"},
+		{func(app *holon.App) { app.Event("ev", " ", noopPoll, noopNow) }, "non-empty description"},
+		{func(app *holon.App) { app.Event[sample, row]("ev", "T.", nil, noopNow) }, "nil function"},
+		{func(app *holon.App) { app.Event[sample, row]("ev", "T.", noopPoll, nil) }, "nil function"},
+		{func(app *holon.App) {
+			app.Event("ev", "T.",
+				func(context.Context, sized, string) ([]row, error) { return nil, nil },
+				func(context.Context, sized) (string, error) { return "", nil },
+			)
+		}, "event input cannot contain files"},
+		{func(app *holon.App) {
+			app.Event("ev", "T.",
+				func(context.Context, sample, string) ([]sample, error) { return nil, nil },
+				noopNow,
+			)
+		}, "rows that each have an id"},
+		{func(app *holon.App) {
+			app.Event("ev", "T.",
+				func(context.Context, sample, string) ([]struct {
+					ID string `json:"id,omitempty"`
+				}, error) {
+					return nil, nil
+				},
+				noopNow,
+			)
+		}, "rows that each have an id"},
+		{func(app *holon.App) {
+			app.Event("ev", "T.",
+				func(context.Context, sample, string) ([]struct {
+					ID float64 `json:"id"`
+				}, error) {
+					return nil, nil
+				},
+				noopNow,
+			)
+		}, "rows that each have an id"},
 	} {
 		t.Run(tc.want, func(t *testing.T) { rejects(t, tc.declare, tc.want) })
+	}
+
+	// Page() without Page or PageDir records an error.
+	noPage := orders("")
+	noPage.Fn.Read("f", "T.", health).Page()
+	if err := noPage.Err(); err == nil || !strings.Contains(err.Error(), "AppConfig.Page and PageDir are unset") {
+		t.Errorf("Page without frontend: Err() = %v", err)
 	}
 }
 
 func TestInvalidEnumTags(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		declare func(holon.Fn)
+		declare func(*holon.App)
 		want    string
 	}{
 		{"empty", reading[struct {
@@ -285,9 +290,13 @@ func TestUnsupportedConstraintTags(t *testing.T) {
 		ID   string `json:"id" db:"id" sql:"not null" yaml:"id" jsonschema:"The default minimum value."`
 		Code string `json:"code" pattern:"^\"default\"$" enum:"\"default\""`
 	}
-	reading[thirdParty]()(orders("web").Fn)
+	app := orders("web")
+	reading[thirdParty]()(app)
+	if err := app.Err(); err != nil {
+		t.Fatalf("third-party tags rejected: %v", err)
+	}
 	for _, tc := range []struct {
-		declare func(holon.Fn)
+		declare func(*holon.App)
 		want    string
 	}{
 		{reading[struct {

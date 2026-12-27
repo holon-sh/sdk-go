@@ -70,8 +70,8 @@ func (c Caller) Identifier() (string, error) {
 	return protocol.BindingIdentifier(c.App, c.Session)
 }
 
-// Binding is what a binding provider's bind tool returns for the app that [RequireCaller] names: Env, the environment
-// variables to set for that app, and Egress, the network destinations to let it reach.
+// Binding is what a binding provider's bind tool returns for the calling app: Env, the environment variables to set for
+// that app, and Egress, the network destinations to let it reach.
 type Binding = protocol.Binding
 
 // EgressDestination is a network destination in a [Binding]: Host, an exact DNS name or public IP address, and Ports,
@@ -85,7 +85,10 @@ type RequestContext struct {
 	Caller    *Caller    `json:"caller"`
 }
 
-type scopeKey struct{}
+type (
+	scopeKey        struct{}
+	shuttingDownKey struct{}
+)
 
 type requestScope struct {
 	token     string
@@ -98,22 +101,24 @@ type requestScope struct {
 // belong to a request, or if the app does not run on the platform (see [App.Handler]). The result shares memory with
 // the request, so it must not be modified.
 func Context(ctx context.Context) RequestContext {
-	verifyWrite(ctx)
 	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
 		return scope.identity
 	}
 	return RequestContext{}
 }
 
-// RequireCaller returns the app that made the request ctx belongs to. It is for the bind and unbind tools of a binding
-// provider, which the platform calls as the app being bound. If [Context] gives no Caller for ctx, it returns a
-// [ToolError] that says those tools need one.
-func RequireCaller(ctx context.Context) (Caller, error) {
-	caller := Context(ctx).Caller
-	if caller == nil {
-		return Caller{}, &ToolError{Message: "Binding tools require a Holon caller context."}
+// Owner returns a stable identifier for who made the request ctx belongs to: "user:<issuer>:<subject>" for a signed-in
+// principal, or [Caller.Identifier] when an app called without one. If neither is present, it returns a [ToolError]
+// asking the caller to sign in first.
+func Owner(ctx context.Context) (string, error) {
+	who := Context(ctx)
+	if who.Principal != nil && who.Principal.Issuer != "" && who.Principal.Subject != "" {
+		return "user:" + who.Principal.Issuer + ":" + who.Principal.Subject, nil
 	}
-	return *caller, nil
+	if who.Caller != nil {
+		return who.Caller.Identifier()
+	}
+	return "", &ToolError{Message: "Sign in first."}
 }
 
 var (
@@ -183,7 +188,10 @@ func admit(r *http.Request) (*requestScope, bool) {
 // Option configures Serve.
 type Option func(*options)
 
-type options struct{ frontend frontendConfig }
+type options struct {
+	frontend frontendConfig
+	checkErr func() error
+}
 
 // FrontendOption configures how a frontend's files are served, by [WithFrontend] or [AppConfig.FrontendOptions].
 type FrontendOption func(*frontendConfig)
@@ -291,16 +299,20 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	app := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
-		Handler:           newHandler(server, platform, o.frontend),
+		Handler:           newHandler(server, platform, o.frontend, o.checkErr),
 	}
 	defer app.Close()
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method == "subscriptions/listen" && ctx.Value(http.ServerContextKey) == app {
-				var end context.CancelFunc
-				ctx, end = context.WithCancel(ctx)
-				defer end()
-				defer context.AfterFunc(terminated, end)()
+			if ctx.Value(http.ServerContextKey) == app {
+				if method == "subscriptions/listen" {
+					var end context.CancelFunc
+					ctx, end = context.WithCancel(ctx)
+					defer end()
+					defer context.AfterFunc(terminated, end)()
+				} else {
+					ctx = context.WithValue(ctx, shuttingDownKey{}, terminated.Done())
+				}
 			}
 			return next(ctx, method, req)
 		}
@@ -322,8 +334,14 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	return cmp.Or(ctx.Err(), err)
 }
 
-func newHandler(server *mcp.Server, platform bool, site frontendConfig) http.Handler {
+func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr func() error) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if checkErr != nil {
+			if err := checkErr(); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
 		dir, file := path.Split(r.URL.Path)
 		escaped := r.URL.EscapedPath()
 		switch {
