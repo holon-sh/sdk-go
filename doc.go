@@ -24,8 +24,8 @@
 //	}
 //
 // If the type has a Validate() error method, it runs after those checks and before the function, and callers see its
-// error. Of the errors that the function itself returns, they see only a [ToolError]. Any other is written to the app's
-// logs, and callers get an ID to find it by.
+// error. Of the errors that the function itself returns, they see only a [ToolError], or that Holon asks them for a
+// permission or an account. Any other is written to the app's logs, and callers get an ID to find it by.
 //
 // Package [github.com/holon-sh/sdk-go/files] has the types of a function that takes or returns files.
 //

@@ -61,8 +61,8 @@ var (
 )
 
 // ToolError is the only error of a function whose message and optional Data are returned to callers.
-// All other errors and panics are redacted behind a logged correlation UUID, except Holon's own message that a person has
-// to allow the app or connect an account.
+// All other errors and panics are redacted behind a logged correlation UUID, unless Holon asks the caller for a permission
+// or an account.
 type ToolError struct {
 	// Message tells callers what went wrong.
 	Message string
@@ -445,16 +445,17 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 	}
 }
 
-// failure answers a call that ended with err: the function's own refusal, a [ToolError], as a result, and anything else
-// as a protocol error, so that who watches the function or serves its events tries again.
+// failure answers a call that ended with err: a refusal, the function's own [ToolError] or what Holon asks for, as a
+// result, and anything else as a protocol error, so that who watches the function or serves its events tries again.
 func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, error) {
-	shown, ok := errors.AsType[*ToolError](err)
+	shown, _ := errors.AsType[*ToolError](err)
+	asks, _ := errors.AsType[*jsonrpc.Error](err)
 	var problem struct{ Type string }
-	if asks, _ := errors.AsType[*jsonrpc.Error](err); !ok && asks != nil && json.Unmarshal(asks.Data, &problem) == nil && strings.HasPrefix(problem.Type, "https://holonlabs.ai/problems/") {
-		shown, ok = &ToolError{Message: asks.Message}, true
+	if shown == nil && asks != nil && json.Unmarshal(asks.Data, &problem) == nil && strings.HasPrefix(problem.Type, "https://holonlabs.ai/problems/") {
+		shown = &ToolError{Message: asks.Message, Cause: err}
 	}
 	switch {
-	case ok:
+	case shown != nil:
 		if shown.Cause != nil {
 			slog.WarnContext(ctx, tool+" refused", "message", shown.Message, "cause", fmt.Sprintf("%.4096v", shown.Cause))
 		}

@@ -488,6 +488,12 @@ func TestErrors(t *testing.T) {
 		"panicked failed. The app's logs have the cause, ": fail("panicked", func() error { panic(secret) }),
 		"broken failed. The app's logs have the cause, ":   fail("broken", func() error { return unreadable{} }),
 		"No such order.": fail("refused", func() error { return fmt.Errorf("load: %w", refusal) }),
+		"foreign failed. The app's logs have the cause, ": fail("foreign", func() error {
+			return &jsonrpc.Error{Message: secret, Data: json.RawMessage(`{"type":"about:blank","see":"https://holonlabs.ai/problems/"}`)}
+		}),
+		"Let reports act as you.": fail("unallowed", func() error {
+			return fmt.Errorf("%s: %w", secret, &jsonrpc.Error{Message: "Let reports act as you.", Data: json.RawMessage(`{"type":"https://holonlabs.ai/problems/delegation-required"}`)})
+		}),
 	}
 	client := holontest.New(t, app)
 	for want, function := range cases {
@@ -497,7 +503,7 @@ func TestErrors(t *testing.T) {
 			if said := fmt.Sprint(err); !strings.Contains(said, want) || strings.Contains(said, secret) {
 				t.Errorf("caller saw %v", err)
 			}
-			if refused, ok := errors.AsType[*holon.ToolError](err); ok != (function.Name() == "refused") || ok && !reflect.DeepEqual(refused.Data, refusal.Data) {
+			if refused, ok := errors.AsType[*holon.ToolError](err); ok == strings.Contains(want, "logs") || function.Name() == "refused" && !reflect.DeepEqual(refused.Data, refusal.Data) {
 				t.Errorf("caller saw %#v", err)
 			}
 			if !strings.Contains(logs.String(), secret) || function.Name() == "panicked" && !strings.Contains(logs.String(), "testing_test.go:") {

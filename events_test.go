@@ -14,7 +14,6 @@ import (
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
-	"github.com/holon-sh/sdk-go/holontest"
 )
 
 func TestSubscribe(t *testing.T) {
@@ -278,46 +277,6 @@ func TestEvents(t *testing.T) {
 	} {
 		if got := poll(tc.params); got != tc.want {
 			t.Errorf("%v: %s, want %s", tc.params, got, tc.want)
-		}
-	}
-}
-
-func TestHolonAsksOutsideACall(t *testing.T) {
-	const asks = "Let reports act as you to continue: https://console.example.com/#/delegations"
-	missing := &rpcError{Code: 1002, Message: asks, Data: object{"type": "https://holonlabs.ai/problems/delegation-required"}}
-	session := caller(t, nil, func(w http.ResponseWriter, _ *http.Request, asked message) bool {
-		switch {
-		case asked.Method == "events/stream" && asked.Params["name"] == "polled":
-			respond(w, message{ID: asked.ID, Error: &rpcError{Code: -32601, Message: "Method not found"}})
-		case asked.Method == "events/stream":
-			send := stream(w)
-			send(message{Method: "notifications/events/active", Params: object{"cursor": "1"}})
-			send(message{Method: "notifications/events/terminated", Params: object{"error": missing}})
-		default:
-			respond(w, message{ID: asked.ID, Error: missing})
-		}
-		return true
-	})
-	follow := func(event string) func(context.Context) error {
-		return func(ctx context.Context) (last error) {
-			for _, err := range holon.SubscribeEvent[storeFilter, row](ctx, session, event, storeFilter{}, "start") {
-				last = err
-			}
-			return last
-		}
-	}
-	for name, ask := range map[string]func(context.Context) error{
-		"polled":   follow("polled"),
-		"streamed": follow("streamed"),
-		"task": func(ctx context.Context) error {
-			_, err := holon.TaskOf(session, "export", "export:1:a", decodeCall[exported]("export")).Result(ctx)
-			return err
-		},
-	} {
-		app := orders("")
-		fn := app.Fn.Read(name, "Follow it.", func(ctx context.Context, _ struct{}) (string, error) { return "", ask(ctx) })
-		if _, err := holontest.Call(t.Context(), holontest.New(t, app), fn, struct{}{}); err == nil || !strings.HasSuffix(err.Error(), asks) {
-			t.Errorf("%s: the caller reads %v", name, err)
 		}
 	}
 }
