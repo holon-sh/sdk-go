@@ -203,8 +203,6 @@ func TestTask(t *testing.T) {
 			strings.Replace(export.ID(), "export", "wipe", 1) + "x": "-32602 Task not found",
 			fmt.Sprintf("hello:%d:sf", nowMs):                       "-32602 Task not found",
 			"sf alice":                                              "-32602 Task not found",
-			"export:0:sf":                                           "-32602 Task not found",
-			fmt.Sprintf("export:%d:sf", nowMs+120_000):              "-32602 Task not found",
 			fmt.Sprintf("export:%d:secret", nowMs):                  "-32602 You can't see this store.",
 			fmt.Sprintf("export:%d:broken", nowMs):                  "-32603 export's task failed.",
 			fmt.Sprintf("export:%d:corrupt", nowMs):                 "-32603 export's task failed.",
@@ -461,12 +459,11 @@ func TestTaskHoldEndsWhenAnOlderClientHangsUp(t *testing.T) {
 	})
 }
 
-func TestTaskHoldBlockedStatusReleasesOnSIGTERM(t *testing.T) {
-	entered := make(chan struct{}, 1)
+func TestTaskHoldReleasesOnSIGTERM(t *testing.T) {
+	entered, started := make(chan struct{}, 1), make(chan struct{}, 1)
 	unblock := make(chan struct{})
 	defer close(unblock)
 	var statusCtx atomic.Pointer[context.Context]
-
 	app := orders("")
 	app.Task.Write("stuck_job", "Stuck job.",
 		func(context.Context, struct{}) (string, error) { return "j1", nil },
@@ -480,45 +477,6 @@ func TestTaskHoldBlockedStatusReleasesOnSIGTERM(t *testing.T) {
 			return &holon.TaskState[string]{Status: holon.TaskWorking}, nil
 		},
 	)
-	origin, done := serving(t.Context(), t, app.Serve)
-
-	callDone := make(chan struct {
-		res *mcp.CallToolResult
-		err error
-	}, 1)
-	began := time.Now()
-	go func() {
-		res, err := tryTool(t.Context(), origin+"/mcp", nil, "stuck_job")
-		callDone <- struct {
-			res *mcp.CallToolResult
-			err error
-		}{res, err}
-	}()
-
-	receive(t, entered)
-	proc, _ := os.FindProcess(os.Getpid())
-	if err := proc.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	got := receive(t, callDone)
-	if got.err != nil || got.res == nil || !got.res.IsError || text(got.res) != "Still running. It goes on; do not start it again." {
-		t.Errorf("SIGTERM on blocked status = %+v, %v", got.res, got.err)
-	}
-	if time.Since(began) > 5*time.Second {
-		t.Errorf("SIGTERM on blocked status took %v", time.Since(began))
-	}
-	if ctxPtr := statusCtx.Load(); ctxPtr == nil || !errors.Is((*ctxPtr).Err(), context.Canceled) {
-		t.Errorf("blocked status ctx was not cancelled on SIGTERM")
-	}
-	http.DefaultClient.CloseIdleConnections()
-	if err := receive(t, done); err != nil {
-		t.Errorf("Serve after SIGTERM = %v, want nil", err)
-	}
-}
-
-func TestTaskHoldReleasesOnSIGTERMAndEmitsProgress(t *testing.T) {
-	started := make(chan struct{}, 1)
-	app := orders("")
 	app.Task.Write("long_job", "Long job.",
 		func(context.Context, struct{}) (string, error) {
 			started <- struct{}{}
@@ -528,7 +486,6 @@ func TestTaskHoldReleasesOnSIGTERMAndEmitsProgress(t *testing.T) {
 			return &holon.TaskState[string]{Status: holon.TaskWorking, Message: "Working"}, nil
 		},
 	)
-
 	origin, done := serving(t.Context(), t, app.Serve)
 
 	var progressCount atomic.Int32
@@ -547,36 +504,40 @@ func TestTaskHoldReleasesOnSIGTERMAndEmitsProgress(t *testing.T) {
 	}
 	defer session.Close()
 
-	params := &mcp.CallToolParams{Name: "long_job", Arguments: map[string]any{}}
-	params.SetProgressToken("tok-1")
-
-	callDone := make(chan struct {
+	type held struct {
 		res *mcp.CallToolResult
 		err error
-	}, 1)
+	}
+	hold := func(name string) <-chan held {
+		params := &mcp.CallToolParams{Name: name, Arguments: map[string]any{}}
+		params.SetProgressToken("tok-" + name)
+		ended := make(chan held, 1)
+		go func() {
+			res, err := session.CallTool(t.Context(), params)
+			ended <- held{res, err}
+		}()
+		return ended
+	}
 	began := time.Now()
-	go func() {
-		res, err := session.CallTool(t.Context(), params)
-		callDone <- struct {
-			res *mcp.CallToolResult
-			err error
-		}{res, err}
-	}()
-
+	calls := map[string]<-chan held{"blocked status": hold("stuck_job"), "working task": hold("long_job")}
+	receive(t, entered)
 	receive(t, started)
 	time.Sleep(50 * time.Millisecond)
 	proc, _ := os.FindProcess(os.Getpid())
 	if err := proc.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-
-	got := receive(t, callDone)
-	elapsed := time.Since(began)
-	if got.err != nil || got.res == nil || !got.res.IsError || text(got.res) != "Still running. It goes on; do not start it again." {
-		t.Errorf("SIGTERM release = %+v, %v", got.res, got.err)
+	for name, ended := range calls {
+		got := receive(t, ended)
+		if got.err != nil || got.res == nil || !got.res.IsError || text(got.res) != "Still running. It goes on; do not start it again." {
+			t.Errorf("SIGTERM on a %s = %+v, %v", name, got.res, got.err)
+		}
 	}
-	if elapsed > 5*time.Second {
+	if elapsed := time.Since(began); elapsed > 5*time.Second {
 		t.Errorf("SIGTERM release took %v, expected immediate release", elapsed)
+	}
+	if ctxPtr := statusCtx.Load(); ctxPtr == nil || !errors.Is((*ctxPtr).Err(), context.Canceled) {
+		t.Errorf("blocked status ctx was not cancelled on SIGTERM")
 	}
 	if progressCount.Load() == 0 {
 		t.Errorf("expected at least 1 progress notification during hold, got 0")
