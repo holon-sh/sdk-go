@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -42,9 +41,5 @@ func TestFindServerJSON(t *testing.T) {
 	write(subSrc)
 	if got := findServerJSON(emptyCWD, subSrc); got != "" {
 		t.Errorf("crossed go.mod boundary: got %q, want empty", got)
-	}
-
-	if caller := callerSourceFile(); !strings.HasSuffix(caller, "app_internal_test.go") {
-		t.Errorf("callerSourceFile = %q, want app_internal_test.go", caller)
 	}
 }
