@@ -111,6 +111,16 @@ type decl[In, Out any] struct{ fn *offered }
 func (d *decl[In, Out]) Name() string   { return d.fn.name }
 func (*decl[In, Out]) callable(In, Out) {}
 
+func (d *decl[In, Out]) setConfirm(fn func(context.Context, In) (Question, error)) {
+	if fn == nil {
+		d.fn.app.record(fmt.Errorf("holon: %s Confirm was given a nil function", d.fn.name))
+		return
+	}
+	d.fn.mutate(func() {
+		d.fn.confirm = func(ctx context.Context, in any) (Question, error) { return fn(ctx, in.(In)) }
+	})
+}
+
 // ReadFn is a declared read function.
 type ReadFn[In, Out any] struct{ decl[In, Out] }
 
@@ -143,7 +153,7 @@ func (w *WriteFn[In, Out]) Idempotent() *WriteFn[In, Out] {
 // Confirm asks the caller the question that fn returns, made by [Ask], before the function runs. fn gets the function's
 // input, and a [ToolError] from it refuses the call. A client that cannot ask gets an error, and the function does not run.
 func (w *WriteFn[In, Out]) Confirm(fn func(context.Context, In) (Question, error)) *WriteFn[In, Out] {
-	w.fn.setConfirm(wrapConfirm(fn))
+	w.setConfirm(fn)
 	return w
 }
 
@@ -196,7 +206,7 @@ func (w *WriteTask[In, Out]) Idempotent() *WriteTask[In, Out] {
 // Confirm asks the caller the question that fn returns, made by [Ask], before the task starts. fn gets the task's input,
 // and a [ToolError] from it refuses the call. A client that cannot ask gets an error, and the task does not start.
 func (w *WriteTask[In, Out]) Confirm(fn func(context.Context, In) (Question, error)) *WriteTask[In, Out] {
-	w.fn.setConfirm(wrapConfirm(fn))
+	w.setConfirm(fn)
 	return w
 }
 
@@ -215,13 +225,6 @@ func (w *WriteTask[In, Out]) Page() *WriteTask[In, Out] { w.fn.setPage(nil); ret
 func (w *WriteTask[In, Out]) PageVisibility(visibility ...string) *WriteTask[In, Out] {
 	w.fn.setPage(slices.Clone(visibility))
 	return w
-}
-
-func wrapConfirm[In any](fn func(context.Context, In) (Question, error)) func(context.Context, any) (Question, error) {
-	if fn == nil {
-		return nil
-	}
-	return func(ctx context.Context, in any) (Question, error) { return fn(ctx, in.(In)) }
 }
 
 // Question is what a confirmation callback asks the caller before a function runs. The zero Question asks nothing, and
@@ -297,14 +300,6 @@ func (o *offered) mutate(fn func()) {
 	o.app.mu.Unlock()
 }
 
-func (o *offered) setConfirm(fn func(context.Context, any) (Question, error)) {
-	if fn == nil {
-		o.app.record(fmt.Errorf("holon: %s Confirm was given a nil function", o.name))
-		return
-	}
-	o.mutate(func() { o.confirm = fn })
-}
-
 func (o *offered) setCancel(fn func(context.Context, string) error) {
 	if fn == nil {
 		o.app.record(fmt.Errorf("holon: %s Cancel was given a nil function", o.name))
@@ -371,7 +366,7 @@ func offer[In, Out any](
 		app.record(err)
 		return &offered{app: app, name: name}
 	}
-	if err := app.checkDecl("function", name, description); err != nil {
+	if err := checkDecl("function", name, description); err != nil {
 		return fail(err)
 	}
 	if run == nil {
@@ -449,12 +444,12 @@ func offer[In, Out any](
 		}
 		return o.output.pack(ctx, result)
 	})
-	if err := app.claimName(name, func() {
-		app.functions.Store(name, o)
-		o.publish()
-	}); err != nil {
+	if err := app.claim(name, o); err != nil {
 		return fail(err)
 	}
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	o.publish()
 	return o
 }
 
@@ -473,6 +468,10 @@ func decodeAndValidate[In any](validateRaw func(json.RawMessage) error, raw json
 	return in, err
 }
 
+// outputOptions write nil values as {}, [] or "" rather than null, because output schemas declare maps as objects and
+// non-pointer slices as arrays (or strings for []byte).
+var outputOptions = jsonv2.JoinOptions(json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
+
 // output is how callers get a value that a function returns.
 type output struct {
 	kind     string
@@ -487,8 +486,7 @@ func (o output) pack(ctx context.Context, out any) (*mcp.CallToolResult, error) 
 	if o.kind == "void" {
 		return &mcp.CallToolResult{Content: []mcp.Content{}}, nil
 	}
-	// Output schemas declare maps as objects and non-pointer slices as arrays (or strings for []byte), so nil values are written as {}, [] or "" rather than null.
-	encoded, err := jsonv2.Marshal(out, json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
+	encoded, err := jsonv2.Marshal(out, outputOptions)
 	if err != nil {
 		return nil, err
 	}

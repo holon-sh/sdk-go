@@ -440,9 +440,10 @@ func (a *App) aboutTask(ctx context.Context, id string, ask func(ctx context.Con
 	if parts == nil {
 		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: noTask}
 	}
-	function := a.function(parts[1])
+	declared, _ := a.declared.Load(parts[1])
+	function, ok := declared.(*offered)
 	began, _ := strconv.ParseInt(parts[2], 10, 64)
-	if function == nil || function.task == nil {
+	if !ok || function.task == nil {
 		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: noTask}
 	}
 	refusal, err := handler(parts[1]+"'s task", func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

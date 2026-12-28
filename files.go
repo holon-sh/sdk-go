@@ -82,8 +82,10 @@ func inlineBytes(schema *jsonschema.Schema, where string) (float64, error) {
 }
 
 func (a *App) maxInlineBytes() (largest int64) {
-	for _, function := range a.functions.Range {
-		largest = max(largest, function.(*offered).inline)
+	for _, declared := range a.declared.Range {
+		if function, ok := declared.(*offered); ok {
+			largest = max(largest, function.inline)
+		}
 	}
 	return largest
 }
