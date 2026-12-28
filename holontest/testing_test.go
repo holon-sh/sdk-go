@@ -153,17 +153,20 @@ func TestListedTools(t *testing.T) {
 	if schema := marshal(t, listed["show"].OutputSchema); schema != orderSchema {
 		t.Errorf("output schema = %s", schema)
 	}
+	if schema := marshal(t, listed["touch"].OutputSchema); schema != `{"properties":{"result":{"type":"null"}},"required":["result"],"type":"object"}` {
+		t.Errorf("output schema of a function that returns nothing = %s", schema)
+	}
 	want := map[string]described{
-		"show":   {"reads, idempotent, output schema", `{"sh.holon/fn":{"output":"object"},"ui":{"resourceUri":"ui://page","visibility":["app"]}}`},
-		"ping":   {"reads, idempotent, output schema", `{"sh.holon/fn":{"output":"value"},"ui":{"resourceUri":"ui://page"}}`},
-		"save":   {"idempotent, output schema", `{"sh.holon/fn":{"output":"object"}}`},
-		"touch":  {"", `{"sh.holon/fn":{"output":"void"}}`},
-		"send":   {"output schema", `{"sh.holon/fn":{"output":"object"}}`},
-		"remove": {"destroys, output schema", `{"sh.holon/fn":{"output":"object"}}`},
-		"purge":  {"destroys, idempotent, output schema", `{"sh.holon/fn":{"output":"object"}}`},
-		"audit":  {"reads, idempotent, output schema", `{"sh.holon/fn":{"output":"object","task":true},"ui":{"resourceUri":"ui://page"}}`},
-		"export": {"idempotent, output schema", `{"sh.holon/fn":{"output":"object","task":true},"ui":{"resourceUri":"ui://page","visibility":["model"]}}`},
-		"wipe":   {"destroys, output schema", `{"sh.holon/fn":{"output":"object","task":true}}`},
+		"show":   {"reads, idempotent, output schema", `{"ui":{"resourceUri":"ui://page","visibility":["app"]}}`},
+		"ping":   {"reads, idempotent, output schema", `{"ui":{"resourceUri":"ui://page"}}`},
+		"save":   {"idempotent, output schema", "null"},
+		"touch":  {"output schema", "null"},
+		"send":   {"output schema", "null"},
+		"remove": {"destroys, output schema", "null"},
+		"purge":  {"destroys, idempotent, output schema", "null"},
+		"audit":  {"reads, idempotent, output schema", `{"ui":{"resourceUri":"ui://page"}}`},
+		"export": {"idempotent, output schema", `{"ui":{"resourceUri":"ui://page","visibility":["model"]}}`},
+		"wipe":   {"destroys, output schema", "null"},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("listed tools =\n%v, want\n%v", got, want)
@@ -227,7 +230,7 @@ func TestResults(t *testing.T) {
 	}{
 		{"show", order{ID: "7"}, `{"content":[{"type":"text","text":"{\"id\":\"7\"}"}],"structuredContent":{"id":"7"}}`},
 		{"ping", nil, `{"content":[{"type":"text","text":"pong"}],"structuredContent":{"result":"pong"}}`},
-		{"touch", nil, `{"content":[]}`},
+		{"touch", nil, `{"content":[],"structuredContent":{"result":null}}`},
 		{"invoice", nil, `{"content":[{"type":"text","text":"{\"cents\":100,\"email\":\"ada@example.com\",\"code\":\"abc\",\"items\":[\"x\"]}"}],"structuredContent":{"cents":100,"code":"abc","email":"ada@example.com","items":["x"]}}`},
 		{"digest", nil, `{"content":[{"type":"text","text":"\"aGk=\""}],"structuredContent":{"result":"aGk="}}`},
 	} {
@@ -319,23 +322,20 @@ func TestNonStructOutputs(t *testing.T) {
 		return `{"additionalProperties":false,"properties":{"result":` + s + `},"required":["result"],"type":"object"}`
 	}
 	for _, tc := range []struct {
-		name, kind, schema, want string
-		args                     any
+		name, schema, want string
+		args               any
 	}{
-		{"list", "value", wrap(`{"items":` + orderSchema + `,"type":"array"}`), `{"content":[{"type":"text","text":"[{\"id\":\"1\"}]"}],"structuredContent":{"result":[{"id":"1"}]}}`, nil},
-		{"emptyList", "", "", `{"content":[{"type":"text","text":"[]"}],"structuredContent":{"result":[]}}`, nil},
-		{"byID", "object", `{"additionalProperties":` + orderSchema + `,"type":"object"}`, `{"content":[{"type":"text","text":"{\"a\":{\"id\":\"1\"}}"}],"structuredContent":{"a":{"id":"1"}}}`, nil},
-		{"emptyMap", "", "", `{"content":[{"type":"text","text":"{}"}],"structuredContent":{}}`, nil},
-		{"count", "value", wrap(`{"maximum":9223372036854776000,"minimum":-9223372036854776000,"type":"integer"}`), `{"content":[{"type":"text","text":"9007199254740993"}],"structuredContent":{"result":9007199254740993}}`, nil},
-		{"maybe", "value", wrap(`{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":["null","object"]}`), `{"content":[{"type":"text","text":"{\"id\":\"7\"}"}],"structuredContent":{"result":{"id":"7"}}}`, order{ID: "7"}},
-		{"maybe", "", "", `{"content":[{"type":"text","text":"null"}],"structuredContent":{"result":null}}`, order{}},
-		{"when", "value", wrap(`{"format":"date-time","type":"string"}`), `{"content":[{"type":"text","text":"\"2026-12-24T15:00:00Z\""}],"structuredContent":{"result":"2026-12-24T15:00:00Z"}}`, nil},
+		{"list", wrap(`{"items":` + orderSchema + `,"type":"array"}`), `{"content":[{"type":"text","text":"[{\"id\":\"1\"}]"}],"structuredContent":{"result":[{"id":"1"}]}}`, nil},
+		{"emptyList", "", `{"content":[{"type":"text","text":"[]"}],"structuredContent":{"result":[]}}`, nil},
+		{"byID", `{"additionalProperties":` + orderSchema + `,"type":"object"}`, `{"content":[{"type":"text","text":"{\"a\":{\"id\":\"1\"}}"}],"structuredContent":{"a":{"id":"1"}}}`, nil},
+		{"emptyMap", "", `{"content":[{"type":"text","text":"{}"}],"structuredContent":{}}`, nil},
+		{"count", wrap(`{"maximum":9223372036854776000,"minimum":-9223372036854776000,"type":"integer"}`), `{"content":[{"type":"text","text":"9007199254740993"}],"structuredContent":{"result":9007199254740993}}`, nil},
+		{"maybe", wrap(`{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":["null","object"]}`), `{"content":[{"type":"text","text":"{\"id\":\"7\"}"}],"structuredContent":{"result":{"id":"7"}}}`, order{ID: "7"}},
+		{"maybe", "", `{"content":[{"type":"text","text":"null"}],"structuredContent":{"result":null}}`, order{}},
+		{"when", wrap(`{"format":"date-time","type":"string"}`), `{"content":[{"type":"text","text":"\"2026-12-24T15:00:00Z\""}],"structuredContent":{"result":"2026-12-24T15:00:00Z"}}`, nil},
 	} {
-		if tc.kind != "" {
-			fnMeta, _ := listed[tc.name].Meta["sh.holon/fn"].(map[string]any)
-			if schema := marshal(t, listed[tc.name].OutputSchema); fnMeta["output"] != tc.kind || schema != tc.schema {
-				t.Errorf("%s output = %v %s, want %s %s", tc.name, fnMeta["output"], schema, tc.kind, tc.schema)
-			}
+		if schema := marshal(t, listed[tc.name].OutputSchema); tc.schema != "" && schema != tc.schema {
+			t.Errorf("%s output = %s, want %s", tc.name, schema, tc.schema)
 		}
 		if got := wire(t, raw(t, client, &mcp.CallToolParams{Name: tc.name, Arguments: tc.args})); got != tc.want {
 			t.Errorf("%s = %s, want %s", tc.name, got, tc.want)
