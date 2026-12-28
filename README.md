@@ -108,6 +108,8 @@ func main() {
 }
 ```
 
+An input is checked against its type's schema, and then by the type's `Validate() error` method if it has one. Callers see either error.
+
 Tasks belong to the app: neither Holon nor this package keeps, retries, or ends them. Mint a random ID in `start`, record it with `holon.Owner(ctx)`, and check ownership in `status`. Callers with MCP task support get a task handle immediately; callers without MCP task support hold for up to 45 seconds before receiving a `"Still running. It goes on; do not start it again."` result.
 
 After a change that no write function made, such as in a webhook, call `app.Changed(ctx)`, so that watchers and subscribers read again.

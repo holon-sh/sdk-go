@@ -337,6 +337,21 @@ func TestNonStructOutputs(t *testing.T) {
 	expectCall(t, client, when, struct{}{}, whenAt)
 }
 
+type window struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+func (w *window) Validate() error {
+	if w.From == "" {
+		return &holon.ToolError{Message: "from is empty", Data: map[string]any{"field": "from"}}
+	}
+	if w.From > w.To {
+		return errors.New("from is after to")
+	}
+	return nil
+}
+
 func TestInputIsValidated(t *testing.T) {
 	type itemInput struct {
 		Name  string           `json:"name,omitempty" minLength:"2" maxLength:"4" pattern:"^[a-z]+$"`
@@ -355,6 +370,7 @@ func TestInputIsValidated(t *testing.T) {
 	app.Fn.Read("item", "Echo.", func(_ context.Context, in itemInput) (itemInput, error) { return in, nil })
 	app.Fn.Read("show", "Show.", show)
 	app.Fn.Read("ping", "Ping.", ping)
+	app.Fn.Read("window", "Window.", func(_ context.Context, in window) (window, error) { return in, nil })
 	client := holontest.New(t, app)
 	for _, tc := range []struct{ raw, want string }{
 		{
@@ -389,6 +405,8 @@ func TestInputIsValidated(t *testing.T) {
 		{"", `{"at":"2026-12-24"}`, "date-time"},
 		{"show", "{\"id\":\"a\xffb\"}", "invalid UTF-8"},
 		{"ping", `{"extra":true}`, ""},
+		{"window", `{"from":"b","to":"a"}`, "Input validation error: from is after to"},
+		{"window", `{"from":"","to":"a"}`, `"text":"from is empty"}],"structuredContent":{"field":"from"}`},
 	} {
 		tool, want := cmp.Or(tc.tool, "item"), cmp.Or(tc.want, "Input validation error")
 		result := raw(t, client, &mcp.CallToolParams{Name: tool, Arguments: json.RawMessage(tc.input)})
