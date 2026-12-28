@@ -120,15 +120,7 @@ func newReports() *reports {
 	r.wipe = r.Task.Write("wipe", "Delete a store's orders.", start, get).Confirm(func(_ context.Context, in shopIn) (holon.Question, error) {
 		return holon.Ask("Delete " + in.Store + "?"), nil
 	})
-	r.audit = r.Task.Read("audit", "Audit a store's orders.", func(ctx context.Context, in shopIn) (string, error) {
-		owner, err := holon.Owner(ctx)
-		if err != nil {
-			return "", err
-		}
-		id := in.Store + " " + owner
-		r.exports.Store(id, &state{Status: holon.TaskWorking, Message: "Auditing"})
-		return id, nil
-	}, get).Cancel(cancel)
+	r.audit = r.Task.Read("audit", "Audit a store's orders.", start, get).Cancel(cancel)
 	r.Fn.Read("hello", "Say hello.", func(context.Context, shopIn) (exported, error) { return exported{"/hello"}, nil })
 	return r
 }

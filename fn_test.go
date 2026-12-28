@@ -64,6 +64,9 @@ func TestInvalidFunctions(t *testing.T) {
 	)
 	noopPoll := func(context.Context, sample, string) ([]row, error) { return nil, nil }
 	noopNow := func(context.Context, sample) (string, error) { return "", nil }
+	echo := func(context.Context, sample) (sample, error) { return sample{}, nil }
+	start := func(context.Context, sample) (string, error) { return "", nil }
+	status := func(context.Context, string) (*holon.TaskState[sample], error) { return nil, nil }
 	for _, tc := range []struct {
 		declare func(*holon.App)
 		want    string
@@ -139,33 +142,13 @@ func TestInvalidFunctions(t *testing.T) {
 		}, "duplicate"},
 		{func(app *holon.App) { app.Fn.Read[sample, sample]("f", "T.", nil) }, "nil function"},
 		{func(app *holon.App) { app.Fn.Write("f", "T.", holon.Void[sample](nil)) }, "nil function"},
-		{func(app *holon.App) {
-			app.Fn.Write("f", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil }).Confirm(nil)
-		}, "Confirm was given a nil function"},
-		{func(app *holon.App) {
-			app.Fn.Read("then", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil })
-		}, "reserved"},
-		{func(app *holon.App) {
-			app.Fn.Read("get sample", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil })
-		}, "invalid function name"},
-		{func(app *holon.App) {
-			app.Fn.Read("f", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil }).PageVisibility("user")
-		}, "invalid page visibility"},
-		{func(app *holon.App) {
-			app.Task.Read[sample, sample]("f", "T.", func(context.Context, sample) (string, error) { return "", nil }, nil)
-		}, "nil status function"},
-		{func(app *holon.App) {
-			app.Task.Write("f", "T.",
-				func(context.Context, sample) (string, error) { return "", nil },
-				func(context.Context, string) (*holon.TaskState[sample], error) { return nil, nil },
-			).Cancel(nil)
-		}, "Cancel was given a nil function"},
-		{func(app *holon.App) {
-			app.Task.Write("f", "T.",
-				func(context.Context, sample) (string, error) { return "", nil },
-				func(context.Context, string) (*holon.TaskState[sample], error) { return nil, nil },
-			).Update(nil)
-		}, "Update was given a nil function"},
+		{func(app *holon.App) { app.Fn.Write("f", "T.", echo).Confirm(nil) }, "Confirm was given a nil function"},
+		{func(app *holon.App) { app.Fn.Read("then", "T.", echo) }, "reserved"},
+		{func(app *holon.App) { app.Fn.Read("get sample", "T.", echo) }, "invalid function name"},
+		{func(app *holon.App) { app.Fn.Read("f", "T.", echo).PageVisibility("user") }, "invalid page visibility"},
+		{func(app *holon.App) { app.Task.Read[sample, sample]("f", "T.", start, nil) }, "nil status function"},
+		{func(app *holon.App) { app.Task.Write("f", "T.", start, status).Cancel(nil) }, "Cancel was given a nil function"},
+		{func(app *holon.App) { app.Task.Write("f", "T.", start, status).Update(nil) }, "Update was given a nil function"},
 		{func(app *holon.App) { app.Event("bad name", "T.", noopPoll, noopNow) }, "invalid event name"},
 		{func(app *holon.App) { app.Event[sample, row]("ev", "T.", nil, noopNow) }, "nil function"},
 		{func(app *holon.App) { app.Event[sample, row]("ev", "T.", noopPoll, nil) }, "nil function"},
