@@ -423,8 +423,8 @@ func TestTaskHoldWithoutTasksCapability(t *testing.T) {
 		session := connect(t, holontest.New(t, app.App, holontest.As("alice")))
 		for _, tc := range []struct {
 			tool, store string
-			after       *state // what the task's status returns after 600 ms, or nil if it stays at work with no value
-			want        string // what the call answers, or "" if it waits for as long as its caller does
+			after       *state
+			want        string
 		}{
 			{"export", "fast", &state{Status: holon.TaskCompleted, Value: exported{"/fast"}}, `{"url":"/fast"}`},
 			{"export", "bad", &state{Status: holon.TaskFailed, Message: "No orders."}, "No orders."},
