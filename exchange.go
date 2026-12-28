@@ -129,9 +129,9 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 	}
 }
 
-// start sends a call that can be answered with a task. It returns the task's ID, or else the result that the call ended
+// start sends a call that can be answered with a task. It returns the task, or else the result that the call ended
 // with, such as the function's error.
-func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mcp.CallToolParams) (string, *mcp.CallToolResult, error) {
+func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mcp.CallToolParams) (*DetailedTask, *mcp.CallToolResult, error) {
 	args := params.Arguments
 	if args == nil {
 		args = map[string]any{}
@@ -143,27 +143,27 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 	for {
 		raw, err := p.request(ctx, "tools/call", "", sent)
 		if err != nil {
-			return "", nil, err
+			return nil, nil, err
 		}
-		var task taskWire
+		var task DetailedTask
 		var result mcp.CallToolResult
 		if err := cmp.Or(json.Unmarshal(raw, &task), json.Unmarshal(raw, &result)); err != nil {
-			return "", nil, fmt.Errorf("%s.%s: %w", p.name, params.Name, err)
+			return nil, nil, fmt.Errorf("%s.%s: %w", p.name, params.Name, err)
 		}
 		if task.TaskID != "" {
-			return task.TaskID, nil, nil
+			return &task, nil, nil
 		}
 		if !result.NeedsInput() || p.elicit == nil {
-			return "", &result, nil
+			return nil, &result, nil
 		}
 		answers := mcp.InputResponseMap{}
 		for id, asked := range result.InputRequests {
 			question, ok := asked.(*mcp.ElicitParams)
 			if !ok {
-				return "", nil, fmt.Errorf("%s.%s asks for something other than an answer: %T", p.name, params.Name, asked)
+				return nil, nil, fmt.Errorf("%s.%s asks for something other than an answer: %T", p.name, params.Name, asked)
 			}
 			if answers[id], err = p.elicit(ctx, &mcp.ElicitRequest{Session: session, Params: question}); err != nil {
-				return "", nil, err
+				return nil, nil, err
 			}
 		}
 		sent["inputResponses"], sent["requestState"] = answers, result.RequestState
