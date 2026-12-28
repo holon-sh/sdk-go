@@ -138,19 +138,16 @@ func StartTask[In, Out any](
 	in In,
 	decode func(*mcp.CallToolResult) (Out, error),
 ) (*Task[Out], error) {
-	p, _, err := peerOf(caller)
-	if err != nil {
-		return nil, err
-	}
 	result, task, err := MCPTasks{Caller: caller}.Start(ctx, &mcp.CallToolParams{Name: tool, Arguments: in})
 	if err != nil {
 		return nil, err
 	}
 	if task == nil {
-		if _, err := decode(result); err != nil {
+		value, err := decode(result)
+		if err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%s.%s ran, but not as a task", p.name, tool)
+		return &Task[Out]{ended: &TaskState[Out]{Status: TaskCompleted, Value: value}}, nil
 	}
 	return TaskOf(caller, tool, task.TaskID, decode), nil
 }
@@ -168,6 +165,7 @@ type Task[Out any] struct {
 	tool   string
 	caller ToolCaller
 	decode func(*mcp.CallToolResult) (Out, error)
+	ended  *TaskState[Out]
 }
 
 // ID returns the task's ID.
@@ -175,6 +173,9 @@ func (t *Task[Out]) ID() string { return t.id }
 
 // Status asks once how the task is.
 func (t *Task[Out]) Status(ctx context.Context) (*TaskState[Out], error) {
+	if t.ended != nil {
+		return t.ended, nil
+	}
 	p, _, err := peerOf(t.caller)
 	if err != nil {
 		return nil, err
@@ -207,6 +208,9 @@ func (t *Task[Out]) Status(ctx context.Context) (*TaskState[Out], error) {
 // that refused, a cancelled one is [ErrTaskCancelled], and one that the app does not know is a [jsonrpc.Error]. The end of
 // ctx ends the wait and not the work.
 func (t *Task[Out]) Result(ctx context.Context) (out Out, err error) {
+	if t.ended != nil {
+		return t.ended.Value, nil
+	}
 	p, _, err := peerOf(t.caller)
 	if err != nil {
 		return out, err
@@ -220,6 +224,9 @@ func (t *Task[Out]) Result(ctx context.Context) (out Out, err error) {
 
 // Cancel asks the app to stop the work, which may end otherwise all the same.
 func (t *Task[Out]) Cancel(ctx context.Context) error {
+	if t.ended != nil {
+		return nil
+	}
 	return sendToTask(ctx, t.caller, "tasks/cancel", t.id, t.tool, map[string]any{"taskId": t.id})
 }
 

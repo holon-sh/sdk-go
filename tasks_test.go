@@ -286,8 +286,10 @@ func TestTaskBetweenApps(t *testing.T) {
 	if out, err := export(t.Context(), session, shopIn{"closed"}); err == nil || err.Error() != "export: The store is closed." {
 		t.Errorf("plain call that is refused: %v, %v", out, err)
 	}
-	if _, err := holon.StartTask(t.Context(), session, "hello", shopIn{"sf"}, hello); err == nil || err.Error() != "shop.hello ran, but not as a task" {
+	if greeting, err := holon.StartTask(t.Context(), session, "hello", shopIn{"sf"}, hello); err != nil {
 		t.Errorf("start of a function that is no task: %v", err)
+	} else if out, err := greeting.Result(t.Context()); err != nil || out.URL != "/hello" {
+		t.Errorf("result of a function that is no task: %v, %v", out, err)
 	}
 	if task, err := holon.StartTask(t.Context(), session, "export", shopIn{"closed"}, decodeCall[exported]("export")); err == nil || err.Error() != "export: The store is closed." {
 		t.Errorf("start that is refused: %v, %v", task, err)
