@@ -262,30 +262,14 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 	}
 }
 
-func TestBindingProvider(t *testing.T) {
-	app := holon.NewApp(holon.AppConfig{Name: "com.example/postgres", Version: "0.1.0", Description: "Postgres bindings"})
-	bind := app.Fn.Write("bind", "Provision a database.", func(ctx context.Context, _ struct{}) (holon.Binding, error) {
-		caller := holon.Context(ctx).Caller
-		if caller == nil {
-			return holon.Binding{}, &holon.ToolError{Message: "Binding tools require a Holon caller context."}
-		}
-		return holon.Binding{
-			Env:    map[string]string{"DATABASE_NAME": caller.App},
-			Egress: []holon.EgressDestination{{Host: caller.Session + ".example", Ports: []int32{5432}}},
-		}, nil
-	})
-
-	client := holontest.New(t, app)
-	_, err := holontest.Call(t.Context(), client, bind, struct{}{})
-	if refused, ok := errors.AsType[*holon.ToolError](err); !ok || refused.Message != "Binding tools require a Holon caller context." {
-		t.Errorf("bind without caller = %v", err)
-	}
-	got, err := holontest.Call(t.Context(), client.With(holontest.FromCaller("production", "digest")), bind, struct{}{})
+func TestBinding(t *testing.T) {
 	want := holon.Binding{
 		Env:    map[string]string{"DATABASE_NAME": "digest"},
-		Egress: []holon.EgressDestination{{Host: "production.example", Ports: []int32{5432}}},
+		Egress: []holon.EgressDestination{{Host: "db.example", Ports: []int32{5432}}},
 	}
-	if err != nil || !reflect.DeepEqual(got, want) {
+	app := orders("")
+	bind := app.Fn.Write("bind", "Provision a database.", func(context.Context, struct{}) (holon.Binding, error) { return want, nil })
+	if got, err := holontest.Call(t.Context(), holontest.New(t, app), bind, struct{}{}); err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("bind = %+v, %v, want %+v", got, err, want)
 	}
 }

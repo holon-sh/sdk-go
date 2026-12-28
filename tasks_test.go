@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -405,120 +404,50 @@ func TestTaskBetweenApps(t *testing.T) {
 	}
 }
 
-func TestCancelTaskBindsServerEffect(t *testing.T) {
-	// A peer app with a destructive tool.
-	var wiped atomic.Int32
-	peer := orders("")
-	peer.Fn.Write("wipe_peer", "Wipe.", holon.Void(func(context.Context, struct{}) error {
-		wiped.Add(1)
-		return nil
-	}))
-	peerServer := httptest.NewServer(peer.Handler(true))
-	defer peerServer.Close()
-	t.Setenv("PEER_MCP_URL", peerServer.URL+"/mcp")
-	peerSession := open(t, "peer")
-
-	// A read task whose cancel tries to call the destructive peer tool must be blocked.
-	app := orders("")
-	var cancelErr error
-	readTask := app.Task.Read("scan", "Scan.",
-		func(context.Context, struct{}) (string, error) { return "t1", nil },
-		func(context.Context, string) (*holon.TaskState[string], error) {
-			return &holon.TaskState[string]{Status: holon.TaskWorking}, nil
-		},
-	).Cancel(func(ctx context.Context, _ string) error {
-		_, cancelErr = peerSession.CallTool(ctx, &mcp.CallToolParams{Name: "wipe_peer", Arguments: map[string]any{}})
-		return cancelErr
-	})
-
-	client := holontest.New(t, app, holontest.As("alice"))
-	task, err := holontest.Start(t.Context(), client, readTask, struct{}{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := task.Cancel(t.Context()); err == nil || wiped.Load() != 0 || cancelErr == nil || !strings.Contains(cancelErr.Error(), "scan is declared read and called peer.wipe_peer") {
-		t.Errorf("read task cancel invoked destructive peer: err=%v cancelErr=%v wiped=%d", err, cancelErr, wiped.Load())
-	}
-}
+const stillRunning = "Still running. It goes on; do not start it again."
 
 func TestTaskHoldWithoutTasksCapability(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		app := newReports()
-		alice := holontest.New(t, app.App, holontest.As("alice"))
-		aliceOwner := "user:https://issuer.test:alice"
-
-		// RawSession does NOT advertise io.modelcontextprotocol/tasks.
-		rawSession := connect(t, alice)
-
-		// 1. Task completes within 45s -> returns normal CallToolResult.
-		time.AfterFunc(600*time.Millisecond, func() {
-			app.exports.Store("fast "+aliceOwner, &state{Status: holon.TaskCompleted, Value: exported{"/fast"}})
-		})
-		res, err := rawSession.CallTool(t.Context(), &mcp.CallToolParams{Name: "export", Arguments: shopIn{"fast"}})
-		if err != nil || res.IsError {
-			t.Fatalf("fast hold = %+v, %v", res, err)
-		}
-		if got, err := decode[exported](res.StructuredContent); err != nil || got.URL != "/fast" {
-			t.Errorf("fast hold decoded = %+v, %v", got, err)
-		}
-
-		// 2. Task fails within 45s -> returns isError with failure message.
-		time.AfterFunc(400*time.Millisecond, func() {
-			app.exports.Store("bad "+aliceOwner, &state{Status: holon.TaskFailed, Message: "No orders."})
-		})
-		res, err = rawSession.CallTool(t.Context(), &mcp.CallToolParams{Name: "export", Arguments: shopIn{"bad"}})
-		if err != nil || !res.IsError || text(res) != "No orders." {
-			t.Errorf("failed hold = %+v, %v", res, err)
-		}
-
-		// 3. Task cancelled within 45s -> returns isError with "<tool> was cancelled."
-		time.AfterFunc(400*time.Millisecond, func() {
-			app.exports.Store("stop "+aliceOwner, &state{Status: holon.TaskCancelled})
-		})
-		res, err = rawSession.CallTool(t.Context(), &mcp.CallToolParams{Name: "export", Arguments: shopIn{"stop"}})
-		if err != nil || !res.IsError || text(res) != "export was cancelled." {
-			t.Errorf("cancelled hold = %+v, %v", res, err)
-		}
-
-		// 4. Task still running after 45s -> returns isError with "Still running. It goes on; do not start it again."
-		began := time.Now()
-		res, err = rawSession.CallTool(t.Context(), &mcp.CallToolParams{Name: "export", Arguments: shopIn{"slow"}})
-		waited := time.Since(began)
-		if err != nil || !res.IsError || text(res) != "Still running. It goes on; do not start it again." {
-			t.Errorf("45s hold = %+v, %v", res, err)
-		}
-		if waited < 45*time.Second || waited > 46*time.Second {
-			t.Errorf("45s hold waited %v, want ~45s", waited)
-		}
-		// 5. Blocked status callback (ignoring ctx.Done()) still releases at 45s and cancels statusCtx.
-		unblock := make(chan struct{})
+		// The status callback of hung does not heed its ctx.
+		asked, unblock := make(chan context.Context, 1), make(chan struct{})
 		defer close(unblock)
-		gotCtx := make(chan context.Context, 1)
-		blockedApp := orders("")
-		blockedApp.Task.Write("hung", "Hung status.",
-			func(context.Context, struct{}) (string, error) { return "h1", nil },
-			func(ctx context.Context, _ string) (*holon.TaskState[string], error) {
-				select {
-				case gotCtx <- ctx:
-				default:
-				}
+		app.Task.Write("hung", "Hung status.",
+			func(context.Context, shopIn) (string, error) { return "h1", nil },
+			func(ctx context.Context, _ string) (*state, error) {
+				asked <- ctx
 				<-unblock
-				return &holon.TaskState[string]{Status: holon.TaskWorking}, nil
+				return nil, nil
 			},
 		)
-		blockedRaw := connect(t, holontest.New(t, blockedApp))
-		began = time.Now()
-		res, err = blockedRaw.CallTool(t.Context(), &mcp.CallToolParams{Name: "hung", Arguments: map[string]any{}})
-		waited = time.Since(began)
-		if err != nil || !res.IsError || text(res) != "Still running. It goes on; do not start it again." {
-			t.Errorf("blocked status 45s hold = %+v, %v", res, err)
+		// RawSession does NOT advertise io.modelcontextprotocol/tasks.
+		session := connect(t, holontest.New(t, app.App, holontest.As("alice")))
+		for _, tc := range []struct {
+			tool, store string
+			end         *state // where the task is after 600 ms, or nil if it goes on
+			want        string
+		}{
+			{"export", "fast", &state{Status: holon.TaskCompleted, Value: exported{"/fast"}}, `{"url":"/fast"}`},
+			{"export", "bad", &state{Status: holon.TaskFailed, Message: "No orders."}, "No orders."},
+			{"export", "stop", &state{Status: holon.TaskCancelled}, "export was cancelled."},
+			{"export", "slow", nil, stillRunning},
+			{"hung", "", nil, stillRunning},
+		} {
+			if tc.end != nil {
+				time.AfterFunc(600*time.Millisecond, func() { app.exports.Store(tc.store+" user:https://issuer.test:alice", tc.end) })
+			}
+			began := time.Now()
+			res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: tc.tool, Arguments: shopIn{tc.store}})
+			waited := time.Since(began)
+			if err != nil || res.IsError != (tc.store != "fast") || text(res) != tc.want {
+				t.Errorf("%s %s = %+v, %v, want %s", tc.tool, tc.store, res, err, tc.want)
+			}
+			if tc.end == nil && waited < 45*time.Second || tc.end != nil && waited > 2*time.Second || waited > 46*time.Second {
+				t.Errorf("%s %s answered after %v", tc.tool, tc.store, waited)
+			}
 		}
-		if waited < 45*time.Second || waited > 46*time.Second {
-			t.Errorf("blocked status hold waited %v, want ~45s", waited)
-		}
-		blockedCtx := <-gotCtx
-		if !errors.Is(blockedCtx.Err(), context.Canceled) {
-			t.Errorf("blocked status ctx err = %v, want context.Canceled", blockedCtx.Err())
+		if ctx := <-asked; !errors.Is(ctx.Err(), context.Canceled) {
+			t.Errorf("ctx of a status callback nobody waits for: %v", ctx.Err())
 		}
 	})
 }

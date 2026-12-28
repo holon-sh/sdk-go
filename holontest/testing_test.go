@@ -118,6 +118,15 @@ func TestListedTools(t *testing.T) {
 	app.Fn.Write("send", "Send.", save).Confirm(ask).NonDestructive()
 	app.Fn.Write("remove", "Remove.", save).Confirm(ask)
 	app.Fn.Write("purge", "Purge.", save).Idempotent()
+	start := func(context.Context, order) (string, error) { return "1", nil }
+	status := func(context.Context, string) (*holon.TaskState[order], error) { return nil, nil }
+	app.Task.Read("audit", "Audit.", start, status).Page()
+	app.Task.Write("export", "Export.", start, status).NonDestructive().Idempotent().PageVisibility("model")
+	app.Task.Write("wipe", "Wipe.", start, status).Confirm(ask)
+	app.Event("unlisted", "An event is not a tool.",
+		func(context.Context, order, string) ([]order, error) { return nil, nil },
+		func(context.Context, order) (string, error) { return "", nil },
+	)
 
 	listed := tools(t, holontest.New(t, app))
 	type described struct{ hints, meta string }
@@ -152,6 +161,9 @@ func TestListedTools(t *testing.T) {
 		"send":   {"output schema", `{"sh.holon/fn":{"confirm":true,"effect":"write","output":"object"}}`},
 		"remove": {"destroys, output schema", `{"sh.holon/fn":{"confirm":true,"effect":"destructive","output":"object"}}`},
 		"purge":  {"destroys, idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"destructive","output":"object"}}`},
+		"audit":  {"reads, idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"read","output":"object","task":true},"ui":{"resourceUri":"ui://page"}}`},
+		"export": {"idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"object","task":true},"ui":{"resourceUri":"ui://page","visibility":["model"]}}`},
+		"wipe":   {"destroys, output schema", `{"sh.holon/fn":{"confirm":true,"effect":"destructive","output":"object","task":true}}`},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("listed tools =\n%v, want\n%v", got, want)
@@ -725,6 +737,12 @@ func TestCallsToOtherApps(t *testing.T) {
 	app.Fn.Read("read", "Read.", func(ctx context.Context, in order) (order, error) { return in, call(ctx, in) })
 	app.Fn.Write("write", "Write.", writeCall).NonDestructive()
 	app.Fn.Write("destroy", "Destroy.", writeCall)
+	scan := app.Task.Read("scan", "Scan.",
+		func(context.Context, order) (string, error) { return "1", nil },
+		func(context.Context, string) (*holon.TaskState[order], error) {
+			return &holon.TaskState[order]{Status: holon.TaskWorking}, nil
+		},
+	).Cancel(func(ctx context.Context, _ string) error { return call(ctx, order{"wipe"}) })
 
 	client, logs := holontest.New(t, app), capture(t)
 	session, err := client.RawSession(t.Context())
@@ -758,6 +776,13 @@ func TestCallsToOtherApps(t *testing.T) {
 	}
 	if _, err := holontest.CallConfirmed(t.Context(), client, ask, order{"unannotated"}, "Sure?"); err == nil || !strings.Contains(logs.String(), "ask is declared non-destructive and called stock.wipe") {
 		t.Errorf("a confirmed write calls wipe: %v, logs: %s", err, logs)
+	}
+	scanning, err := holontest.Start(t.Context(), client, scan, order{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := scanning.Cancel(t.Context()); err == nil || !strings.Contains(logs.String(), "scan is declared read and called stock.wipe") {
+		t.Errorf("a read task's cancel calls wipe: %v, logs: %s", err, logs)
 	}
 	add("save", &mcp.ToolAnnotations{ReadOnlyHint: true})
 	calls("read", "save", "")
