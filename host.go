@@ -345,11 +345,10 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr
 				return
 			}
 		}
-		dir, file := path.Split(r.URL.Path)
 		escaped := r.URL.EscapedPath()
 		switch {
-		case escaped == protocol.MCPPath || strings.HasPrefix(escaped, protocol.MCPPathPrefix) && dir == protocol.MCPPathPrefix &&
-			file != "" && file != "." && file != "..":
+		case escaped == protocol.MCPPath || strings.HasPrefix(escaped, protocol.MCPPathPrefix) &&
+			path.Dir(r.URL.Path) == protocol.MCPPath && path.Clean(r.URL.Path) == r.URL.Path:
 			scope := &requestScope{}
 			if platform {
 				var ok bool
