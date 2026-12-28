@@ -24,8 +24,6 @@ const (
 	effectDestructive
 )
 
-func (e effect) String() string { return [...]string{"read", "write", "destructive"}[e] }
-
 type runningKey struct{}
 
 type running struct {
@@ -267,7 +265,7 @@ func (o *offered) publish() {
 	if o.serve == nil || o.app.server == nil {
 		return
 	}
-	marks := map[string]any{"effect": o.effect.String(), "output": o.output.kind, "confirm": o.confirm != nil}
+	marks := map[string]any{"output": o.output.kind}
 	if o.task != nil {
 		marks["task"] = true
 	}
