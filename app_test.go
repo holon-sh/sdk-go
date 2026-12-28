@@ -17,6 +17,7 @@ import (
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
+	"github.com/holon-sh/sdk-go/testdata/beside"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -301,6 +302,14 @@ func TestServerJSONDefaults(t *testing.T) {
 			}
 		})
 	}
+	t.Run("prefers the file beside NewApp's caller", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		writeFiles(t, ".", map[string]string{"server.json": complete})
+		session := connect(t, holontest.New(t, beside.App()))
+		if name := session.InitializeResult().ServerInfo.Name; name != "com.example/beside" {
+			t.Errorf("name = %q, want com.example/beside", name)
+		}
+	})
 	for _, invalid := range []string{"{", "null"} {
 		t.Run(invalid, func(t *testing.T) {
 			t.Chdir(t.TempDir())

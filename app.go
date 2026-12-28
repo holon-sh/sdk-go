@@ -131,7 +131,8 @@ func NewApp(cfg AppConfig) *App {
 	app.Fn = Fn{app}
 	app.Task = Tasks{app}
 
-	if err := validateAppConfig(&cfg); err != nil {
+	_, callerFile, _, _ := runtime.Caller(1)
+	if err := validateAppConfig(&cfg, callerFile); err != nil {
 		app.record(err)
 		return app
 	}
@@ -209,8 +210,8 @@ func NewApp(cfg AppConfig) *App {
 	return app
 }
 
-func validateAppConfig(cfg *AppConfig) error {
-	if err := applyServerDefaults(cfg); err != nil {
+func validateAppConfig(cfg *AppConfig, callerFile string) error {
+	if err := applyServerDefaults(cfg, callerFile); err != nil {
 		return err
 	}
 	switch {
@@ -261,22 +262,6 @@ func (a *App) claim(name string, declared any) error {
 	return nil
 }
 
-var _, appSourceFile, _, _ = runtime.Caller(0)
-
-func callerSourceFile() string {
-	var pcs [16]uintptr
-	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
-	for {
-		frame, more := frames.Next()
-		if frame.File != "" && frame.File != appSourceFile {
-			return frame.File
-		}
-		if !more {
-			return ""
-		}
-	}
-}
-
 func isRegularFile(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
@@ -302,11 +287,11 @@ func findServerJSON(cwd, callerFile string) string {
 	return ""
 }
 
-func applyServerDefaults(cfg *AppConfig) error {
+func applyServerDefaults(cfg *AppConfig, callerFile string) error {
 	if cfg.Name != "" && cfg.Version != "" && cfg.Description != "" && cfg.Title != "" && cfg.WebsiteURL != "" {
 		return nil
 	}
-	path := findServerJSON(".", callerSourceFile())
+	path := findServerJSON(".", callerFile)
 	if path == "" {
 		return nil
 	}
