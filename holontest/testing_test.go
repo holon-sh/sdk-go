@@ -154,16 +154,16 @@ func TestListedTools(t *testing.T) {
 		t.Errorf("output schema = %s", schema)
 	}
 	want := map[string]described{
-		"show":   {"reads, idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"read","output":"object"},"ui":{"resourceUri":"ui://page","visibility":["app"]}}`},
-		"ping":   {"reads, idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"read","output":"value"},"ui":{"resourceUri":"ui://page"}}`},
-		"save":   {"idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"object"}}`},
-		"touch":  {"", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"void"}}`},
-		"send":   {"output schema", `{"sh.holon/fn":{"confirm":true,"effect":"write","output":"object"}}`},
-		"remove": {"destroys, output schema", `{"sh.holon/fn":{"confirm":true,"effect":"destructive","output":"object"}}`},
-		"purge":  {"destroys, idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"destructive","output":"object"}}`},
-		"audit":  {"reads, idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"read","output":"object","task":true},"ui":{"resourceUri":"ui://page"}}`},
-		"export": {"idempotent, output schema", `{"sh.holon/fn":{"confirm":false,"effect":"write","output":"object","task":true},"ui":{"resourceUri":"ui://page","visibility":["model"]}}`},
-		"wipe":   {"destroys, output schema", `{"sh.holon/fn":{"confirm":true,"effect":"destructive","output":"object","task":true}}`},
+		"show":   {"reads, idempotent, output schema", `{"sh.holon/fn":{"output":"object"},"ui":{"resourceUri":"ui://page","visibility":["app"]}}`},
+		"ping":   {"reads, idempotent, output schema", `{"sh.holon/fn":{"output":"value"},"ui":{"resourceUri":"ui://page"}}`},
+		"save":   {"idempotent, output schema", `{"sh.holon/fn":{"output":"object"}}`},
+		"touch":  {"", `{"sh.holon/fn":{"output":"void"}}`},
+		"send":   {"output schema", `{"sh.holon/fn":{"output":"object"}}`},
+		"remove": {"destroys, output schema", `{"sh.holon/fn":{"output":"object"}}`},
+		"purge":  {"destroys, idempotent, output schema", `{"sh.holon/fn":{"output":"object"}}`},
+		"audit":  {"reads, idempotent, output schema", `{"sh.holon/fn":{"output":"object","task":true},"ui":{"resourceUri":"ui://page"}}`},
+		"export": {"idempotent, output schema", `{"sh.holon/fn":{"output":"object","task":true},"ui":{"resourceUri":"ui://page","visibility":["model"]}}`},
+		"wipe":   {"destroys, output schema", `{"sh.holon/fn":{"output":"object","task":true}}`},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("listed tools =\n%v, want\n%v", got, want)
