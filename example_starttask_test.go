@@ -25,9 +25,9 @@ func ExampleStartTask() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if started.ID() == "" { // The app answered with the result and no task.
+	if started.ID() == "" { // The app answered with the result and no task, as CallTool returns it.
 		result, _ := started.Result(ctx)
-		log.Print(result.StructuredContent)
+		log.Print(result.IsError, result.StructuredContent)
 		return
 	}
 	id := started.ID() // Save it.
