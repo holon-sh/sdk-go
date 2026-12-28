@@ -24,7 +24,9 @@ const (
 	taskPollRetries     = 10
 	taskHoldPollStep    = 250 * time.Millisecond
 	taskHoldPollMax     = time.Second
-	stillRunningMessage = "Still running. It goes on; do not start it again."
+	goesOn              = "It goes on; do not start it again."
+	stillRunningMessage = "Still running. " + goesOn
+	waitingMessage      = "Waiting for an answer that this client cannot give"
 )
 
 // ErrTaskCancelled says that the task was cancelled.
@@ -103,22 +105,17 @@ func (t MCPTasks) Get(ctx context.Context, taskID string) (*DetailedTask, error)
 
 // Update answers what a task that waits for input asked.
 func (t MCPTasks) Update(ctx context.Context, taskID string, responses mcp.InputResponseMap) error {
-	p, _, err := peerOf(t.Caller)
-	if err != nil {
-		return err
-	}
-	_, err = p.request(ctx, "tasks/update", taskID, map[string]any{"taskId": taskID, "inputResponses": responses})
-	return err
+	return sendToTask(ctx, t.Caller, "tasks/update", taskID, "", map[string]any{"taskId": taskID, "inputResponses": responses})
 }
 
 // Cancel asks the server to stop a task, which may end otherwise all the same.
 func (t MCPTasks) Cancel(ctx context.Context, taskID string) error {
-	return sendCancel(ctx, t.Caller, taskID, "")
+	return sendToTask(ctx, t.Caller, "tasks/cancel", taskID, "", map[string]any{"taskId": taskID})
 }
 
-// sendCancel sends tasks/cancel if the running function may call the tool that started the task: the one its ID names, as
-// an app's does, or else tool.
-func sendCancel(ctx context.Context, caller ToolCaller, id, tool string) error {
+// sendToTask sends tasks/update or tasks/cancel if the running function may call the tool that started the task: the one
+// its ID names, as an app's does, or else tool.
+func sendToTask(ctx context.Context, caller ToolCaller, method, id, tool string, params map[string]any) error {
 	p, session, err := peerOf(caller)
 	if err != nil {
 		return err
@@ -131,7 +128,7 @@ func sendCancel(ctx context.Context, caller ToolCaller, id, tool string) error {
 			return err
 		}
 	}
-	_, err = p.request(ctx, "tasks/cancel", id, map[string]any{"taskId": id})
+	_, err = p.request(ctx, method, id, params)
 	return err
 }
 
@@ -226,7 +223,7 @@ func (t *Task[Out]) Result(ctx context.Context) (out Out, err error) {
 
 // Cancel asks the app to stop the work, which may end otherwise all the same.
 func (t *Task[Out]) Cancel(ctx context.Context) error {
-	return sendCancel(ctx, t.caller, t.id, t.tool)
+	return sendToTask(ctx, t.caller, "tasks/cancel", t.id, t.tool, map[string]any{"taskId": t.id})
 }
 
 // DetailedTask is a task as [MCP] writes it, from [MCPTasks.Start] and [MCPTasks.Get].
@@ -384,6 +381,13 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 			if value := reflect.ValueOf(state.Value); value.IsValid() && !value.IsZero() {
 				return function.output.pack(ctx, state.Value)
 			}
+			if state.Status == TaskInputRequired {
+				waits := waitingMessage + "."
+				if state.Message != "" {
+					waits = waitingMessage + ": " + state.Message
+				}
+				return failure(ctx, function.name, &ToolError{Message: waits + "\n" + goesOn})
+			}
 			if progressToken != nil && req.Session != nil {
 				released, waitErr = runBounded(func(notifyCtx context.Context) {
 					_ = req.Session.NotifyProgress(notifyCtx, &mcp.ProgressNotificationParams{
@@ -509,10 +513,19 @@ func (a *App) updateTask(ctx context.Context, _ *mcp.ServerSession, params *task
 		a.mu.Lock()
 		does, update := function.effect, function.task.update
 		a.mu.Unlock()
-		if update != nil && state.Status == TaskInputRequired {
-			defer a.Changed(ctx)
-			return update(context.WithValue(ctx, runningKey{}, running{function.name, does}), id, params.InputResponses)
+		answers := mcp.InputResponseMap{}
+		for key, answer := range params.InputResponses {
+			if _, asked := state.InputRequests[key]; asked {
+				answers[key] = answer
+			}
 		}
-		return nil
+		if state.Status != TaskInputRequired || len(answers) == 0 {
+			return nil
+		}
+		if update == nil {
+			return &ToolError{Message: function.name + " takes no answers."}
+		}
+		defer a.Changed(ctx)
+		return update(context.WithValue(ctx, runningKey{}, running{function.name, does}), id, answers)
 	})
 }

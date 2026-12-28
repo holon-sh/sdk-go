@@ -362,8 +362,9 @@ func TestTaskBetweenApps(t *testing.T) {
 		_, _, mcpStartErr := tasks.Start(ctx, &mcp.CallToolParams{Name: "export", Arguments: in})
 		mcpCancelErr := tasks.Cancel(ctx, exportStarted.ID())
 		mcpCancelReadErr := tasks.Cancel(ctx, auditStarted.ID())
-		return "", &holon.ToolError{Message: fmt.Sprintf("start=%v|cancelWrite=%v|cancelMismatched=%v|cancelFallback=%v|cancelRead=%v|mcpStart=%v|mcpCancel=%v|mcpCancelRead=%v",
-			startErr, cancelWriteErr, cancelMismatchedErr, cancelFallbackErr, cancelReadErr, mcpStartErr, mcpCancelErr, mcpCancelReadErr)}
+		mcpUpdateErr := tasks.Update(ctx, exportStarted.ID(), mcp.InputResponseMap{})
+		return "", &holon.ToolError{Message: fmt.Sprintf("start=%v|cancelWrite=%v|cancelMismatched=%v|cancelFallback=%v|cancelRead=%v|mcpStart=%v|mcpCancel=%v|mcpCancelRead=%v|mcpUpdate=%v",
+			startErr, cancelWriteErr, cancelMismatchedErr, cancelFallbackErr, cancelReadErr, mcpStartErr, mcpCancelErr, mcpCancelReadErr, mcpUpdateErr)}
 	})
 	nonDestructive := web.Fn.Write("non_destructive", "Try task cancels from non-destructive write.", func(ctx context.Context, _ struct{}) (string, error) {
 		cancelExportErr := holon.TaskOf(session, "export", exportStarted.ID(), decodeCall[exported]("export")).Cancel(ctx)
@@ -380,7 +381,8 @@ func TestTaskBetweenApps(t *testing.T) {
 		!strings.Contains(err.Error(), "cancelRead=<nil>") ||
 		!strings.Contains(err.Error(), "mcpStart=reads is declared read and called shop.export") ||
 		!strings.Contains(err.Error(), "mcpCancel=reads is declared read and called shop.export") ||
-		!strings.Contains(err.Error(), "mcpCancelRead=<nil>") {
+		!strings.Contains(err.Error(), "mcpCancelRead=<nil>") ||
+		!strings.Contains(err.Error(), "mcpUpdate=reads is declared read and called shop.export") {
 		t.Errorf("read caller task effect check: %v", err)
 	}
 	if _, err := holontest.Call(t.Context(), webClient, nonDestructive, struct{}{}); err == nil ||
@@ -430,6 +432,7 @@ func TestTaskHoldWithoutTasksCapability(t *testing.T) {
 			{"export", "stop", &state{Status: holon.TaskCancelled}, "export was cancelled."},
 			{"export", "so far", &state{Status: holon.TaskWorking, Value: exported{"/so-far"}}, `{"url":"/so-far"}`},
 			{"export", "asks", &state{Status: holon.TaskInputRequired, Value: exported{"/asks"}}, `{"url":"/asks"}`},
+			{"export", "waits", &state{Status: holon.TaskInputRequired, Message: "Which year?"}, "Waiting for an answer that this client cannot give: Which year?\nIt goes on; do not start it again."},
 			{"export", "slow", nil, ""},
 			{"hung", "", nil, ""},
 		} {
@@ -447,7 +450,7 @@ func TestTaskHoldWithoutTasksCapability(t *testing.T) {
 				}
 				continue
 			}
-			if failed := tc.store == "bad" || tc.store == "stop"; err != nil || res.IsError != failed || text(res) != tc.want || waited > 2*time.Second {
+			if failed := tc.store == "bad" || tc.store == "stop" || tc.store == "waits"; err != nil || res.IsError != failed || text(res) != tc.want || waited > 2*time.Second {
 				t.Errorf("%s %s = %+v, %v after %v, want %s", tc.tool, tc.store, res, err, waited, tc.want)
 			}
 		}
@@ -756,6 +759,12 @@ func TestTaskForEveryCaller(t *testing.T) {
 		return r, nil
 	})
 	app.Fn.Write("retry_step", "Go on with a run that waited.", holon.Void(func(ctx context.Context, in runRef) error { return retry(ctx, in.RunID) })).NonDestructive()
+	app.Task.Read("audit", "Audit a workflow.",
+		func(_ context.Context, in runIn) (string, error) { return in.Workflow, nil },
+		func(context.Context, string) (*holon.TaskState[run], error) {
+			return &holon.TaskState[run]{Status: holon.TaskInputRequired, InputRequests: mcp.InputRequestMap{"connect": &mcp.ElicitParams{Message: "Connect."}}}, nil
+		},
+	)
 
 	// A client without MCP's tasks gets the run so far at once, and asks again through get_run.
 	plain := connect(t, holontest.New(t, app, holontest.As("alice")))
@@ -798,6 +807,9 @@ func TestTaskForEveryCaller(t *testing.T) {
 	if state, err := typed.Status(t.Context()); err != nil || state.Status != holon.TaskInputRequired || state.InputRequests["connect"] == nil {
 		t.Errorf("a waiting run through a typed handle: %+v, %v", state, err)
 	}
+	if err := tasks.Update(t.Context(), task.TaskID, mcp.InputResponseMap{"earlier": &mcp.ElicitResult{Action: "decline"}}); err != nil {
+		t.Errorf("an answer to a question that is not open: %v", err)
+	}
 	if err := tasks.Update(t.Context(), task.TaskID, mcp.InputResponseMap{"connect": &mcp.ElicitResult{Action: "decline"}}); err == nil || !strings.Contains(err.Error(), "Connect the account first.") {
 		t.Errorf("an answer that the app refuses: %v", err)
 	}
@@ -806,6 +818,15 @@ func TestTaskForEveryCaller(t *testing.T) {
 	}
 	if again, err := tasks.Get(t.Context(), task.TaskID); err != nil || again.Status != holon.TaskWorking || again.StatusMessage != "Step 1 of 2" || again.Result != nil {
 		t.Errorf("a run after its answer: %+v, %v", again, err)
+	}
+
+	// A task without an Update function takes no answers.
+	_, audit, err := tasks.Start(t.Context(), &mcp.CallToolParams{Name: "audit", Arguments: runIn{"b"}})
+	if err != nil || audit == nil {
+		t.Fatalf("start of audit: %+v, %v", audit, err)
+	}
+	if err := tasks.Update(t.Context(), audit.TaskID, mcp.InputResponseMap{"connect": &mcp.ElicitResult{Action: "accept"}}); err == nil || !strings.Contains(err.Error(), "audit takes no answers.") {
+		t.Errorf("an answer to a task without Update: %v", err)
 	}
 
 	// A task that waits can be cancelled.
@@ -818,7 +839,15 @@ func TestTaskForEveryCaller(t *testing.T) {
 	}
 
 	// A plain call, as a generated client makes it, waits for the task's end.
-	time.AfterFunc(100*time.Millisecond, func() { set("c", "completed", done) })
+	go func() {
+		for {
+			if _, started := get("c"); started {
+				set("c", "completed", done)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
 	if got, err := call[runIn, run]("run_workflow")(t.Context(), session, runIn{"c"}); err != nil || got != (run{RunID: "c", Status: "completed", Output: "42"}) {
 		t.Errorf("plain call: %+v, %v", got, err)
 	}
