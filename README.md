@@ -69,7 +69,7 @@ holon dev
 
 This makes an app with one function and a web page, and runs it in the cloud. `<team>.holon.tools` is your address in Holon Cloud, which is in early access: [request yours](https://holon.tools/). An app is also a standard [MCP](https://modelcontextprotocol.io) server, so you can run it yourself with `go run .`.
 
-In a module you already have, run `go get github.com/holon-sh/sdk-go@latest`.
+In a module you already have, run `holon init`.
 
 ## Call it from anywhere
 
