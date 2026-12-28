@@ -783,7 +783,7 @@ func TestTaskForEveryCaller(t *testing.T) {
 
 	// A client with MCP's tasks gets a task, which says what it waits for and takes the answer.
 	session := caller(t, app, func(http.ResponseWriter, *http.Request, message) bool { return false })
-	tasks := holon.MCPTasks{Caller: session}
+	tasks := holontest.New(t, app, holontest.As("alice")).Tasks()
 	_, task, err := tasks.Start(t.Context(), &mcp.CallToolParams{Name: "run_workflow", Arguments: runIn{"b"}})
 	if err != nil || task == nil || task.Status != holon.TaskWorking {
 		t.Fatalf("start with tasks: %+v, %v", task, err)
