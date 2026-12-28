@@ -387,59 +387,40 @@ func applyEnumTag(sf reflect.StructField, ft reflect.Type, isInt, isOutput bool,
 	return nil
 }
 
-var (
-	errNotAnInteger = errors.New("expected an integer")
-
-	inputUnmarshalers = jsonv2.JoinUnmarshalers(
-		jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst *time.Time) error {
-			if d.PeekKind() != '"' {
-				return errors.ErrUnsupported
-			}
-			tok, err := d.ReadToken()
-			if err != nil {
-				return err
-			}
-			t, err := time.Parse(time.RFC3339Nano, strings.ToUpper(tok.String()))
-			if err != nil {
-				return errors.New("invalid RFC 3339 date-time")
-			}
-			*dst = t
-			return nil
-		}),
-		jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst any) error {
-			if d.PeekKind() != '0' {
-				return errors.ErrUnsupported
-			}
-			elem := reflect.ValueOf(dst).Elem()
-			if !elem.CanInt() && !elem.CanUint() {
-				return errors.ErrUnsupported
-			}
-			tok, err := d.ReadToken()
-			if err != nil {
-				return err
-			}
-			return unmarshalJSONInteger(tok.String(), elem)
-		}),
-	)
+// inputUnmarshalers decode input that its schema has accepted.
+var inputUnmarshalers = jsonv2.JoinUnmarshalers(
+	jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst *time.Time) error {
+		tok, err := d.ReadToken()
+		if err != nil {
+			return err
+		}
+		t, err := time.Parse(time.RFC3339Nano, strings.ToUpper(tok.String()))
+		if err != nil {
+			return errors.New("invalid RFC 3339 date-time")
+		}
+		*dst = t
+		return nil
+	}),
+	jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst any) error {
+		if d.PeekKind() != '0' {
+			return errors.ErrUnsupported
+		}
+		elem := reflect.ValueOf(dst).Elem()
+		if !elem.CanInt() && !elem.CanUint() {
+			return errors.ErrUnsupported
+		}
+		tok, err := d.ReadToken()
+		if err != nil {
+			return err
+		}
+		return unmarshalJSONInteger(tok.String(), elem)
+	}),
 )
 
 func unmarshalJSONInteger(s string, elem reflect.Value) error {
-	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		exp, err := strconv.ParseInt(s[i+1:], 10, 64)
-		if err != nil || exp < -int64(len(s)) || exp > int64(len(s))+20 {
-			switch {
-			case strings.Trim(s[:i], "-0.") == "":
-				s = "0"
-			case strings.HasPrefix(s[i+1:], "-"):
-				return errNotAnInteger
-			default:
-				return strconv.ErrRange
-			}
-		}
-	}
 	r, ok := new(big.Rat).SetString(s)
 	if !ok || !r.IsInt() {
-		return errNotAnInteger
+		return errors.New("expected an integer")
 	}
 	n := r.Num()
 	if elem.CanInt() {
@@ -478,10 +459,7 @@ func unmarshalInput(raw json.RawMessage, dst any, unmarshalers *jsonv2.Unmarshal
 		return fmt.Errorf("at %s: %s", cmp.Or(string(se.JSONPointer), "/"), reason)
 	}
 	if syn, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
-		if syn.JSONPointer != "" {
-			return fmt.Errorf("at %s: %v", syn.JSONPointer, syn.Err)
-		}
-		return syn.Err
+		return fmt.Errorf("at %s: %v", syn.JSONPointer, syn.Err)
 	}
 	return errors.New("invalid JSON input")
 }
