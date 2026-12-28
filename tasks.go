@@ -44,7 +44,7 @@ const (
 
 // TaskState is where a task is, as the status callback of [Tasks.Read] or [Tasks.Write] reports from the app's own
 // store, and as [Task.Status] returns to callers. A client without MCP's tasks gets the Value of a working task at once,
-// in place of waiting for the end, so it should hold what that client needs to ask again, such as the job with its ID.
+// so it should hold the ID to ask again with.
 type TaskState[Out any] struct {
 	Status  TaskStatus
 	Message string // how far a working task is, or why a task failed
@@ -321,21 +321,21 @@ func stillRunning() *mcp.CallToolResult {
 	}
 }
 
-// holdTask waits for a task started by a client that does not support MCP tasks, until it ends or has a value, emitting
-// progress notifications when requested and releasing immediately if the server begins shutting down. The wait also ends
-// once the client hangs up.
+// holdTask waits, for a client that does not support MCP tasks, until the task ends or has a value, the client hangs up,
+// or the server begins shutting down. It emits progress notifications when requested.
 func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *offered, rawID string) (*mcp.CallToolResult, error) {
-	shuttingDown, _ := ctx.Value(shuttingDownKey{}).(<-chan struct{})
+	held, end := context.WithCancel(ctx)
+	defer end()
 	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
-		held, end := context.WithCancel(ctx)
-		defer end()
 		defer context.AfterFunc(scope.request, end)()
-		ctx = held
+	}
+	if terminated, ok := ctx.Value(shuttingDownKey{}).(context.Context); ok {
+		defer context.AfterFunc(terminated, end)()
 	}
 	progressToken := req.Params.GetProgressToken()
 
-	runBounded := func(fn func(context.Context)) (released bool, err error) {
-		runCtx, cancel := context.WithCancel(ctx)
+	finishes := func(fn func(context.Context)) bool {
+		runCtx, cancel := context.WithCancel(held)
 		defer cancel()
 		done := make(chan struct{})
 		go func() {
@@ -344,35 +344,31 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 		}()
 		select {
 		case <-done:
-			return false, nil
-		case <-shuttingDown:
-			return true, nil
-		case <-ctx.Done():
-			return false, ctx.Err()
+		case <-held.Done():
 		}
+		return held.Err() == nil
 	}
 
-	for step := 1; ; step++ {
+	for step := 1; held.Err() == nil; step++ {
 		var (
 			state     *TaskState[any]
 			statusErr error
 		)
-		released, waitErr := runBounded(func(statusCtx context.Context) {
+		if !finishes(func(statusCtx context.Context) {
 			defer func() {
 				if r := recover(); r != nil {
 					statusErr = fmt.Errorf("panic: %v\n%s", r, debug.Stack())
 				}
 			}()
 			state, statusErr = function.task.get(context.WithValue(statusCtx, runningKey{}, running{function.name + "'s status", effectRead}), rawID)
-		})
-		if waitErr != nil {
-			return nil, waitErr
-		}
-		if released || statusErr == nil && state == nil {
-			return stillRunning(), nil
+		}) {
+			break
 		}
 		if statusErr != nil {
 			return nil, statusErr
+		}
+		if state == nil {
+			break
 		}
 		switch state.Status {
 		case TaskCompleted:
@@ -386,31 +382,20 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 				return function.output.pack(ctx, state.Value)
 			}
 			if progressToken != nil && req.Session != nil {
-				released, waitErr = runBounded(func(notifyCtx context.Context) {
+				finishes(func(notifyCtx context.Context) {
 					_ = req.Session.NotifyProgress(notifyCtx, &mcp.ProgressNotificationParams{
 						ProgressToken: progressToken,
 						Progress:      float64(step),
 						Message:       state.Message,
 					})
 				})
-				if waitErr != nil {
-					return nil, waitErr
-				}
-				if released {
-					return stillRunning(), nil
-				}
 			}
 		default:
 			return nil, fmt.Errorf("holon: %s task returned invalid status %q", function.name, state.Status)
 		}
-		select {
-		case <-shuttingDown:
-			return stillRunning(), nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(min(taskHoldPollMax, taskHoldPollStep*time.Duration(step))):
-		}
+		_ = sleep(held, min(taskHoldPollMax, taskHoldPollStep*time.Duration(step)))
 	}
+	return stillRunning(), ctx.Err()
 }
 
 var taskID = regexp.MustCompile(`(?s)^([^:]+):(\d{1,14}):(.*)$`)

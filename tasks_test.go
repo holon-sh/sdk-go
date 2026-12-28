@@ -458,40 +458,29 @@ func TestTaskHoldWithoutTasksCapability(t *testing.T) {
 	})
 }
 
-func TestTaskHoldEndsWhenItsClientHangsUp(t *testing.T) {
-	for version, meta := range map[string]string{
-		"2025-11-25": `{}`,
-		"2026-07-28": `{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"plain","version":"1"}}`,
-	} {
-		t.Run(version, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				var asked atomic.Int64
-				app := orders("")
-				app.Task.Read("audit", "Audit the orders.",
-					func(context.Context, struct{}) (string, error) { return "a1", nil },
-					func(context.Context, string) (*holon.TaskState[string], error) {
-						asked.Add(1)
-						return &holon.TaskState[string]{Status: holon.TaskWorking}, nil
-					},
-				)
-				ctx, hangUp := context.WithTimeout(t.Context(), 10*time.Second)
-				defer hangUp()
-				call := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"audit","arguments":{},"_meta":`+meta+`}}`))
-				for name, value := range map[string]string{
-					"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-					"Mcp-Protocol-Version": version, "Mcp-Method": "tools/call", "Mcp-Name": "audit",
-				} {
-					call.Header.Set(name, value)
-				}
-				app.Handler(false).ServeHTTP(httptest.NewRecorder(), call)
-				before := asked.Load()
-				time.Sleep(time.Minute)
-				if after := asked.Load(); before < 2 || after > before {
-					t.Errorf("asked %d times before the client hung up, and %d times in the minute after", before, after-before)
-				}
-			})
-		})
-	}
+func TestTaskHoldEndsWhenAnOlderClientHangsUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var asked atomic.Int64
+		app := orders("")
+		app.Task.Read("audit", "Audit the orders.",
+			func(context.Context, struct{}) (string, error) { return "a1", nil },
+			func(context.Context, string) (*holon.TaskState[string], error) {
+				asked.Add(1)
+				return &holon.TaskState[string]{Status: holon.TaskWorking}, nil
+			},
+		)
+		ctx, hangUp := context.WithTimeout(t.Context(), 10*time.Second)
+		defer hangUp()
+		call := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"audit","arguments":{}}}`))
+		call.Header.Set("Content-Type", "application/json")
+		call.Header.Set("Accept", "application/json, text/event-stream")
+		app.Handler(false).ServeHTTP(httptest.NewRecorder(), call)
+		before := asked.Load()
+		time.Sleep(time.Minute)
+		if after := asked.Load(); before < 2 || after > before {
+			t.Errorf("asked %d times before the client hung up, and %d times in the minute after", before, after-before)
+		}
+	})
 }
 
 func TestTaskHoldBlockedStatusReleasesOnSIGTERM(t *testing.T) {

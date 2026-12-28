@@ -313,7 +313,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 					defer end()
 					defer context.AfterFunc(terminated, end)()
 				} else {
-					ctx = context.WithValue(ctx, shuttingDownKey{}, terminated.Done())
+					ctx = context.WithValue(ctx, shuttingDownKey{}, terminated)
 				}
 			}
 			return next(ctx, method, req)
