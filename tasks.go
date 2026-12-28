@@ -322,9 +322,16 @@ func stillRunning() *mcp.CallToolResult {
 }
 
 // holdTask waits for a task started by a client that does not support MCP tasks, until it ends or has a value, emitting
-// progress notifications when requested and releasing immediately if the server begins shutting down.
+// progress notifications when requested and releasing immediately if the server begins shutting down. The wait also ends
+// once the client hangs up.
 func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *offered, rawID string) (*mcp.CallToolResult, error) {
 	shuttingDown, _ := ctx.Value(shuttingDownKey{}).(<-chan struct{})
+	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
+		held, end := context.WithCancel(ctx)
+		defer end()
+		defer context.AfterFunc(scope.request, end)()
+		ctx = held
+	}
 	progressToken := req.Params.GetProgressToken()
 
 	runBounded := func(fn func(context.Context)) (released bool, err error) {

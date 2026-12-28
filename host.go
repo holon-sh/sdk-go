@@ -92,6 +92,7 @@ type (
 )
 
 type requestScope struct {
+	request   context.Context
 	token     string
 	identity  RequestContext
 	expiresAt time.Time
@@ -357,6 +358,7 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr
 					return
 				}
 			}
+			scope.request = r.Context()
 			defer scope.ended.Store(true)
 			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
 			for name := range r.Header {
