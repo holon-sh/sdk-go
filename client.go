@@ -137,7 +137,6 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 			mcp.MetaKeyClientInfo:         implementation,
 			mcp.MetaKeyClientCapabilities: &openCaps,
 		},
-		effects: map[string]effect{},
 	}
 	if apps := os.Getenv(appsURLEnv); apps != "" {
 		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
@@ -171,26 +170,13 @@ type peer struct {
 	elicit   func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 	openMeta map[string]any
 	closed   atomic.Bool
-
-	mu      sync.Mutex
-	effects map[string]effect // by tool name; guarded by mu
+	effects  sync.Map // effect by tool name
 }
 
 func (p *peer) effect(tool string) (does effect, listed bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	does, listed = p.effects[tool]
+	known, listed := p.effects.Load(tool)
+	does, _ = known.(effect)
 	return does, listed
-}
-
-func (p *peer) remember(tools []*mcp.Tool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, tool := range tools {
-		if tool != nil {
-			p.effects[tool.Name] = effectOf(tool.Annotations)
-		}
-	}
 }
 
 // effectOf returns the effect a tool declares in its [ToolAnnotations], or effectRead when it has none.
@@ -300,7 +286,11 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		switch r := result.(type) {
 		case *mcp.ListToolsResult:
 			r.TTLMs = 0
-			p.remember(r.Tools)
+			for _, tool := range r.Tools {
+				if tool != nil {
+					p.effects.Store(tool.Name, effectOf(tool.Annotations))
+				}
+			}
 		case *mcp.ListPromptsResult:
 			r.TTLMs = 0
 		case *mcp.ListResourcesResult:
