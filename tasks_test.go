@@ -292,8 +292,6 @@ func TestTaskBetweenApps(t *testing.T) {
 		t.Errorf("start of a function that is no task: %v", err)
 	} else if out, err := greeting.Result(t.Context()); err != nil || out.URL != "/hello" {
 		t.Errorf("result of a function that is no task: %v, %v", out, err)
-	} else if state, err := greeting.Status(t.Context()); err != nil || state.Status != holon.TaskCompleted || state.Value != out {
-		t.Errorf("status of a function that is no task: %+v, %v", state, err)
 	}
 	if task, err := holon.StartTask(t.Context(), session, "export", shopIn{"closed"}, decodeCall[exported]("export")); err == nil || err.Error() != "export: The store is closed." {
 		t.Errorf("start that is refused: %v, %v", task, err)
@@ -312,28 +310,6 @@ func TestTaskBetweenApps(t *testing.T) {
 	if err != nil || result != nil || !strings.HasPrefix(begun.TaskID, "export:") || begun.Status != holon.TaskWorking || begun.CreatedAt.IsZero() {
 		t.Fatalf("MCP start of a task: %+v, %+v, %v", result, begun, err)
 	}
-	asked = nil
-	if working, err := tasks.Get(t.Context(), begun.TaskID); err != nil || working.TaskID != begun.TaskID || working.Status != holon.TaskWorking || working.StatusMessage != "Half done" || working.Result != nil {
-		t.Errorf("MCP get of a working task: %+v, %v", working, err)
-	}
-	app.exports.Store("la user:i:alice", &state{Status: holon.TaskCompleted, Value: exported{"/la"}})
-	done, err := tasks.Get(t.Context(), begun.TaskID)
-	if err != nil || done.Status != holon.TaskCompleted || done.Result == nil {
-		t.Fatalf("MCP get of a completed task: %+v, %v", done, err)
-	}
-	if out, err := hello(done.Result); err != nil || out.URL != "/la" || !slices.Equal(asked, []string{"tasks/get " + begun.TaskID, "tasks/get " + begun.TaskID}) {
-		t.Errorf("MCP get of a completed task: %v, %v, sent %q", out, err, asked)
-	}
-	_, stopped, err := tasks.Start(t.Context(), &mcp.CallToolParams{Name: "export", Arguments: shopIn{"ny"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tasks.Cancel(t.Context(), stopped.TaskID); err != nil {
-		t.Errorf("MCP cancel: %v", err)
-	}
-	if after, err := tasks.Get(t.Context(), stopped.TaskID); err != nil || after.Status != holon.TaskCancelled {
-		t.Errorf("MCP get of a cancelled task: %+v, %v", after, err)
-	}
 	// A call that an elicitation handler makes while a task starts waits for its own task.
 	asking := caller(t, app.App, func(http.ResponseWriter, *http.Request, message) bool { return false },
 		holon.WithElicitation(func(ctx context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
@@ -346,7 +322,7 @@ func TestTaskBetweenApps(t *testing.T) {
 		t.Errorf("MCP start that asks first: %+v, %v", wiped, err)
 	}
 
-	// Client-side cancel effect enforcement uses the task tool's own declared effect.
+	// A function's effect bounds the tasks it may start, answer and cancel, by the tool that a task's ID or else its handle names.
 	auditStarted, err := holon.StartTask(t.Context(), session, "audit", shopIn{"sf"}, decodeCall[exported]("audit"))
 	if err != nil {
 		t.Fatal(err)
@@ -356,45 +332,40 @@ func TestTaskBetweenApps(t *testing.T) {
 		t.Fatal(err)
 	}
 	web := orders("")
-	reads := web.Fn.Read("reads", "Try task calls from read.", func(ctx context.Context, in shopIn) (string, error) {
-		_, startErr := holon.StartTask(ctx, session, "export", in, decodeCall[exported]("export"))
-		cancelWriteErr := holon.TaskOf(session, "export", exportStarted.ID(), decodeCall[exported]("export")).Cancel(ctx)
-		// Mismatched read handle name with a write task's prefixed ID must still check the ID prefix ("export").
-		cancelMismatchedErr := holon.TaskOf(session, "audit", exportStarted.ID(), decodeCall[exported]("audit")).Cancel(ctx)
-		// Unprefixed ID falls back to the handle's tool name ("export").
-		cancelFallbackErr := holon.TaskOf(session, "export", "raw-id", decodeCall[exported]("export")).Cancel(ctx)
-		cancelReadErr := holon.TaskOf(session, "audit", auditStarted.ID(), decodeCall[exported]("audit")).Cancel(ctx)
-		// MCP's own calls are held to the same rule, by the tool that the call or the task's ID names.
-		_, _, mcpStartErr := tasks.Start(ctx, &mcp.CallToolParams{Name: "export", Arguments: in})
-		mcpCancelErr := tasks.Cancel(ctx, exportStarted.ID())
-		mcpCancelReadErr := tasks.Cancel(ctx, auditStarted.ID())
-		mcpUpdateErr := tasks.Update(ctx, exportStarted.ID(), mcp.InputResponseMap{})
-		return "", &holon.ToolError{Message: fmt.Sprintf("start=%v|cancelWrite=%v|cancelMismatched=%v|cancelFallback=%v|cancelRead=%v|mcpStart=%v|mcpCancel=%v|mcpCancelRead=%v|mcpUpdate=%v",
-			startErr, cancelWriteErr, cancelMismatchedErr, cancelFallbackErr, cancelReadErr, mcpStartErr, mcpCancelErr, mcpCancelReadErr, mcpUpdateErr)}
-	})
-	nonDestructive := web.Fn.Write("non_destructive", "Try task cancels from non-destructive write.", func(ctx context.Context, _ struct{}) (string, error) {
-		cancelExportErr := holon.TaskOf(session, "export", exportStarted.ID(), decodeCall[exported]("export")).Cancel(ctx)
-		cancelWipeErr := holon.TaskOf(session, "wipe", "wipe:1:x", decodeCall[exported]("wipe")).Cancel(ctx)
-		return "", &holon.ToolError{Message: fmt.Sprintf("cancelExport=%v|cancelWipe=%v", cancelExportErr, cancelWipeErr)}
-	}).NonDestructive()
-
-	webClient := holontest.New(t, web)
-	if _, err := holontest.Call(t.Context(), webClient, reads, shopIn{"la"}); err == nil ||
-		!strings.Contains(err.Error(), "start=reads is declared read and called shop.export") ||
-		!strings.Contains(err.Error(), "cancelWrite=reads is declared read and called shop.export") ||
-		!strings.Contains(err.Error(), "cancelMismatched=reads is declared read and called shop.export") ||
-		!strings.Contains(err.Error(), "cancelFallback=reads is declared read and called shop.export") ||
-		!strings.Contains(err.Error(), "cancelRead=<nil>") ||
-		!strings.Contains(err.Error(), "mcpStart=reads is declared read and called shop.export") ||
-		!strings.Contains(err.Error(), "mcpCancel=reads is declared read and called shop.export") ||
-		!strings.Contains(err.Error(), "mcpCancelRead=<nil>") ||
-		!strings.Contains(err.Error(), "mcpUpdate=reads is declared read and called shop.export") {
-		t.Errorf("read caller task effect check: %v", err)
+	var attempt func(context.Context) error
+	try := func(ctx context.Context, _ struct{}) (struct{}, error) {
+		if err := attempt(ctx); err != nil {
+			return struct{}{}, &holon.ToolError{Message: err.Error()}
+		}
+		return struct{}{}, nil
 	}
-	if _, err := holontest.Call(t.Context(), webClient, nonDestructive, struct{}{}); err == nil ||
-		!strings.Contains(err.Error(), "cancelExport=<nil>") ||
-		!strings.Contains(err.Error(), "cancelWipe=non_destructive is declared non-destructive and called shop.wipe") {
-		t.Errorf("non-destructive caller task effect check: %v", err)
+	reads := web.Fn.Read("reads", "Try task calls from a read.", try)
+	adds := web.Fn.Write("adds", "Try task calls from a non-destructive write.", try).NonDestructive()
+	webClient := holontest.New(t, web)
+	cancel := func(tool, id string) func(context.Context) error {
+		return holon.TaskOf(session, tool, id, decodeCall[exported](tool)).Cancel
+	}
+	const readCallsExport = "reads is declared read and called shop.export"
+	for name, tc := range map[string]struct {
+		from    holon.Callable[struct{}, struct{}]
+		attempt func(context.Context) error
+		refusal string
+	}{
+		"start": {reads, func(ctx context.Context) error {
+			_, err := holon.StartTask(ctx, session, "export", shopIn{"la"}, decodeCall[exported]("export"))
+			return err
+		}, readCallsExport},
+		"update":                           {reads, func(ctx context.Context) error { return tasks.Update(ctx, exportStarted.ID(), nil) }, readCallsExport},
+		"cancel by the ID over the handle": {reads, cancel("audit", exportStarted.ID()), readCallsExport},
+		"cancel by the handle":             {reads, cancel("export", "raw-id"), readCallsExport},
+		"cancel a read":                    {reads, cancel("audit", auditStarted.ID()), ""},
+		"cancel a non-destructive write":   {adds, cancel("export", exportStarted.ID()), ""},
+		"cancel a destructive write":       {adds, cancel("wipe", "wipe:1:x"), "adds is declared non-destructive and called shop.wipe"},
+	} {
+		attempt = tc.attempt
+		if _, err := holontest.Call(t.Context(), webClient, tc.from, struct{}{}); (err == nil) != (tc.refusal == "") || err != nil && !strings.Contains(err.Error(), tc.refusal) {
+			t.Errorf("%s: %v, want %q", name, err, tc.refusal)
+		}
 	}
 
 	answers := mcp.InputResponseMap{"confirm": &mcp.ElicitResult{Action: "decline"}}

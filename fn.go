@@ -110,12 +110,9 @@ func (d *decl[In, Out]) Name() string   { return d.fn.name }
 func (*decl[In, Out]) callable(In, Out) {}
 
 func (d *decl[In, Out]) setConfirm(fn func(context.Context, In) (Question, error)) {
-	if fn == nil {
-		d.fn.app.record(fmt.Errorf("holon: %s Confirm was given a nil function", d.fn.name))
-		return
-	}
-	d.fn.mutate(func() {
+	d.fn.set("Confirm", fn == nil, func() {
 		d.fn.confirm = func(ctx context.Context, in any) (Question, error) { return fn(ctx, in.(In)) }
+		d.fn.publish()
 	})
 }
 
@@ -171,14 +168,14 @@ type ReadTask[In, Out any] struct{ decl[In, Out] }
 // Cancel takes the function that stops the work when a caller cancels the task, given the task's ID. It runs only for
 // a task that status says is not at its end. Without it the work goes on.
 func (r *ReadTask[In, Out]) Cancel(fn func(context.Context, string) error) *ReadTask[In, Out] {
-	r.fn.setCancel(fn)
+	r.fn.set("Cancel", fn == nil, func() { r.fn.task.cancel = fn })
 	return r
 }
 
 // Update takes the function that gets the answers to what a task with [TaskInputRequired] asked, given the task's ID.
 // It runs only for a task that status says waits for them.
 func (r *ReadTask[In, Out]) Update(fn func(context.Context, string, mcp.InputResponseMap) error) *ReadTask[In, Out] {
-	r.fn.setUpdate(fn)
+	r.fn.set("Update", fn == nil, func() { r.fn.task.update = fn })
 	return r
 }
 
@@ -218,14 +215,14 @@ func (w *WriteTask[In, Out]) Confirm(fn func(context.Context, In) (Question, err
 // Cancel takes the function that stops the work when a caller cancels the task, given the task's ID. It runs only for
 // a task that status says is not at its end. Without it the work goes on.
 func (w *WriteTask[In, Out]) Cancel(fn func(context.Context, string) error) *WriteTask[In, Out] {
-	w.fn.setCancel(fn)
+	w.fn.set("Cancel", fn == nil, func() { w.fn.task.cancel = fn })
 	return w
 }
 
 // Update takes the function that gets the answers to what a task with [TaskInputRequired] asked, given the task's ID.
 // It runs only for a task that status says waits for them.
 func (w *WriteTask[In, Out]) Update(fn func(context.Context, string, mcp.InputResponseMap) error) *WriteTask[In, Out] {
-	w.fn.setUpdate(fn)
+	w.fn.set("Update", fn == nil, func() { w.fn.task.update = fn })
 	return w
 }
 
@@ -271,7 +268,7 @@ type offered struct {
 	inline         int64 // the most bytes of files a call can hold
 	task           *taskFuncs
 	output         output
-	inSchema       any
+	inSchema       *jsonschema.Schema
 	serve          mcp.ToolHandler
 }
 
@@ -312,28 +309,15 @@ func (o *offered) mutate(fn func()) {
 	o.app.mu.Unlock()
 }
 
-func (o *offered) setCancel(fn func(context.Context, string) error) {
-	if fn == nil {
-		o.app.record(fmt.Errorf("holon: %s Cancel was given a nil function", o.name))
+// set keeps the callback that the declaration's method was given, unless it is missing.
+func (o *offered) set(method string, missing bool, keep func()) {
+	if missing {
+		o.app.record(fmt.Errorf("holon: %s %s was given a nil function", o.name, method))
 		return
 	}
 	o.app.mu.Lock()
-	if o.task != nil {
-		o.task.cancel = fn
-	}
-	o.app.mu.Unlock()
-}
-
-func (o *offered) setUpdate(fn func(context.Context, string, mcp.InputResponseMap) error) {
-	if fn == nil {
-		o.app.record(fmt.Errorf("holon: %s Update was given a nil function", o.name))
-		return
-	}
-	o.app.mu.Lock()
-	if o.task != nil {
-		o.task.update = fn
-	}
-	o.app.mu.Unlock()
+	defer o.app.mu.Unlock()
+	keep()
 }
 
 func (o *offered) setPage(visibility []string) {
@@ -364,7 +348,7 @@ func offerTask[In, Out any](
 ) *offered {
 	if status == nil {
 		app.record(fmt.Errorf("holon: %s was given a nil status function", name))
-		return &offered{app: app, name: name}
+		return &offered{app: app, name: name, task: new(taskFuncs)}
 	}
 	tf := &taskFuncs{
 		output: outputOf[Out],
@@ -388,7 +372,7 @@ func offer[In, Out any](
 ) *offered {
 	fail := func(err error) *offered {
 		app.record(err)
-		return &offered{app: app, name: name}
+		return &offered{app: app, name: name, task: task}
 	}
 	if err := checkDecl("function", name, description); err != nil {
 		return fail(err)
@@ -408,8 +392,7 @@ func offer[In, Out any](
 	if err != nil {
 		return fail(err)
 	}
-	inputs, _ := inSchema.(*jsonschema.Schema)
-	inline, err := inlineBytes(inputs, name+" input")
+	inline, err := inlineBytes(inSchema, name+" input")
 	if err != nil {
 		return fail(err)
 	}
@@ -430,7 +413,7 @@ func offer[In, Out any](
 		readable := false
 		unmarshalers := inputUnmarshalers
 		if inline > 0 {
-			unmarshalers = fileUnmarshalers(inputs, &readable)
+			unmarshalers = fileUnmarshalers(inSchema, &readable)
 		}
 		in, err := decodeAndValidate[In](validateRaw, req.Params.Arguments, unmarshalers)
 		if err != nil {

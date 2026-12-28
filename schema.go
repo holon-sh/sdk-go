@@ -44,7 +44,6 @@ var (
 		"date-time", "date", "time", "duration", "email",
 		"hostname", "ipv4", "ipv6", "uri", "uri-reference", "uuid",
 	}
-	noInputSchemaJSON = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
 	defaultForOptions = &jsonschema.ForOptions{
 		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
 			reflect.TypeFor[time.Time]():       {Type: "string", Format: "date-time"},
@@ -60,21 +59,21 @@ func deref(rt reflect.Type) reflect.Type {
 	return rt
 }
 
-func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, error) {
+func inputSchema[In any](toolName string) (*jsonschema.Schema, func(json.RawMessage) error, error) {
 	where := toolName + " input"
-	var schema any = noInputSchemaJSON
+	schema := &jsonschema.Schema{Type: "object", Properties: map[string]*jsonschema.Schema{}, AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}}}
 	if rt := reflect.TypeFor[In](); rt != reflect.TypeFor[struct{}]() {
+		notStruct := fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
 		if rt.Kind() != reflect.Struct {
-			return nil, nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
+			return nil, nil, notStruct
 		}
-		s, err := buildSchema[In](where, false)
-		if err != nil {
+		var err error
+		if schema, err = buildSchema[In](where, false); err != nil {
 			return nil, nil, err
 		}
-		if s.Type != "object" {
-			return nil, nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
+		if schema.Type != "object" {
+			return nil, nil, notStruct
 		}
-		schema = s
 	}
 	validate, err := compileSchema(schema, where, "holon://"+toolName+"/in.json")
 	return schema, validate, err
@@ -387,59 +386,40 @@ func applyEnumTag(sf reflect.StructField, ft reflect.Type, isInt, isOutput bool,
 	return nil
 }
 
-var (
-	errNotAnInteger = errors.New("expected an integer")
-
-	inputUnmarshalers = jsonv2.JoinUnmarshalers(
-		jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst *time.Time) error {
-			if d.PeekKind() != '"' {
-				return errors.ErrUnsupported
-			}
-			tok, err := d.ReadToken()
-			if err != nil {
-				return err
-			}
-			t, err := time.Parse(time.RFC3339Nano, strings.ToUpper(tok.String()))
-			if err != nil {
-				return errors.New("invalid RFC 3339 date-time")
-			}
-			*dst = t
-			return nil
-		}),
-		jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst any) error {
-			if d.PeekKind() != '0' {
-				return errors.ErrUnsupported
-			}
-			elem := reflect.ValueOf(dst).Elem()
-			if !elem.CanInt() && !elem.CanUint() {
-				return errors.ErrUnsupported
-			}
-			tok, err := d.ReadToken()
-			if err != nil {
-				return err
-			}
-			return unmarshalJSONInteger(tok.String(), elem)
-		}),
-	)
+// inputUnmarshalers decode input that its schema has accepted.
+var inputUnmarshalers = jsonv2.JoinUnmarshalers(
+	jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst *time.Time) error {
+		tok, err := d.ReadToken()
+		if err != nil {
+			return err
+		}
+		t, err := time.Parse(time.RFC3339Nano, strings.ToUpper(tok.String()))
+		if err != nil {
+			return errors.New("invalid RFC 3339 date-time")
+		}
+		*dst = t
+		return nil
+	}),
+	jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst any) error {
+		if d.PeekKind() != '0' {
+			return errors.ErrUnsupported
+		}
+		elem := reflect.ValueOf(dst).Elem()
+		if !elem.CanInt() && !elem.CanUint() {
+			return errors.ErrUnsupported
+		}
+		tok, err := d.ReadToken()
+		if err != nil {
+			return err
+		}
+		return unmarshalJSONInteger(tok.String(), elem)
+	}),
 )
 
 func unmarshalJSONInteger(s string, elem reflect.Value) error {
-	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		exp, err := strconv.ParseInt(s[i+1:], 10, 64)
-		if err != nil || exp < -int64(len(s)) || exp > int64(len(s))+20 {
-			switch {
-			case strings.Trim(s[:i], "-0.") == "":
-				s = "0"
-			case strings.HasPrefix(s[i+1:], "-"):
-				return errNotAnInteger
-			default:
-				return strconv.ErrRange
-			}
-		}
-	}
 	r, ok := new(big.Rat).SetString(s)
 	if !ok || !r.IsInt() {
-		return errNotAnInteger
+		return errors.New("expected an integer")
 	}
 	n := r.Num()
 	if elem.CanInt() {
@@ -478,10 +458,7 @@ func unmarshalInput(raw json.RawMessage, dst any, unmarshalers *jsonv2.Unmarshal
 		return fmt.Errorf("at %s: %s", cmp.Or(string(se.JSONPointer), "/"), reason)
 	}
 	if syn, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
-		if syn.JSONPointer != "" {
-			return fmt.Errorf("at %s: %v", syn.JSONPointer, syn.Err)
-		}
-		return syn.Err
+		return fmt.Errorf("at %s: %v", syn.JSONPointer, syn.Err)
 	}
 	return errors.New("invalid JSON input")
 }
