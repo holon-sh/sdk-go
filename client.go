@@ -244,7 +244,11 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			}
 		case "tools/call":
 			session := request.GetSession().(*mcp.ClientSession)
-			sent, err := p.outgoing(ctx, session, request.GetParams().(*mcp.CallToolParams))
+			params, ok := request.GetParams().(*mcp.CallToolParams)
+			if !ok { // from [mcp.CallCustomMethod]
+				return nil, fmt.Errorf("holon: cannot check a tools/call with %T", request.GetParams())
+			}
+			sent, err := p.outgoing(ctx, session, params)
 			if err != nil {
 				return nil, err
 			}

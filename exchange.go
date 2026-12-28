@@ -128,7 +128,11 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 // start sends a call that can be answered with a task. It returns the task, or else the result that the call ended
 // with, such as the function's error.
 func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mcp.CallToolParams) (*DetailedTask, *mcp.CallToolResult, error) {
-	sent := map[string]any{"name": params.Name, "arguments": params.Arguments, "_meta": params.Meta}
+	args := params.Arguments
+	if args == nil {
+		args = map[string]any{}
+	}
+	sent := map[string]any{"name": params.Name, "arguments": args, "_meta": params.Meta}
 	if params.InputResponses != nil {
 		sent["inputResponses"], sent["requestState"] = params.InputResponses, params.RequestState
 	}
