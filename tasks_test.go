@@ -142,7 +142,7 @@ func TestTask(t *testing.T) {
 			t.Fatalf("start: %v, %v, want %q", export, err, want)
 		}
 		st, err := export.Status(t.Context())
-		if err != nil || st.Status != holon.TaskWorking || st.Message != "Half done" {
+		if err != nil || st.Status != holon.TaskWorking || st.Message != "Half done" || st.PollInterval != 0 {
 			t.Errorf("status of working task: %+v, %v", st, err)
 		}
 		waiting, giveUp := context.WithTimeout(t.Context(), 5*time.Second)
@@ -151,6 +151,10 @@ func TestTask(t *testing.T) {
 			t.Errorf("wait that gave up: %v", err)
 		}
 		key := "sf: 1é " + aliceOwner
+		app.exports.Store(key, &state{Status: holon.TaskWorking, PollInterval: 3 * time.Second})
+		if st, err := export.Status(t.Context()); err != nil || st.PollInterval != 3*time.Second {
+			t.Errorf("the interval that the app asks for: %+v, %v", st, err)
+		}
 		time.AfterFunc(5*time.Second, func() {
 			app.exports.Store(key, &state{Status: holon.TaskCompleted, Value: exported{"/sf"}})
 		})
@@ -249,7 +253,7 @@ func TestTaskThatAsksFirst(t *testing.T) {
 }
 
 // caller connects to app as another app does. It asks answer first, which returns true if it answered in app's place.
-func caller(t *testing.T, app *holon.App, answer func(w http.ResponseWriter, r *http.Request, asked message) bool) *mcp.ClientSession {
+func caller(t *testing.T, app *holon.App, answer func(w http.ResponseWriter, r *http.Request, asked message) bool, opts ...holon.ConnectOption) *mcp.ClientSession {
 	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
 	return inMemory(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -262,7 +266,7 @@ func caller(t *testing.T, app *holon.App, answer func(w http.ResponseWriter, r *
 			r.Header.Set("Txn-Token", token(`{"sub_id":{"iss":"i","sub":"alice"}}`))
 			app.Handler(true).ServeHTTP(w, r)
 		}
-	}))
+	}), opts...)
 }
 
 func TestTaskBetweenApps(t *testing.T) {
@@ -286,8 +290,30 @@ func TestTaskBetweenApps(t *testing.T) {
 	if out, err := export(t.Context(), session, shopIn{"closed"}); err == nil || err.Error() != "export: The store is closed." {
 		t.Errorf("plain call that is refused: %v, %v", out, err)
 	}
-	if _, err := holon.StartTask(t.Context(), session, "hello", shopIn{"sf"}, hello); err == nil || err.Error() != "shop.hello ran, but not as a task" {
-		t.Errorf("start of a function that is no task: %v", err)
+	if task, err := holon.StartTask(t.Context(), session, "export", shopIn{"closed"}, decodeCall[exported]("export")); err == nil || err.Error() != "export: The store is closed." {
+		t.Errorf("start that is refused: %v, %v", task, err)
+	}
+	// A function that is no task has run when the start returns, so its handle holds the result and asks nobody.
+	asked = nil
+	greeted, err := holon.StartTask(t.Context(), session, "hello", shopIn{"sf"}, hello)
+	if err != nil || greeted.ID() != "" {
+		t.Fatalf("start of a function that is no task: %v, %v", greeted, err)
+	}
+	out, err := greeted.Result(t.Context())
+	st, polled := greeted.Status(t.Context())
+	if cancelled := greeted.Cancel(t.Context()); err != nil || out.URL != "/hello" || polled != nil || st.Status != holon.TaskCompleted || st.Value.URL != "/hello" || cancelled != nil || len(asked) != 1 {
+		t.Errorf("handle of a function that is no task: %v, %v, %+v, %v, %v, sent %q", out, err, st, polled, cancelled, asked)
+	}
+	// A call that an elicitation handler makes while a task starts waits for its own task.
+	asking := caller(t, app.App, func(http.ResponseWriter, *http.Request, message) bool { return false },
+		holon.WithElicitation(func(ctx context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			if out, err := export(ctx, session, shopIn{"sf"}); err != nil || out.URL != "/sf" {
+				t.Errorf("plain call from an elicitation handler: %v, %v", out, err)
+			}
+			return &mcp.ElicitResult{Action: "accept"}, nil
+		}))
+	if wiped, err := holon.StartTask(t.Context(), asking, "wipe", shopIn{"sf3"}, decodeCall[exported]("wipe")); err != nil || !strings.HasPrefix(wiped.ID(), "wipe:") {
+		t.Errorf("start that asks first: %v, %v", wiped, err)
 	}
 
 	// Client-side cancel effect enforcement uses the task tool's own declared effect.

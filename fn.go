@@ -354,7 +354,7 @@ func offerTask[In, Out any](
 			if state == nil || err != nil {
 				return nil, err
 			}
-			return &TaskState[any]{Status: state.Status, Message: state.Message, Value: state.Value}, nil
+			return &TaskState[any]{Status: state.Status, Message: state.Message, Value: state.Value, PollInterval: state.PollInterval}, nil
 		},
 	}
 	return offer[In, string](app, name, description, does, start, tf)

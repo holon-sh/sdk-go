@@ -590,6 +590,14 @@ func TestPeerCalls(t *testing.T) {
 	}}, func(_ context.Context, r *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, map[string]any, error) {
 		return nil, map[string]any{"tenant": r.Extra.Header.Get("Mcp-Param-Tenant")}, nil
 	})
+	raw := func(result *mcp.CallToolResult) (*mcp.CallToolResult, error) { return result, nil }
+	started, err := holon.StartTask(t.Context(), session, "routed", map[string]any{"tenant": "acme"}, raw)
+	if err != nil || started.ID() != "" {
+		t.Fatalf("start with an argument sent as a header: %v, %v", started, err)
+	}
+	if routed, err := started.Result(t.Context()); err != nil || !reflect.DeepEqual(routed.StructuredContent, map[string]any{"tenant": "acme"}) {
+		t.Errorf("start with an argument sent as a header: %+v, %v", routed, err)
+	}
 	if routed, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "routed", Arguments: map[string]any{"tenant": "acme"}}); err != nil || !reflect.DeepEqual(routed.StructuredContent, map[string]any{"tenant": "acme"}) {
 		t.Errorf("argument sent as a header: %+v, %v", routed, err)
 	}

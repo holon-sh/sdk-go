@@ -82,10 +82,10 @@ func (s *shop) add() {
 }
 
 // inMemory has handler answer a session's requests without a network, so that they can be timed in a synctest bubble.
-func inMemory(t *testing.T, handler http.Handler) *mcp.ClientSession {
+func inMemory(t *testing.T, handler http.Handler, opts ...holon.ConnectOption) *mcp.ClientSession {
 	t.Helper()
 	next := httptest.NewTestServer(t, handler).Client().Transport
-	return open(t, "shop", holon.WithTransport(func(http.RoundTripper) http.RoundTripper { return next }))
+	return open(t, "shop", append(opts, holon.WithTransport(func(http.RoundTripper) http.RoundTripper { return next }))...)
 }
 
 type answered struct {
