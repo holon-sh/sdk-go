@@ -278,11 +278,18 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if err != nil {
 				return nil, err
 			}
-			id, result, err := p.start(ctx, session, sent)
-			if id != "" {
-				return p.finished(ctx, id)
+			// Only this call leaves its task: one that an elicitation handler makes with ctx waits as usual.
+			started, _ := ctx.Value(startedKey{}).(**DetailedTask)
+			ctx := context.WithValue(ctx, startedKey{}, nil)
+			task, result, err := p.start(ctx, session, sent)
+			switch {
+			case task == nil:
+				return result, err
+			case started != nil:
+				*started = task
+				return new(mcp.CallToolResult), nil
 			}
-			return result, err
+			return p.finished(ctx, task.TaskID)
 		case "subscriptions/listen":
 			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}

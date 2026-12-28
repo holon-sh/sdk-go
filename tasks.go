@@ -38,6 +38,8 @@ const (
 	TaskCompleted TaskStatus = "completed"
 	TaskFailed    TaskStatus = "failed"
 	TaskCancelled TaskStatus = "cancelled"
+	// TaskInputRequired is the status of a [DetailedTask] that waits for answers. A status callback can't return it.
+	TaskInputRequired TaskStatus = "input_required"
 )
 
 // TaskState is where a task is, as the status callback of [Tasks.Read] or [Tasks.Write] reports from the app's own
@@ -60,6 +62,73 @@ type ToolCaller interface {
 	CallTool(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error)
 }
 
+// MCPTasks has MCP's own [task calls], for a server without a generated client. Caller is a session that [Connect]
+// opened. An app's generated client has a method StartX and a method XTask for each of its tasks in their place.
+//
+// [task calls]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
+type MCPTasks struct{ Caller ToolCaller }
+
+// startedKey carries where a tools/call leaves the task it was answered with, in place of waiting for the task.
+type startedKey struct{}
+
+// Start is the session's CallTool for a server that may answer with a task in place of the result. It returns the one or
+// the other, and does not wait for a task, whose work goes on when ctx ends.
+func (t MCPTasks) Start(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, *DetailedTask, error) {
+	_, session, err := peerOf(t.Caller)
+	if err != nil {
+		return nil, nil, err
+	}
+	var task *DetailedTask
+	result, err := session.CallTool(context.WithValue(ctx, startedKey{}, &task), params)
+	if err != nil || task != nil {
+		return nil, task, err
+	}
+	return result, nil, nil
+}
+
+// Get asks once how a task is.
+func (t MCPTasks) Get(ctx context.Context, taskID string) (*DetailedTask, error) {
+	p, _, err := peerOf(t.Caller)
+	if err != nil {
+		return nil, err
+	}
+	return p.task(ctx, taskID)
+}
+
+// Update answers what a task that waits for input asked.
+func (t MCPTasks) Update(ctx context.Context, taskID string, responses mcp.InputResponseMap) error {
+	p, _, err := peerOf(t.Caller)
+	if err != nil {
+		return err
+	}
+	_, err = p.request(ctx, "tasks/update", taskID, map[string]any{"taskId": taskID, "inputResponses": responses})
+	return err
+}
+
+// Cancel asks the server to stop a task, which may end otherwise all the same.
+func (t MCPTasks) Cancel(ctx context.Context, taskID string) error {
+	return sendCancel(ctx, t.Caller, taskID, "")
+}
+
+// sendCancel sends tasks/cancel if the running function may call the tool that started the task: the one its ID names, as
+// an app's does, or else tool.
+func sendCancel(ctx context.Context, caller ToolCaller, id, tool string) error {
+	p, session, err := peerOf(caller)
+	if err != nil {
+		return err
+	}
+	if named, _, ok := strings.Cut(id, ":"); ok && named != "" {
+		tool = named
+	}
+	if tool != "" {
+		if err := p.check(ctx, session, tool); err != nil {
+			return err
+		}
+	}
+	_, err = p.request(ctx, "tasks/cancel", id, map[string]any{"taskId": id})
+	return err
+}
+
 // StartTask calls a peer's task tool and returns its handle without waiting for completion. The work goes on when ctx
 // ends. It is for the clients that holon types generate.
 func StartTask[In, Out any](
@@ -69,25 +138,21 @@ func StartTask[In, Out any](
 	in In,
 	decode func(*mcp.CallToolResult) (Out, error),
 ) (*Task[Out], error) {
-	p, session, err := peerOf(caller)
+	p, _, err := peerOf(caller)
 	if err != nil {
 		return nil, err
 	}
-	params, err := p.outgoing(ctx, session, &mcp.CallToolParams{Name: tool, Arguments: in})
+	result, task, err := MCPTasks{Caller: caller}.Start(ctx, &mcp.CallToolParams{Name: tool, Arguments: in})
 	if err != nil {
 		return nil, err
 	}
-	id, result, err := p.start(ctx, session, params)
-	if err != nil {
-		return nil, err
-	}
-	if id == "" {
+	if task == nil {
 		if _, err := decode(result); err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%s.%s ran, but not as a task", p.name, tool)
 	}
-	return TaskOf(caller, tool, id, decode), nil
+	return TaskOf(caller, tool, task.TaskID, decode), nil
 }
 
 // TaskOf returns the task handle for an existing task ID without making a network call. It is for the clients that
@@ -155,42 +220,35 @@ func (t *Task[Out]) Result(ctx context.Context) (out Out, err error) {
 
 // Cancel asks the app to stop the work, which may end otherwise all the same.
 func (t *Task[Out]) Cancel(ctx context.Context) error {
-	p, session, err := peerOf(t.caller)
-	if err != nil {
-		return err
-	}
-	tool, _, hasPrefix := strings.Cut(t.id, ":")
-	if !hasPrefix || tool == "" {
-		tool = t.tool
-	}
-	if tool != "" {
-		if err := p.check(ctx, session, tool); err != nil {
-			return err
-		}
-	}
-	_, err = p.request(ctx, "tasks/cancel", t.id, map[string]any{"taskId": t.id})
-	return err
+	return sendCancel(ctx, t.caller, t.id, t.tool)
+}
+
+// DetailedTask is a task as [MCP] writes it, from [MCPTasks.Start] and [MCPTasks.Get].
+//
+// [MCP]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
+type DetailedTask struct {
+	TaskID         string              `json:"taskId"`
+	Status         TaskStatus          `json:"status"`
+	StatusMessage  string              `json:"statusMessage,omitempty"`
+	CreatedAt      time.Time           `json:"createdAt"`
+	LastUpdatedAt  time.Time           `json:"lastUpdatedAt"`
+	TTLMs          *int64              `json:"ttlMs"`
+	PollIntervalMs int64               `json:"pollIntervalMs,omitempty"` // how long the server asks to wait before the next Get
+	InputRequests  mcp.InputRequestMap `json:"inputRequests,omitempty"`  // what a task that waits for input asks
+	Result         *mcp.CallToolResult `json:"result,omitempty"`         // of a completed task
+	Error          *jsonrpc.Error      `json:"error,omitempty"`          // of a failed task
 }
 
 // taskWire is a task in a request's result, as MCP writes it.
 type taskWire struct {
 	mcp.ResultBase
+	DetailedTask
 
-	ResultType     string                     `json:"resultType"`
-	TaskID         string                     `json:"taskId"`
-	Status         TaskStatus                 `json:"status"`
-	StatusMessage  string                     `json:"statusMessage,omitempty"`
-	CreatedAt      time.Time                  `json:"createdAt"`
-	LastUpdatedAt  time.Time                  `json:"lastUpdatedAt"`
-	TTLMs          *int64                     `json:"ttlMs"`
-	PollIntervalMs int64                      `json:"pollIntervalMs,omitempty"`
-	InputRequests  map[string]json.RawMessage `json:"inputRequests,omitempty"`
-	Result         *mcp.CallToolResult        `json:"result,omitempty"`
-	Error          *jsonrpc.Error             `json:"error,omitempty"`
+	ResultType string `json:"resultType"`
 }
 
 // outcome returns the result of a task that has ended or waits for input, or how it ended without one.
-func (t *taskWire) outcome(app string) (*mcp.CallToolResult, error) {
+func (t *DetailedTask) outcome(app string) (*mcp.CallToolResult, error) {
 	switch {
 	case t.Status == TaskCompleted && t.Result != nil:
 		return t.Result, nil
@@ -210,14 +268,14 @@ func (t *taskWire) outcome(app string) (*mcp.CallToolResult, error) {
 }
 
 // task asks once how a task is.
-func (p *peer) task(ctx context.Context, id string) (*taskWire, error) {
+func (p *peer) task(ctx context.Context, id string) (*DetailedTask, error) {
 	raw, err := p.request(ctx, "tasks/get", id, map[string]any{"taskId": id})
 	if err != nil {
 		return nil, err
 	}
-	task := new(taskWire)
+	task := new(DetailedTask)
 	if err := json.Unmarshal(raw, task); err != nil {
-		return nil, fmt.Errorf("%s: tasks/get: %w", p.name, err)
+		return nil, refusal{fmt.Errorf("%s: tasks/get: %w", p.name, err)}
 	}
 	return task, nil
 }
@@ -360,7 +418,7 @@ func started(function, id string) *mcp.CallToolResult {
 }
 
 func taskAt(id string, began int64, resultType string) *taskWire {
-	return &taskWire{ResultType: resultType, TaskID: id, Status: TaskWorking, CreatedAt: time.UnixMilli(began).UTC(), LastUpdatedAt: time.Now().UTC()}
+	return &taskWire{ResultType: resultType, DetailedTask: DetailedTask{TaskID: id, Status: TaskWorking, CreatedAt: time.UnixMilli(began).UTC(), LastUpdatedAt: time.Now().UTC()}}
 }
 
 type taskParams struct {

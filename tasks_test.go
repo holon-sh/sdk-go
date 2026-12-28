@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -249,7 +250,7 @@ func TestTaskThatAsksFirst(t *testing.T) {
 }
 
 // caller connects to app as another app does. It asks answer first, which returns true if it answered in app's place.
-func caller(t *testing.T, app *holon.App, answer func(w http.ResponseWriter, r *http.Request, asked message) bool) *mcp.ClientSession {
+func caller(t *testing.T, app *holon.App, answer func(w http.ResponseWriter, r *http.Request, asked message) bool, opts ...holon.ConnectOption) *mcp.ClientSession {
 	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
 	return inMemory(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -262,7 +263,7 @@ func caller(t *testing.T, app *holon.App, answer func(w http.ResponseWriter, r *
 			r.Header.Set("Txn-Token", token(`{"sub_id":{"iss":"i","sub":"alice"}}`))
 			app.Handler(true).ServeHTTP(w, r)
 		}
-	}))
+	}), opts...)
 }
 
 func TestTaskBetweenApps(t *testing.T) {
@@ -289,6 +290,56 @@ func TestTaskBetweenApps(t *testing.T) {
 	if _, err := holon.StartTask(t.Context(), session, "hello", shopIn{"sf"}, hello); err == nil || err.Error() != "shop.hello ran, but not as a task" {
 		t.Errorf("start of a function that is no task: %v", err)
 	}
+	if task, err := holon.StartTask(t.Context(), session, "export", shopIn{"closed"}, decodeCall[exported]("export")); err == nil || err.Error() != "export: The store is closed." {
+		t.Errorf("start that is refused: %v, %v", task, err)
+	}
+
+	// MCP's own calls return what the app answers: the result of a function that is no task, or else the task.
+	tasks := holon.MCPTasks{Caller: session}
+	greeted, none, err := tasks.Start(t.Context(), &mcp.CallToolParams{Name: "hello", Arguments: shopIn{"sf"}})
+	if out, _ := hello(greeted); err != nil || none != nil || out.URL != "/hello" {
+		t.Errorf("MCP start of a function that is no task: %+v, %v, %v", greeted, none, err)
+	}
+	if refused, none, err := tasks.Start(t.Context(), &mcp.CallToolParams{Name: "export", Arguments: shopIn{"closed"}}); err != nil || none != nil || !refused.IsError || text(refused) != "The store is closed." {
+		t.Errorf("MCP start that is refused: %+v, %v, %v", refused, none, err)
+	}
+	result, begun, err := tasks.Start(t.Context(), &mcp.CallToolParams{Name: "export", Arguments: shopIn{"la"}})
+	if err != nil || result != nil || !strings.HasPrefix(begun.TaskID, "export:") || begun.Status != holon.TaskWorking || begun.CreatedAt.IsZero() {
+		t.Fatalf("MCP start of a task: %+v, %+v, %v", result, begun, err)
+	}
+	asked = nil
+	if working, err := tasks.Get(t.Context(), begun.TaskID); err != nil || working.TaskID != begun.TaskID || working.Status != holon.TaskWorking || working.StatusMessage != "Half done" || working.Result != nil {
+		t.Errorf("MCP get of a working task: %+v, %v", working, err)
+	}
+	app.exports.Store("la user:i:alice", &state{Status: holon.TaskCompleted, Value: exported{"/la"}})
+	done, err := tasks.Get(t.Context(), begun.TaskID)
+	if err != nil || done.Status != holon.TaskCompleted || done.Result == nil {
+		t.Fatalf("MCP get of a completed task: %+v, %v", done, err)
+	}
+	if out, err := hello(done.Result); err != nil || out.URL != "/la" || !slices.Equal(asked, []string{"tasks/get " + begun.TaskID, "tasks/get " + begun.TaskID}) {
+		t.Errorf("MCP get of a completed task: %v, %v, sent %q", out, err, asked)
+	}
+	_, stopped, err := tasks.Start(t.Context(), &mcp.CallToolParams{Name: "export", Arguments: shopIn{"ny"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tasks.Cancel(t.Context(), stopped.TaskID); err != nil {
+		t.Errorf("MCP cancel: %v", err)
+	}
+	if after, err := tasks.Get(t.Context(), stopped.TaskID); err != nil || after.Status != holon.TaskCancelled {
+		t.Errorf("MCP get of a cancelled task: %+v, %v", after, err)
+	}
+	// A call that an elicitation handler makes while a task starts waits for its own task.
+	asking := caller(t, app.App, func(http.ResponseWriter, *http.Request, message) bool { return false },
+		holon.WithElicitation(func(ctx context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			if out, err := export(ctx, session, shopIn{"sf"}); err != nil || out.URL != "/sf" {
+				t.Errorf("plain call from an elicitation handler: %v, %v", out, err)
+			}
+			return &mcp.ElicitResult{Action: "accept"}, nil
+		}))
+	if _, wiped, err := (holon.MCPTasks{Caller: asking}).Start(t.Context(), &mcp.CallToolParams{Name: "wipe", Arguments: shopIn{"sf3"}}); err != nil || wiped == nil || !strings.HasPrefix(wiped.TaskID, "wipe:") {
+		t.Errorf("MCP start that asks first: %+v, %v", wiped, err)
+	}
 
 	// Client-side cancel effect enforcement uses the task tool's own declared effect.
 	auditStarted, err := holon.StartTask(t.Context(), session, "audit", shopIn{"sf"}, decodeCall[exported]("audit"))
@@ -308,8 +359,12 @@ func TestTaskBetweenApps(t *testing.T) {
 		// Unprefixed ID falls back to the handle's tool name ("export").
 		cancelFallbackErr := holon.TaskOf(session, "export", "raw-id", decodeCall[exported]("export")).Cancel(ctx)
 		cancelReadErr := holon.TaskOf(session, "audit", auditStarted.ID(), decodeCall[exported]("audit")).Cancel(ctx)
-		return "", &holon.ToolError{Message: fmt.Sprintf("start=%v|cancelWrite=%v|cancelMismatched=%v|cancelFallback=%v|cancelRead=%v",
-			startErr, cancelWriteErr, cancelMismatchedErr, cancelFallbackErr, cancelReadErr)}
+		// MCP's own calls are held to the same rule, by the tool that the call or the task's ID names.
+		_, _, mcpStartErr := tasks.Start(ctx, &mcp.CallToolParams{Name: "export", Arguments: in})
+		mcpCancelErr := tasks.Cancel(ctx, exportStarted.ID())
+		mcpCancelReadErr := tasks.Cancel(ctx, auditStarted.ID())
+		return "", &holon.ToolError{Message: fmt.Sprintf("start=%v|cancelWrite=%v|cancelMismatched=%v|cancelFallback=%v|cancelRead=%v|mcpStart=%v|mcpCancel=%v|mcpCancelRead=%v",
+			startErr, cancelWriteErr, cancelMismatchedErr, cancelFallbackErr, cancelReadErr, mcpStartErr, mcpCancelErr, mcpCancelReadErr)}
 	})
 	nonDestructive := web.Fn.Write("non_destructive", "Try task cancels from non-destructive write.", func(ctx context.Context, _ struct{}) (string, error) {
 		cancelExportErr := holon.TaskOf(session, "export", exportStarted.ID(), decodeCall[exported]("export")).Cancel(ctx)
@@ -323,7 +378,10 @@ func TestTaskBetweenApps(t *testing.T) {
 		!strings.Contains(err.Error(), "cancelWrite=reads is declared read and called shop.export") ||
 		!strings.Contains(err.Error(), "cancelMismatched=reads is declared read and called shop.export") ||
 		!strings.Contains(err.Error(), "cancelFallback=reads is declared read and called shop.export") ||
-		!strings.Contains(err.Error(), "cancelRead=<nil>") {
+		!strings.Contains(err.Error(), "cancelRead=<nil>") ||
+		!strings.Contains(err.Error(), "mcpStart=reads is declared read and called shop.export") ||
+		!strings.Contains(err.Error(), "mcpCancel=reads is declared read and called shop.export") ||
+		!strings.Contains(err.Error(), "mcpCancelRead=<nil>") {
 		t.Errorf("read caller task effect check: %v", err)
 	}
 	if _, err := holontest.Call(t.Context(), webClient, nonDestructive, struct{}{}); err == nil ||
@@ -591,6 +649,62 @@ func TestTaskHoldReleasesOnSIGTERMAndEmitsProgress(t *testing.T) {
 	}
 }
 
+// A server that is no Holon app answers a start with a task of its own making, which asks for input.
+func TestMCPTasks(t *testing.T) {
+	var sent []string
+	session := caller(t, nil, func(w http.ResponseWriter, r *http.Request, asked message) bool {
+		delete(asked.Params, "_meta")
+		params, _ := json.Marshal(asked.Params)
+		sent = append(sent, fmt.Sprintf("%s %s %s", asked.Method, r.Header.Get("Mcp-Name"), params))
+		answer := object{}
+		switch asked.Method {
+		case "tools/call":
+			answer = object{"resultType": "task", "taskId": "7", "status": "working", "statusMessage": "Queued", "ttlMs": 60000, "pollIntervalMs": 250,
+				"createdAt": "2026-12-28T01:00:00Z", "lastUpdatedAt": "2026-12-28T01:00:01Z"}
+		case "tasks/get":
+			answer = object{"taskId": "7", "status": "input_required", "createdAt": "2026-12-28T01:00:00Z", "lastUpdatedAt": "2026-12-28T01:00:02Z", "ttlMs": nil,
+				"inputRequests": object{"size": object{"method": "elicitation/create", "params": object{"mode": "url", "message": "Which size?"}}}}
+			if len(sent) > 3 {
+				answer = object{"taskId": "7", "status": "failed", "error": rpcError{Code: -32000, Message: "It broke."}}
+			}
+		}
+		respond(w, message{ID: asked.ID, Result: answer})
+		return true
+	})
+	tasks := holon.MCPTasks{Caller: session}
+	result, task, err := tasks.Start(t.Context(), &mcp.CallToolParams{Name: "export", Arguments: map[string]any{"store": "sf"}})
+	if err != nil || result != nil || task.TaskID != "7" || task.Status != holon.TaskWorking || task.StatusMessage != "Queued" || task.PollIntervalMs != 250 ||
+		task.TTLMs == nil || *task.TTLMs != 60000 || !task.CreatedAt.Equal(time.Date(2026, 12, 28, 1, 0, 0, 0, time.UTC)) || !task.LastUpdatedAt.Equal(time.Date(2026, 12, 28, 1, 0, 1, 0, time.UTC)) {
+		t.Fatalf("start: %+v, %+v, %v", result, task, err)
+	}
+	asks, err := tasks.Get(t.Context(), "7")
+	if err != nil || asks.Status != holon.TaskInputRequired || asks.TTLMs != nil {
+		t.Fatalf("get of a task that asks: %+v, %v", asks, err)
+	}
+	if question, ok := asks.InputRequests["size"].(*mcp.ElicitParams); !ok || question.Message != "Which size?" {
+		t.Errorf("what the task asks: %+v", asks.InputRequests)
+	}
+	if err := tasks.Update(t.Context(), "7", mcp.InputResponseMap{"size": &mcp.ElicitResult{Action: "accept", Content: map[string]any{"size": "L"}}}); err != nil {
+		t.Errorf("update: %v", err)
+	}
+	if failed, err := tasks.Get(t.Context(), "7"); err != nil || failed.Status != holon.TaskFailed || failed.Error == nil || failed.Error.Message != "It broke." {
+		t.Errorf("get of a failed task: %+v, %v", failed, err)
+	}
+	if err := tasks.Cancel(t.Context(), "7"); err != nil {
+		t.Errorf("cancel: %v", err)
+	}
+	want := []string{
+		`tools/call export {"arguments":{"store":"sf"},"name":"export"}`,
+		`tasks/get 7 {"taskId":"7"}`,
+		`tasks/update 7 {"inputResponses":{"size":{"action":"accept","content":{"size":"L"}}},"taskId":"7"}`,
+		`tasks/get 7 {"taskId":"7"}`,
+		`tasks/cancel 7 {"taskId":"7"}`,
+	}
+	if !slices.Equal(sent, want) {
+		t.Errorf("sent %q, want %q", sent, want)
+	}
+}
+
 func TestTaskAnswers(t *testing.T) {
 	for name, tc := range map[string]struct {
 		answers []any // each a status of the HTTP response, a task, or nil for a lost connection
@@ -598,11 +712,12 @@ func TestTaskAnswers(t *testing.T) {
 	}{
 		"lost answers": {[]any{503, nil, object{"status": "working", "pollIntervalMs": 5},
 			object{"status": "completed", "result": object{"content": []any{}, "structuredContent": object{"url": "/sf"}}}}, "/sf <nil>"},
-		"refused":        {[]any{403}, "rejected by transport"},
-		"protocol error": {[]any{object{"status": "failed", "error": rpcError{Code: -32000, Message: "It broke."}}}, "It broke."},
-		"no result":      {[]any{object{"status": "completed"}}, "nothing to go with it"},
-		"cancelled":      {[]any{object{"status": "cancelled", "inputRequests": nil}}, "cancelled"},
-		"question":       {[]any{object{"status": "input_required", "inputRequests": object{"connect": object{"method": "elicitation/create", "params": object{"mode": "url", "message": "Connect."}}}}}, "export asks"},
+		"refused":          {[]any{403}, "rejected by transport"},
+		"protocol error":   {[]any{object{"status": "failed", "error": rpcError{Code: -32000, Message: "It broke."}}}, "It broke."},
+		"no result":        {[]any{object{"status": "completed"}}, "nothing to go with it"},
+		"cancelled":        {[]any{object{"status": "cancelled", "inputRequests": nil}}, "cancelled"},
+		"question":         {[]any{object{"status": "input_required", "inputRequests": object{"connect": object{"method": "elicitation/create", "params": object{"mode": "url", "message": "Connect."}}}}}, "export asks"},
+		"unknown question": {[]any{object{"status": "input_required", "inputRequests": object{"pay": object{"method": "payment/create"}}}}, `unsupported InputRequest method: "payment/create"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			session := caller(t, nil, func(w http.ResponseWriter, _ *http.Request, asked message) bool {

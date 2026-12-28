@@ -81,6 +81,7 @@
 //	}
 //
 // They return a [Task] and an [Event], and are built on [StartTask], [TaskOf], [Watch], [EventNow] and [SubscribeEvent].
+// For a server without a generated client, [MCPTasks] has MCP's own task calls.
 //
 // A call is made for whoever made the request that ctx belongs to, until that request ends and for at most five
 // minutes. [ActAs] and [AsApp] choose someone else, or no one.
