@@ -5,16 +5,87 @@
 //	import holon "github.com/holon-sh/sdk-go"
 //
 // An app is made with [NewApp], declares functions through [App.Fn], tasks through [App.Task], and event sources
-// through [App.Event], and is served with [App.Serve]. [Fn] declares reads, which change nothing, and writes, which
-// may destroy something unless chained with [WriteFn.NonDestructive]. A function learns who called it from [Context]
-// or [Owner]. Callers see an error a function returns only if it is a [ToolError]; any other is redacted. If an input
-// type has a Validate() error method, it runs before the function, and callers see its error.
+// through [App.Event], and is served with [App.Serve]. The guide to building one is at https://holonlabs.ai/docs/.
 //
-// Every read can be watched: a watcher reads again when a write ends or the app calls [App.Changed].
+// # Functions
 //
-// [Connect] opens a session with an MCP server the app requires, and [ActAs] and [AsApp] choose whom its calls are
-// made for. Through the clients that "holon types generate" writes, a session also starts another app's tasks
-// ([StartTask], [TaskOf]), watches its reads ([Watch]), and subscribes to its events ([EventNow], [SubscribeEvent]).
+// [Fn] declares reads, which change nothing, and writes, which may destroy something unless chained with
+// [WriteFn.NonDestructive]. A function takes a context and a struct, or struct{} if it needs no input, and returns a
+// value and an error. [Void] adapts one that returns only an error.
+//
+// Callers see the input as a JSON schema, made from the struct's fields. A field has the name in its json tag, is
+// optional if that says omitempty or omitzero, and is described by its jsonschema tag. The tags min, max, minLength,
+// maxLength, pattern, format, minItems, maxItems and enum limit its values:
+//
+//	type OrderInput struct {
+//		Item  string `json:"item" minLength:"1" jsonschema:"what to order"`
+//		Count int    `json:"count,omitempty" min:"1" max:"100"`
+//		Size  string `json:"size" enum:"small,large"`
+//	}
+//
+// If the type has a Validate() error method, it runs after those checks and before the function, and callers see its
+// error. Of the errors that the function itself returns, they see only a [ToolError]. Any other is written to the app's
+// logs, and callers get an ID to find it by.
+//
+// Package [github.com/holon-sh/sdk-go/files] has the types of a function that takes or returns files.
+//
+// # Who called
+//
+// A function learns who called it from [Context], or from [Owner] for a name under which to keep what belongs to
+// them.
+//
+// # Tasks
+//
+// A task is work that goes on after the call that started it, such as an export or an agent's run. It is declared through
+// [App.Task] with two functions: one that starts the work and returns its ID, and one that returns where it is. The work
+// is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or ends it, so
+// keep what must survive in a database.
+//
+// A client that knows MCP's tasks gets the ID at once. For any other client the call waits up to 45 seconds for the
+// result, and then answers with the error "Still running. It goes on; do not start it again." The call answers that
+// early when the app is told to stop, and the work goes on for as long as the app keeps it going.
+//
+// # Watching
+//
+// Every read can be watched, with nothing declared: a watcher reads again when a write ends or the app calls
+// [App.Changed].
+//
+// # Calling other apps
+//
+// [Connect] opens a session with an MCP server that the app's server.json requires. "holon types generate" writes a
+// typed client for it into the package holon/<name> of the app's module, with these methods for a function orders, a
+// task export_orders and an event order_placed:
+//
+//	session, err := holon.Connect(ctx, "shop")
+//	if err != nil {
+//		return err
+//	}
+//	defer session.Close()
+//	client := shop.Client{Caller: session}
+//
+//	// Call a function, or run a task to its end.
+//	orders, err := client.Orders(ctx, shop.OrdersInput{})
+//	export, err := client.ExportOrders(ctx, shop.ExportOrdersInput{})
+//
+//	// Start a task, and come back to it later by its ID.
+//	started, err := client.StartExportOrders(ctx, shop.ExportOrdersInput{})
+//	export, err = client.ExportOrdersTask(started.ID()).Result(ctx)
+//
+//	// Get a read's answer now and each time it changes.
+//	for orders, err := range client.WatchOrders(ctx, shop.OrdersInput{}) {
+//	}
+//
+//	// Get the events after a cursor. Save event.Cursor to go on from there.
+//	since, err := client.OrderPlacedNow(ctx, shop.OrderPlacedInput{Store: "berlin"})
+//	for event, err := range client.SubscribeOrderPlaced(ctx, shop.OrderPlacedInput{Store: "berlin"}, since) {
+//	}
+//
+// They return a [Task] and an [Event], and are built on [StartTask], [TaskOf], [Watch], [EventNow] and [SubscribeEvent].
+//
+// A call is made for whoever made the request that ctx belongs to, until that request ends and for at most five
+// minutes. [ActAs] and [AsApp] choose someone else, or no one.
+//
+// # Testing
 //
 // Package [github.com/holon-sh/sdk-go/holontest] calls an app's functions and tasks in tests.
 package holon

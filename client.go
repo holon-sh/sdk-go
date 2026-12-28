@@ -38,7 +38,8 @@ var direct = &http.Transport{
 	ExpectContinueTimeout: 1 * time.Second,
 }
 
-// ErrNotBound is the error a call wraps when the environment names no endpoint for a dependency.
+// ErrNotBound is the error a call wraps when the environment names no endpoint for a dependency. That is so when the holon
+// command starts an app only to read its functions, so an app must not exit on it.
 var ErrNotBound error = refusal{errors.New("not bound")}
 
 // ConnectOption configures [Connect].
@@ -317,8 +318,9 @@ type actingKey struct{}
 // ActAsOption configures [ActAs].
 type ActAsOption func(*acting)
 
-// ActAs returns a context in which calls to other apps are made for subject, a person's principal subject, the subject
-// of [RFC 8693 §2.1].
+// ActAs returns a context in which calls to other apps are made for a person who need not be there, once they have
+// allowed it. subject is the [Principal.Subject] that the app read from an earlier request of theirs, and the subject of
+// [RFC 8693 §2.1]. Never take it from an input.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
 func ActAs(ctx context.Context, subject string, opts ...ActAsOption) context.Context {
@@ -329,7 +331,8 @@ func ActAs(ctx context.Context, subject string, opts ...ActAsOption) context.Con
 	return context.WithValue(ctx, actingKey{}, a)
 }
 
-// WithActor names app, when it is not this app, as the one acting for the subject, the actor of [RFC 8693 §2.1].
+// WithActor names app, when it is not this app, as the one acting for the subject, the actor of [RFC 8693 §2.1]. Its
+// server.json lets this app act for it with mayAct.
 // An empty app omits the actor header.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
@@ -337,7 +340,8 @@ func WithActor(app string) ActAsOption {
 	return func(a *acting) { a.actor = strings.TrimSpace(app) }
 }
 
-// AsApp returns a context in which calls to other apps are made as this app alone, carrying no person.
+// AsApp returns a context in which calls to other apps are made as this app alone, carrying no person. Use it for an
+// answer that is the same for everyone, and to watch or subscribe in the background.
 func AsApp(ctx context.Context) context.Context {
 	return context.WithValue(ctx, actingKey{}, &acting{asApp: true})
 }

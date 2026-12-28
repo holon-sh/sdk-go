@@ -4,6 +4,35 @@
 // [New] serves the app in memory, as the platform would, until the test ends. [Call] and [CallConfirmed] invoke a
 // declared function or await a declared task, [Start] and [StartConfirmed] start a task without waiting, and [Task]
 // inspects a task by ID.
+//
+// A test passes the declared function itself, so keep what [holon.Fn] returns. For an app with a function price_of and one
+// remove, which asks its caller to type the item's name:
+//
+//	package main
+//
+//	import (
+//		"errors"
+//		"testing"
+//
+//		holon "github.com/holon-sh/sdk-go"
+//		"github.com/holon-sh/sdk-go/holontest"
+//	)
+//
+//	func TestRemove(t *testing.T) {
+//		app := holon.NewApp(holon.AppConfig{Name: "com.example/shop", Version: "0.1.0", Description: "A shop"})
+//		priceOf := app.Fn.Read("price_of", "Look up what an item costs.", findPrice)
+//		remove := app.Fn.Write("remove", "Stop selling an item.", holon.Void(removeItem)).Confirm(confirmRemove)
+//		ada := holontest.New(t, app, holontest.As("ada"))
+//
+//		tea := Item{Item: "tea"}
+//		if _, err := holontest.CallConfirmed(t.Context(), ada, remove, tea, "Stop selling tea?", "tea"); err != nil {
+//			t.Fatal(err)
+//		}
+//		_, err := holontest.Call(t.Context(), ada, priceOf, tea)
+//		if refusal, ok := errors.AsType[*holon.ToolError](err); !ok || refusal.Message != "tea is not on sale." {
+//			t.Errorf("price_of a removed item: %v", err)
+//		}
+//	}
 package holontest
 
 import (
