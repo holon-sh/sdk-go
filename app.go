@@ -457,7 +457,12 @@ func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, 
 	case ctx.Err() != nil:
 		shown = &ToolError{Message: tool + " was cancelled."}
 	default:
-		ref := uuid.New()
+		ref := uuid.New().String()
+		if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
+			if trace := strings.Split(scope.trace.Get("Traceparent"), "-"); len(trace) == 4 {
+				ref = trace[1]
+			}
+		}
 		slog.ErrorContext(ctx, tool+" failed", "reference", ref, "cause", fmt.Sprintf("%.4096v", err))
 		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref)}
 	}

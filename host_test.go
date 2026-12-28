@@ -411,6 +411,14 @@ func TestRequestContext(t *testing.T) {
 		}
 		wg.Wait()
 	})
+	t.Run("a failure is logged under its trace", func(t *testing.T) {
+		hosted.Fn.Read("broken", "Fail.", func(context.Context, struct{}) (string, error) { return "", errors.New("no such table") })
+		const trace = "0af7651916cd43dd8448eb211c80319c"
+		_, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {"00-" + trace + "-b7ad6b7169203331-01"}}, "broken")
+		if err == nil || !strings.Contains(err.Error(), "under "+trace+".") {
+			t.Errorf("failure = %v, want it under %s", err, trace)
+		}
+	})
 	t.Run("expired context fails locally", func(t *testing.T) {
 		hosted.Fn.Read("call", "Call another app.", func(ctx context.Context, _ struct{}) (credentials, error) {
 			return readFrom(ctx, shared)
