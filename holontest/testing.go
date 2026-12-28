@@ -236,10 +236,7 @@ func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
 		return out, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
 	}
 	rt := reflect.TypeFor[Out]()
-	switch rt {
-	case reflect.TypeFor[struct{}]():
-		return out, nil
-	case reflect.TypeFor[files.File]():
+	if rt == reflect.TypeFor[files.File]() {
 		returned := files.Downloads(res)
 		if len(returned) != 1 {
 			return out, fmt.Errorf("the result holds %d files, not one", len(returned))
