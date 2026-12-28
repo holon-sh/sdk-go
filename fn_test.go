@@ -186,6 +186,15 @@ func TestInvalidFunctions(t *testing.T) {
 		{answering[struct{ Yes, No bool }](), "is not a struct with one field"},
 		{answering[struct{ *sample }](), "is not a struct with one field"},
 		{answering[struct{ Question *string }](), "needs another name than Question"},
+		{func(app *holon.App) {
+			type survey struct {
+				Question holon.TaskID
+				State    holon.TaskState
+			}
+			app.Task(app.Fn.Write("f", "T.", func(context.Context, sample) (survey, error) { return survey{}, nil }),
+				app.Fn.Read("get", "T.", func(context.Context, struct{ Question holon.TaskID }) (*survey, error) { return nil, nil })).
+				Update("answer", "T.", func(context.Context, survey, struct{ Yes bool }) error { return nil })
+		}, "ID needs another name than Question"},
 		{answering[struct{ Sizes *[]string }](), "asks for Sizes, which a form can't"},
 		{answering[struct {
 			Code *string `pattern:"[A-Z]+"`

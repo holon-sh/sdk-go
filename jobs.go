@@ -436,6 +436,8 @@ func (j *jobs) answerTo(name string, takes reflect.Type, input *jsonschema.Schem
 		return refuse("holds neither a bool nor a pointer, which is nil when the person declines")
 	case slices.ContainsFunc([]string{j.id, "question_id", "question"}, func(name string) bool { return strings.EqualFold(name, a.field) }):
 		return refuse("needs another name than " + a.field)
+	case strings.EqualFold(j.id, "question_id") || strings.EqualFold(j.id, "question"):
+		return refuse("answers a question of a job, whose ID needs another name than " + j.id)
 	}
 	a.form = &jsonschema.Schema{Type: "object", Properties: map[string]*jsonschema.Schema{}}
 	if !a.yesOrNo {
