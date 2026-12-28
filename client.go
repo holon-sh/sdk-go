@@ -243,10 +243,10 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
 			}
 		case "tools/call":
-			session, fromClient := request.GetSession().(*mcp.ClientSession)
-			params, named := request.GetParams().(*mcp.CallToolParams)
-			if !fromClient || !named {
-				return nil, fmt.Errorf("holon: cannot check a tools/call from %T with %T", request.GetSession(), request.GetParams())
+			session := request.GetSession().(*mcp.ClientSession)
+			params, ok := request.GetParams().(*mcp.CallToolParams)
+			if !ok { // from [mcp.CallCustomMethod]
+				return nil, fmt.Errorf("holon: cannot check a tools/call with %T", request.GetParams())
 			}
 			sent, err := p.outgoing(ctx, session, params)
 			if err != nil {
@@ -372,7 +372,7 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		r.Header.Set(txnTokenHeader, scope.token)
 	}
-	if t.token != "" && ctx.Value(holonKey{}) == nil {
+	if t.token != "" && ctx.Value(holonKey{}) != true {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
 	}
 	return direct.RoundTrip(r)

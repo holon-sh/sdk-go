@@ -115,7 +115,7 @@ func Context(ctx context.Context) RequestContext {
 // asking the caller to sign in first.
 func Owner(ctx context.Context) (string, error) {
 	who := Context(ctx)
-	if who.Principal != nil && who.Principal.Issuer != "" && who.Principal.Subject != "" {
+	if who.Principal != nil {
 		return "user:" + who.Principal.Issuer + ":" + who.Principal.Subject, nil
 	}
 	if who.Caller != nil {
