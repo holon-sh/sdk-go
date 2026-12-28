@@ -62,19 +62,6 @@ func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 	return func(c *connecting) { c.elicit = handler }
 }
 
-type closeTrack struct {
-	mcp.Transport
-	closed *atomic.Bool
-}
-
-func (t closeTrack) Connect(ctx context.Context) (mcp.Connection, error) {
-	conn, err := t.Transport.Connect(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return closeConn{conn, t.closed}, nil
-}
-
 type closeConn struct {
 	mcp.Connection
 	closed *atomic.Bool
@@ -142,15 +129,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
 	}
 	client.AddSendingMiddleware(p.middleware)
-	session, err := client.Connect(context.WithValue(ctx, connectingKey{}, true), closeTrack{
-		Transport: &mcp.StreamableClientTransport{
-			Endpoint:     endpoint,
-			HTTPClient:   httpClient,
-			MaxRetries:   -1,
-			MaxEventSize: -1,
-		},
-		closed: &p.closed,
-	}, nil)
+	session, err := client.Connect(context.WithValue(ctx, connectingKey{}, true), p, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -171,6 +150,15 @@ type peer struct {
 	openMeta map[string]any
 	closed   atomic.Bool
 	effects  sync.Map // effect by tool name
+}
+
+// Connect opens the connection that the peer's session uses, and records when the session closes it.
+func (p *peer) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := (&mcp.StreamableClientTransport{Endpoint: p.endpoint, HTTPClient: p.http, MaxRetries: -1, MaxEventSize: -1}).Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return closeConn{conn, &p.closed}, nil
 }
 
 func (p *peer) effect(tool string) (does effect, listed bool) {
