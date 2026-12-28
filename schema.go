@@ -23,23 +23,16 @@ import (
 	strictschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-const (
-	supportedConstraintTags = "min, max, minLength, maxLength, pattern, format, minItems, maxItems, enum, accept, maxSize"
-	maxExactJSONInt         = 1 << 53
-)
+const maxExactJSONInt = 1 << 53
 
 var (
 	// structTagPairRe matches the key:"value" pair a struct tag starts with, by the grammar of [reflect.StructTag].
 	structTagPairRe = regexp.MustCompile(`(?s)^ *([^\x00-\x20\x7f:"]+):"(?:[^"\\]|\\.)*"`)
-	// constraintTags maps lowercase constraint tag names to their exact casing, or "" if unsupported.
-	constraintTags = map[string]string{
-		"min": "min", "max": "max", "minlength": "minLength", "maxlength": "maxLength",
-		"pattern": "pattern", "format": "format", "minitems": "minItems", "maxitems": "maxItems",
-		"enum": "enum", "accept": "accept", "maxsize": "maxSize",
-		"minimum": "", "maximum": "", "exclusiveminimum": "", "exclusivemaximum": "",
-		"multipleof": "", "regex": "", "regexp": "", "uniqueitems": "",
-		"minproperties": "", "maxproperties": "", "default": "", "const": "",
-	}
+	constraintTags  = []string{"min", "max", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems", "enum", "accept", "maxSize"}
+	// knownTags adds names from JSON Schema and other libraries. A tag that is like one of these but is not a constraint tag
+	// would do nothing, so it is refused.
+	knownTags = append(slices.Clone(constraintTags), "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+		"multipleOf", "regex", "regexp", "uniqueItems", "minProperties", "maxProperties", "default", "const")
 	validFormats = []string{
 		"date-time", "date", "time", "duration", "email",
 		"hostname", "ipv4", "ipv6", "uri", "uri-reference", "uuid",
@@ -195,8 +188,9 @@ func isText(rt reflect.Type) bool {
 func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where string, isOutput bool) error {
 	rest := string(sf.Tag)
 	for pair := structTagPairRe.FindStringSubmatch(rest); pair != nil; pair = structTagPairRe.FindStringSubmatch(rest) {
-		if canonical, known := constraintTags[strings.ToLower(pair[1])]; known && pair[1] != canonical {
-			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: %s)", where, pair[1], supportedConstraintTags)
+		isTag := func(tag string) bool { return strings.EqualFold(tag, pair[1]) }
+		if !slices.Contains(constraintTags, pair[1]) && slices.ContainsFunc(knownTags, isTag) {
+			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: %s)", where, pair[1], strings.Join(constraintTags, ", "))
 		}
 		rest = rest[len(pair[0]):]
 	}

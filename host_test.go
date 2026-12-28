@@ -479,6 +479,9 @@ func TestPeerCalls(t *testing.T) {
 			return response, err
 		})
 	}))
+	if _, err := mcp.CallCustomMethod[*mcp.CallToolParamsRaw, *mcp.CallToolResult](t.Context(), session, "tools/call", &mcp.CallToolParamsRaw{Name: "read"}); err == nil || !strings.Contains(err.Error(), "cannot check") {
+		t.Errorf("a call that cannot be checked: %v", err)
+	}
 	if got, err := readFrom(holon.ActAs(t.Context(), "   "), session); err == nil {
 		t.Errorf("blank subject: %+v", got)
 	}

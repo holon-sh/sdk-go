@@ -70,12 +70,8 @@ func (p *peer) open(ctx context.Context, endpoint, method, name string, params m
 	if err != nil {
 		return nil, err
 	}
-	if endpoint != p.endpoint {
-		ctx = context.WithValue(ctx, holonKey{}, true)
-	}
-	if name != "" {
-		ctx = context.WithValue(ctx, mcpNameKey{}, name)
-	}
+	ctx = context.WithValue(ctx, holonKey{}, endpoint != p.endpoint)
+	ctx = context.WithValue(ctx, mcpNameKey{}, name)
 	conn, err := (&mcp.StreamableClientTransport{
 		Endpoint: endpoint, HTTPClient: p.http, MaxRetries: -1, MaxEventSize: -1, DisableStandaloneSSE: true,
 	}).Connect(ctx)
@@ -171,7 +167,7 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 }
 
 type (
-	// holonKey marks a request that goes to Holon and not to the app itself, whose token it leaves out.
+	// holonKey carries whether a request goes to Holon and not to the app itself, whose token it then leaves out.
 	holonKey struct{}
 	// mcpNameKey carries the [Mcp-Name] header value for methods the MCP client does not name itself.
 	//
