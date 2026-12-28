@@ -30,7 +30,7 @@ const (
 // ErrTaskCancelled says that the task was cancelled.
 var ErrTaskCancelled = errors.New("the task was cancelled")
 
-// TaskStatus is one of [TaskWorking], [TaskCompleted], [TaskFailed] and [TaskCancelled].
+// TaskStatus is one of [TaskWorking], [TaskInputRequired], [TaskCompleted], [TaskFailed] and [TaskCancelled].
 type TaskStatus string
 
 const (
@@ -38,7 +38,7 @@ const (
 	TaskCompleted TaskStatus = "completed"
 	TaskFailed    TaskStatus = "failed"
 	TaskCancelled TaskStatus = "cancelled"
-	// TaskInputRequired is the status of a [DetailedTask] that waits for answers. A status callback can't return it.
+	// TaskInputRequired is the status of a task that waits for the answers to its [TaskState.InputRequests].
 	TaskInputRequired TaskStatus = "input_required"
 )
 
@@ -47,14 +47,17 @@ const (
 // so it should hold the ID to ask again with.
 type TaskState[Out any] struct {
 	Status  TaskStatus
-	Message string // how far a working task is, or why a task failed
+	Message string // how far a working task is, what a waiting one waits for, or why a task failed
 	Value   Out    // what callers get of a completed task
+	// InputRequests is what a task with [TaskInputRequired] asks, as MCP writes it.
+	InputRequests mcp.InputRequestMap
 }
 
 type taskFuncs struct {
 	output func(name string) (output, error)
 	get    func(context.Context, string) (*TaskState[any], error)
 	cancel func(context.Context, string) error
+	update func(context.Context, string, mcp.InputResponseMap) error
 }
 
 // ToolCaller calls a server's tools. The one that the clients of holon types generate need for tasks, watches and events is
@@ -98,22 +101,17 @@ func (t MCPTasks) Get(ctx context.Context, taskID string) (*DetailedTask, error)
 
 // Update answers what a task that waits for input asked.
 func (t MCPTasks) Update(ctx context.Context, taskID string, responses mcp.InputResponseMap) error {
-	p, _, err := peerOf(t.Caller)
-	if err != nil {
-		return err
-	}
-	_, err = p.request(ctx, "tasks/update", taskID, map[string]any{"taskId": taskID, "inputResponses": responses})
-	return err
+	return sendToTask(ctx, t.Caller, "tasks/update", taskID, "", map[string]any{"taskId": taskID, "inputResponses": responses})
 }
 
 // Cancel asks the server to stop a task, which may end otherwise all the same.
 func (t MCPTasks) Cancel(ctx context.Context, taskID string) error {
-	return sendCancel(ctx, t.Caller, taskID, "")
+	return sendToTask(ctx, t.Caller, "tasks/cancel", taskID, "", map[string]any{"taskId": taskID})
 }
 
-// sendCancel sends tasks/cancel if the running function may call the tool that started the task: the one its ID names, as
-// an app's does, or else tool.
-func sendCancel(ctx context.Context, caller ToolCaller, id, tool string) error {
+// sendToTask sends tasks/update or tasks/cancel if the running function may call the tool that started the task: the one
+// its ID names, as an app's does, or else tool.
+func sendToTask(ctx context.Context, caller ToolCaller, method, id, tool string, params map[string]any) error {
 	p, session, err := peerOf(caller)
 	if err != nil {
 		return err
@@ -126,7 +124,7 @@ func sendCancel(ctx context.Context, caller ToolCaller, id, tool string) error {
 			return err
 		}
 	}
-	_, err = p.request(ctx, "tasks/cancel", id, map[string]any{"taskId": id})
+	_, err = p.request(ctx, method, id, params)
 	return err
 }
 
@@ -174,7 +172,7 @@ type Task[Out any] struct {
 // ID returns the task's ID.
 func (t *Task[Out]) ID() string { return t.id }
 
-// Status asks once how the task is. It returns [TaskState] for working, completed, failed, and cancelled tasks.
+// Status asks once how the task is.
 func (t *Task[Out]) Status(ctx context.Context) (*TaskState[Out], error) {
 	p, _, err := peerOf(t.caller)
 	if err != nil {
@@ -185,8 +183,8 @@ func (t *Task[Out]) Status(ctx context.Context) (*TaskState[Out], error) {
 		return nil, err
 	}
 	switch {
-	case task.Status == TaskWorking || task.Status == TaskCancelled:
-		return &TaskState[Out]{Status: task.Status, Message: task.StatusMessage}, nil
+	case task.Status == TaskWorking || task.Status == TaskCancelled || task.Status == TaskInputRequired:
+		return &TaskState[Out]{Status: task.Status, Message: task.StatusMessage, InputRequests: task.InputRequests}, nil
 	case task.Error != nil:
 		return &TaskState[Out]{Status: TaskFailed, Message: task.Error.Message}, nil
 	}
@@ -221,7 +219,7 @@ func (t *Task[Out]) Result(ctx context.Context) (out Out, err error) {
 
 // Cancel asks the app to stop the work, which may end otherwise all the same.
 func (t *Task[Out]) Cancel(ctx context.Context) error {
-	return sendCancel(ctx, t.caller, t.id, t.tool)
+	return sendToTask(ctx, t.caller, "tasks/cancel", t.id, t.tool, map[string]any{"taskId": t.id})
 }
 
 // DetailedTask is a task as [MCP] writes it, from [MCPTasks.Start] and [MCPTasks.Get].
@@ -373,6 +371,15 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 		switch state.Status {
 		case TaskCompleted:
 			return function.output.pack(ctx, state.Value)
+		case TaskInputRequired:
+			if value := reflect.ValueOf(state.Value); value.IsValid() && !value.IsZero() {
+				return function.output.pack(ctx, state.Value)
+			}
+			waits := "."
+			if state.Message != "" {
+				waits = ": " + state.Message
+			}
+			return failure(ctx, function.name, &ToolError{Message: "Waiting for an answer that this client cannot give" + waits + "\nIt goes on; do not start it again."})
 		case TaskFailed:
 			return failure(ctx, function.name, &ToolError{Message: state.Message})
 		case TaskCancelled:
@@ -414,7 +421,8 @@ func taskAt(id string, began int64, resultType string) *taskWire {
 type taskParams struct {
 	mcp.ParamsBase
 
-	TaskID string `json:"taskId"`
+	TaskID         string               `json:"taskId"`
+	InputResponses mcp.InputResponseMap `json:"inputResponses,omitempty"`
 }
 
 type cancelResult struct {
@@ -458,6 +466,8 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 		switch state.Status {
 		case TaskWorking:
 			answer.StatusMessage = state.Message
+		case TaskInputRequired:
+			answer.StatusMessage, answer.InputRequests = state.Message, state.InputRequests
 		case TaskCompleted:
 			answer.Result, err = function.output.pack(ctx, state.Value)
 		case TaskFailed: // MCP keeps its own failed for a protocol error.
@@ -478,10 +488,32 @@ func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *task
 		a.mu.Lock()
 		does, cancel := function.effect, function.task.cancel
 		a.mu.Unlock()
-		if cancel != nil && state.Status == TaskWorking {
+		if cancel != nil && (state.Status == TaskWorking || state.Status == TaskInputRequired) {
 			defer a.Changed(ctx)
 			return cancel(context.WithValue(ctx, runningKey{}, running{function.name, does}), id)
 		}
 		return nil
+	})
+}
+
+func (a *App) updateTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
+	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function *offered, _ int64, id string, state *TaskState[any]) error {
+		a.mu.Lock()
+		does, update := function.effect, function.task.update
+		a.mu.Unlock()
+		answers := params.InputResponses
+		for key := range answers {
+			if state.InputRequests[key] == nil {
+				delete(answers, key)
+			}
+		}
+		if state.Status != TaskInputRequired || len(answers) == 0 {
+			return nil
+		}
+		if update == nil {
+			return &ToolError{Message: function.name + " takes no answers."}
+		}
+		defer a.Changed(ctx)
+		return update(context.WithValue(ctx, runningKey{}, running{function.name, does}), id, answers)
 	})
 }

@@ -45,6 +45,10 @@
 // slow function does. For work that outlasts a call, let status return the job so far as the Value of a working task:
 // such a client then gets it at once, and asks again through a function that the app declares.
 //
+// A task that needs a person says so with [TaskInputRequired] and its [TaskState.InputRequests], and gets the answers
+// through the function given to Update. A client without MCP's tasks cannot answer. Its call ends with the Value that goes
+// with the status, or with an error that says what the task waits for.
+//
 // # Watching
 //
 // Every read can be watched, with nothing declared: a watcher reads again when a write ends or the app calls

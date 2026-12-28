@@ -161,6 +161,12 @@ func TestInvalidFunctions(t *testing.T) {
 				func(context.Context, string) (*holon.TaskState[sample], error) { return nil, nil },
 			).Cancel(nil)
 		}, "Cancel was given a nil function"},
+		{func(app *holon.App) {
+			app.Task.Write("f", "T.",
+				func(context.Context, sample) (string, error) { return "", nil },
+				func(context.Context, string) (*holon.TaskState[sample], error) { return nil, nil },
+			).Update(nil)
+		}, "Update was given a nil function"},
 		{func(app *holon.App) { app.Event("bad name", "T.", noopPoll, noopNow) }, "invalid event name"},
 		{func(app *holon.App) { app.Event[sample, row]("ev", "T.", nil, noopNow) }, "nil function"},
 		{func(app *holon.App) { app.Event[sample, row]("ev", "T.", noopPoll, nil) }, "nil function"},

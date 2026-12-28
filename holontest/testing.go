@@ -2,8 +2,8 @@
 // platform sends, so a test sees a function's schema, validation, confirmation and errors as a caller does.
 //
 // [New] serves the app in memory, as the platform would, until the test ends. [Call] and [CallConfirmed] invoke a
-// declared function or await a declared task, [Start] and [StartConfirmed] start a task without waiting, and [Task]
-// inspects a task by ID.
+// declared function or await a declared task, [Start] and [StartConfirmed] start a task without waiting, [Task]
+// inspects a task by ID, and [Client.Tasks] has MCP's own task calls.
 //
 // A test passes the declared function itself, so keep what [holon.Fn] returns. For an app with a function price_of and one
 // remove, which asks its caller to type the item's name:
@@ -181,6 +181,12 @@ func StartConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Call
 func Task[Out any](c *Client, id string) *holon.Task[Out] {
 	c.t.Helper()
 	return holon.TaskOf(c.peer(nil), "", id, decodeResult[Out])
+}
+
+// Tasks returns MCP's own task calls as c makes them, with which a test answers what a task asks.
+func (c *Client) Tasks() holon.MCPTasks {
+	c.t.Helper()
+	return holon.MCPTasks{Caller: c.peer(nil)}
 }
 
 // peer connects as another app does, which supports tasks.
