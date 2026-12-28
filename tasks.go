@@ -55,7 +55,6 @@ type TaskState[Out any] struct {
 }
 
 type taskFuncs struct {
-	output func(name string) (output, error)
 	get    func(context.Context, string) (*TaskState[any], error)
 	cancel func(context.Context, string) error
 	update func(context.Context, string, mcp.InputResponseMap) error
