@@ -208,6 +208,7 @@ type credentials struct {
 	Actor         string `json:"actor"`
 	ActorPresent  bool   `json:"actorPresent"`
 	Authorization string `json:"authorization"`
+	Trace         string `json:"trace"`
 }
 
 func readFrom(ctx context.Context, session *mcp.ClientSession) (credentials, error) {
@@ -228,6 +229,7 @@ func startPeer(t *testing.T) *mcp.Server {
 			Actor:         r.Extra.Header.Get("X-Holon-Actor"),
 			ActorPresent:  actorPresent,
 			Authorization: r.Extra.Header.Get("Authorization"),
+			Trace:         r.Extra.Header.Get("Traceparent") + r.Extra.Header.Get("Tracestate"),
 		}, nil
 	})
 	peer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -383,10 +385,11 @@ func TestRequestContext(t *testing.T) {
 		mallory := token(`{"sub_id":{"iss":"issuer","sub":"mallory"}}`)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
+		const traceparent, tracestate = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", "vendor=1"
 		var wg sync.WaitGroup
 		for _, tok := range []string{alice, mallory} {
 			wg.Go(func() {
-				result, err := tryTool(ctx, platformOrigin+"/mcp", http.Header{"Txn-Token": {tok}, "X-Overlap": {"1"}}, "inspect")
+				result, err := tryTool(ctx, platformOrigin+"/mcp", http.Header{"Txn-Token": {tok}, "Traceparent": {traceparent}, "Tracestate": {tracestate}, "X-Overlap": {"1"}}, "inspect")
 				if err != nil || result.IsError {
 					cancel() // The other call may be waiting for this one to arrive.
 					data, _ := json.Marshal(result)
@@ -400,6 +403,9 @@ func TestRequestContext(t *testing.T) {
 				}
 				if got.Peer.Context != tok {
 					t.Errorf("peer context leaked: got %q want %q", got.Peer.Context, tok)
+				}
+				if got.AppOnly.Trace != traceparent+tracestate {
+					t.Errorf("peer call as app has trace %q", got.AppOnly.Trace)
 				}
 			})
 		}

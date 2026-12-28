@@ -447,9 +447,14 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 // failure answers a call that ended with err: the function's own refusal, a [ToolError], as a result, and anything else
 // as a protocol error, so that who watches the function or serves its events tries again.
 func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, error) {
-	shown, ok := errors.AsType[*ToolError](err)
+	shown, _ := errors.AsType[*ToolError](err)
+	asks, _ := errors.AsType[*jsonrpc.Error](err)
+	var problem struct{ Type string }
+	if shown == nil && asks != nil && json.Unmarshal(asks.Data, &problem) == nil && strings.HasPrefix(problem.Type, "https://holonlabs.ai/problems/") {
+		shown = &ToolError{Message: asks.Message, Cause: err}
+	}
 	switch {
-	case ok:
+	case shown != nil:
 		if shown.Cause != nil {
 			slog.WarnContext(ctx, tool+" refused", "message", shown.Message, "cause", fmt.Sprintf("%.4096v", shown.Cause))
 		}
