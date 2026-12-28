@@ -200,39 +200,30 @@ func (c *Client) peer(elicit func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 	return session
 }
 
-func elicitHandler(tool string, expectedQuestion *string, typed []string, asked *bool) func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-	return func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-		*asked = true
+func call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (out Out, err error) {
+	task, err := start(ctx, c, tool, in, expectedQuestion, typed)
+	if err != nil {
+		return out, err
+	}
+	return task.Result(ctx)
+}
+
+func start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (*holon.Task[Out], error) {
+	asked := false
+	session := c.peer(func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		asked = true
 		switch {
 		case expectedQuestion == nil:
 			return nil, fmt.Errorf("confirmation required: %s", req.Params.Message)
 		case req.Params.Message != *expectedQuestion:
-			return nil, fmt.Errorf("%s asked %q, expected %q", tool, req.Params.Message, *expectedQuestion)
+			return nil, fmt.Errorf("%s asked %q, expected %q", tool.Name(), req.Params.Message, *expectedQuestion)
 		}
 		content := map[string]any{}
 		if len(typed) > 0 {
 			content["confirmation"] = typed[0]
 		}
 		return &mcp.ElicitResult{Action: "accept", Content: content}, nil
-	}
-}
-
-func call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (out Out, err error) {
-	var asked bool
-	session := c.peer(elicitHandler(tool.Name(), expectedQuestion, typed, &asked))
-	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool.Name(), Arguments: in})
-	if err != nil {
-		return out, err
-	}
-	if expectedQuestion != nil && !asked && !res.IsError {
-		return out, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
-	}
-	return decodeResult[Out](res)
-}
-
-func start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (*holon.Task[Out], error) {
-	var asked bool
-	session := c.peer(elicitHandler(tool.Name(), expectedQuestion, typed, &asked))
+	})
 	task, err := holon.StartTask(ctx, session, tool.Name(), in, decodeResult[Out])
 	if err == nil && expectedQuestion != nil && !asked {
 		return nil, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
