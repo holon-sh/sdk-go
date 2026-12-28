@@ -213,13 +213,26 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 	isNum := isInt || kind == reflect.Float32 || kind == reflect.Float64
 	isSlice := (kind == reflect.Slice || kind == reflect.Array) && ft != reflect.TypeFor[json.RawMessage]()
 
-	if err := applyNumBounds(sf, prop, where, isNum, isInt); err != nil {
-		return err
+	least, most := prop.Minimum, prop.Maximum
+	number := func(key, v string) (float64, error) {
+		n, err := strconv.ParseFloat(v, 64)
+		switch {
+		case err != nil || math.IsNaN(n) || math.IsInf(n, 0):
+			return 0, fmt.Errorf("invalid `%s` %q", key, v)
+		case isInt && !withinExactIntRange(v, n):
+			return 0, fmt.Errorf("`%s` %q exceeds exact integer range [-%d, %d]", key, v, maxExactJSONInt, maxExactJSONInt)
+		case least != nil && n < *least:
+			return 0, fmt.Errorf("`%s` (%v) is below type minimum (%v)", key, n, *least)
+		case most != nil && n > *most:
+			return 0, fmt.Errorf("`%s` (%v) exceeds type maximum (%v)", key, n, *most)
+		}
+		return n, nil
 	}
-	if err := applyIntBounds(sf, "minLength", "maxLength", "strings", where, isStr, &prop.MinLength, &prop.MaxLength); err != nil {
-		return err
-	}
-	if err := applyIntBounds(sf, "minItems", "maxItems", "slices", where, isSlice, &prop.MinItems, &prop.MaxItems); err != nil {
+	if err := cmp.Or(
+		applyBounds(sf, "min", "max", "numbers", where, isNum, number, &prop.Minimum, &prop.Maximum),
+		applyBounds(sf, "minLength", "maxLength", "strings", where, isStr, parseLength, &prop.MinLength, &prop.MaxLength),
+		applyBounds(sf, "minItems", "maxItems", "slices", where, isSlice, parseLength, &prop.MinItems, &prop.MaxItems),
+	); err != nil {
 		return err
 	}
 	if prop.MinItems != nil && *prop.MinItems > 0 {
@@ -250,41 +263,6 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 	return applyEnumTag(sf, ft, isInt, isOutput, prop, where)
 }
 
-func applyNumBounds(sf reflect.StructField, prop *jsonschema.Schema, where string, isNum, isInt bool) error {
-	for _, b := range []struct {
-		key  string
-		dst  **float64
-		bad  int
-		verb string
-	}{
-		{"min", &prop.Minimum, -1, "is below type minimum"},
-		{"max", &prop.Maximum, 1, "exceeds type maximum"},
-	} {
-		v, ok := sf.Tag.Lookup(b.key)
-		if !ok {
-			continue
-		}
-		if !isNum {
-			return fmt.Errorf("holon: %s tag `%s` applies only to numbers", where, b.key)
-		}
-		n, err := strconv.ParseFloat(v, 64)
-		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
-			return fmt.Errorf("holon: %s invalid `%s` %q", where, b.key, v)
-		}
-		if isInt && !withinExactIntRange(v, n) {
-			return fmt.Errorf("holon: %s `%s` %q exceeds exact integer range [-%d, %d]", where, b.key, v, maxExactJSONInt, maxExactJSONInt)
-		}
-		if *b.dst != nil && cmp.Compare(n, **b.dst) == b.bad {
-			return fmt.Errorf("holon: %s `%s` (%v) %s (%v)", where, b.key, n, b.verb, **b.dst)
-		}
-		*b.dst = &n
-	}
-	if prop.Minimum != nil && prop.Maximum != nil && *prop.Minimum > *prop.Maximum {
-		return fmt.Errorf("holon: %s contradictory bounds min (%v) > max (%v)", where, *prop.Minimum, *prop.Maximum)
-	}
-	return nil
-}
-
 func withinExactIntRange(raw string, parsed float64) bool {
 	if abs := math.Abs(parsed); abs != maxExactJSONInt {
 		return abs < maxExactJSONInt
@@ -293,26 +271,37 @@ func withinExactIntRange(raw string, parsed float64) bool {
 	return ok && r.Abs(r).Cmp(big.NewRat(maxExactJSONInt, 1)) <= 0
 }
 
-func applyIntBounds(sf reflect.StructField, minKey, maxKey, kind, where string, allowed bool, minDst, maxDst **int) error {
-	for _, pair := range []struct {
+func parseLength(key, v string) (int, error) {
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid `%s` %q", key, v)
+	}
+	return n, nil
+}
+
+func applyBounds[N int | float64](
+	sf reflect.StructField, minKey, maxKey, kind, where string, allowed bool,
+	parse func(key, v string) (N, error), minDst, maxDst **N,
+) error {
+	for _, b := range []struct {
 		key string
-		dst **int
+		dst **N
 	}{{minKey, minDst}, {maxKey, maxDst}} {
-		v, ok := sf.Tag.Lookup(pair.key)
+		v, ok := sf.Tag.Lookup(b.key)
 		if !ok {
 			continue
 		}
 		if !allowed {
-			return fmt.Errorf("holon: %s tag `%s` applies only to %s", where, pair.key, kind)
+			return fmt.Errorf("holon: %s tag `%s` applies only to %s", where, b.key, kind)
 		}
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			return fmt.Errorf("holon: %s invalid `%s` %q", where, pair.key, v)
+		n, err := parse(b.key, v)
+		if err != nil {
+			return fmt.Errorf("holon: %s %w", where, err)
 		}
-		*pair.dst = &n
+		*b.dst = &n
 	}
 	if *minDst != nil && *maxDst != nil && **minDst > **maxDst {
-		return fmt.Errorf("holon: %s contradictory bounds %s (%d) > %s (%d)", where, minKey, **minDst, maxKey, **maxDst)
+		return fmt.Errorf("holon: %s contradictory bounds %s (%v) > %s (%v)", where, minKey, **minDst, maxKey, **maxDst)
 	}
 	return nil
 }
