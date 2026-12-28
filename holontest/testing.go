@@ -36,6 +36,7 @@
 package holontest
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding"
@@ -169,12 +170,17 @@ func CallConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Calla
 
 // Start starts a typed Holon task and returns its handle without waiting for completion.
 func Start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In) (*holon.Task[Out], error) {
-	return start(ctx, c, tool, in, nil, nil)
+	task, _, err := start(ctx, c, tool, in, nil, nil)
+	return task, err
 }
 
 // StartConfirmed starts a confirmed Holon task, asserting expectedQuestion before accepting, and returns its handle.
 func StartConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion string, typed ...string) (*holon.Task[Out], error) {
-	return start(ctx, c, tool, in, &expectedQuestion, typed)
+	task, asked, err := start(ctx, c, tool, in, &expectedQuestion, typed)
+	if err := cmp.Or(err, asked()); err != nil {
+		return nil, err
+	}
+	return task, nil
 }
 
 // Task returns the task handle for id as c sees it. Out is the type of its completed value.
@@ -201,17 +207,18 @@ func (c *Client) peer(elicit func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 }
 
 func call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (out Out, err error) {
-	task, err := start(ctx, c, tool, in, expectedQuestion, typed)
+	task, asked, err := start(ctx, c, tool, in, expectedQuestion, typed)
 	if err != nil {
 		return out, err
 	}
-	return task.Result(ctx)
+	out, err = task.Result(ctx)
+	return out, cmp.Or(err, asked())
 }
 
-func start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (*holon.Task[Out], error) {
-	asked := false
+func start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (task *holon.Task[Out], asked func() error, err error) {
+	unasked := expectedQuestion != nil
 	session := c.peer(func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
-		asked = true
+		unasked = false
 		switch {
 		case expectedQuestion == nil:
 			return nil, fmt.Errorf("confirmation required: %s", req.Params.Message)
@@ -224,16 +231,21 @@ func start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, 
 		}
 		return &mcp.ElicitResult{Action: "accept", Content: content}, nil
 	})
-	task, err := holon.StartTask(ctx, session, tool.Name(), in, decodeResult[Out])
-	if err == nil && expectedQuestion != nil && !asked {
-		return nil, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
-	}
-	return task, err
+	task, err = holon.StartTask(ctx, session, tool.Name(), in, decodeResult[Out])
+	return task, func() error {
+		if unasked {
+			return fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
+		}
+		return nil
+	}, err
 }
 
 func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
 	if res.IsError {
 		return out, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
+	}
+	for _, asked := range res.InputRequests {
+		return out, fmt.Errorf("the task waits for an answer: %+v", asked)
 	}
 	rt := reflect.TypeFor[Out]()
 	switch rt {
@@ -250,15 +262,23 @@ func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
 	if err != nil {
 		return out, err
 	}
+	read := func(into any) error {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		return decoder.Decode(into)
+	}
 	if (rt.Kind() == reflect.Struct || rt.Kind() == reflect.Map) &&
 		!reflect.PointerTo(rt).Implements(reflect.TypeFor[encoding.TextMarshaler]()) {
-		err = json.Unmarshal(raw, &out)
+		err = read(&out)
 		return out, err
 	}
 	var wrapped struct {
 		Result Out `json:"result"`
 	}
-	err = json.Unmarshal(raw, &wrapped)
+	if err = read(&wrapped); err != nil && rt.Kind() == reflect.Pointer { // the job that a task's get returns
+		err = read(&out)
+		return out, err
+	}
 	return wrapped.Result, err
 }
 

@@ -36,18 +36,25 @@
 //
 // # Tasks
 //
-// A task is work that goes on after the call that started it, such as an export or an agent's run. It is declared through
-// [App.Task] with two functions: one that starts the work and returns its ID, and one that returns where it is. The work
-// is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or ends it, so
-// keep what must survive in a database.
+// A task is work that goes on after the call that started it, such as an export or an agent's run. [App.Task] goes around
+// two functions of the app: the one that starts the work and returns a job at once, and the read that returns a job by its
+// ID. The job has a [TaskID] and a [TaskState], which says how the work is:
 //
-// A client that knows MCP's tasks gets the ID at once. For any other client the call waits for the result, as a call of a
-// slow function does. For work that outlasts a call, let status return the job so far as the Value of a working task:
-// such a client then gets it at once, and asks again through a function that the app declares.
+//	get := app.Fn.Read("get_run", "Look at a run.", getRun)
+//	run := app.Fn.Write("run_workflow", "Run a workflow once a person approves it.", runWorkflow)
+//	app.Task(run, get).
+//		Update("answer_run", "Answer a run that waits.", answerRun).
+//		Cancel("cancel_run", "Cancel a run.", cancelRun)
 //
-// A task that needs a person says so with [TaskInputRequired] and its [TaskState.InputRequests], and gets the answers
-// through the function given to Update. A client without MCP's tasks cannot answer. Its call ends with the Value that goes
-// with the status, or with an error that says what the task waits for.
+// The work is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or ends
+// it, so keep the job in a database.
+//
+// A client that knows MCP's tasks gets a task, and MCP's calls for it run the same functions: tasks/get runs get_run,
+// tasks/update runs answer_run, and tasks/cancel runs cancel_run. Any other client gets the job, and calls the functions
+// itself. Either way a job is only for whoever started it.
+//
+// A job that needs a person has the state that [NewTaskQuestion] returns. Where the client can show a form, the person
+// answers it there. Otherwise the agent asks them, and passes the answer on.
 //
 // # Watching
 //

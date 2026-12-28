@@ -152,18 +152,29 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 		if !result.NeedsInput() || p.elicit == nil {
 			return nil, &result, nil
 		}
-		answers := mcp.InputResponseMap{}
-		for id, asked := range result.InputRequests {
-			question, ok := asked.(*mcp.ElicitParams)
-			if !ok {
-				return nil, nil, fmt.Errorf("%s.%s asks for something other than an answer: %T", p.name, params.Name, asked)
-			}
-			if answers[id], err = p.elicit(ctx, &mcp.ElicitRequest{Session: session, Params: question}); err != nil {
-				return nil, nil, err
-			}
+		answers, err := p.answers(ctx, session, params.Name, result.InputRequests)
+		if err != nil {
+			return nil, nil, err
 		}
 		sent["inputResponses"], sent["requestState"] = answers, result.RequestState
 	}
+}
+
+// answers has the session's handler answer what a tool or its task asks.
+func (p *peer) answers(ctx context.Context, session *mcp.ClientSession, tool string, asks mcp.InputRequestMap) (mcp.InputResponseMap, error) {
+	answers := mcp.InputResponseMap{}
+	for id, asked := range asks {
+		question, ok := asked.(*mcp.ElicitParams)
+		if !ok {
+			return nil, fmt.Errorf("%s.%s asks for something other than an answer: %T", p.name, tool, asked)
+		}
+		answer, err := p.elicit(ctx, &mcp.ElicitRequest{Session: session, Params: question})
+		if err != nil {
+			return nil, err
+		}
+		answers[id] = answer
+	}
+	return answers, nil
 }
 
 type (
