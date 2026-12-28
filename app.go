@@ -459,7 +459,7 @@ func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, 
 	default:
 		ref := uuid.New().String()
 		if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
-			if trace := strings.Split(scope.trace.Get("Traceparent"), "-"); len(trace) == 4 {
+			if trace := strings.Split(scope.trace.Get("Traceparent"), "-"); len(trace) == 4 && len(trace[1]) == 32 {
 				ref = trace[1]
 			}
 		}
