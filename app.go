@@ -116,10 +116,8 @@ type App struct {
 
 	mu            sync.Mutex
 	err           error
-	taken         map[string]bool
 	server        *mcp.Server
-	functions     sync.Map // *offered by function name
-	events        sync.Map // *eventSource by event name
+	declared      sync.Map // *offered or *eventSource by name
 	changes       notices
 	frontend      frontendConfig
 	hmacKey       []byte
@@ -129,7 +127,7 @@ type App struct {
 // NewApp validates cfg, registers any UI page, and returns the configured App. Any configuration or declaration error
 // is accumulated on the App, available from [App.Err] and returned immediately by [App.Serve].
 func NewApp(cfg AppConfig) *App {
-	app := &App{taken: map[string]bool{}}
+	app := new(App)
 	app.Fn = Fn{app}
 	app.Task = Tasks{app}
 
@@ -243,7 +241,7 @@ func (a *App) record(err error) {
 	a.mu.Unlock()
 }
 
-func (a *App) checkDecl(kind, name, description string) error {
+func checkDecl(kind, name, description string) error {
 	switch {
 	case !toolNameRe.MatchString(name):
 		return fmt.Errorf("holon: invalid %s name %q", kind, name)
@@ -255,14 +253,11 @@ func (a *App) checkDecl(kind, name, description string) error {
 	return nil
 }
 
-func (a *App) claimName(name string, store func()) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.taken[name] {
+// claim keeps declared, an *offered or *eventSource, under a name that nothing else has.
+func (a *App) claim(name string, declared any) error {
+	if _, taken := a.declared.LoadOrStore(name, declared); taken {
 		return fmt.Errorf("holon: duplicate name %q", name)
 	}
-	a.taken[name] = true
-	store()
 	return nil
 }
 
@@ -384,15 +379,12 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			if largest := a.maxInlineBytes(); largest > 0 {
 				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
 			}
-			for _, function := range a.functions.Range {
-				if function.(*offered).task != nil {
+			for _, declared := range a.declared.Range {
+				if function, ok := declared.(*offered); !ok {
+					r.Capabilities.AddExtension(eventsExtension, nil)
+				} else if function.task != nil {
 					r.Capabilities.AddExtension(tasksExtension, nil)
-					break
 				}
-			}
-			for range a.events.Range {
-				r.Capabilities.AddExtension(eventsExtension, nil)
-				break
 			}
 		case *mcp.CallToolResult:
 			if task, ok := r.StructuredContent.(*taskWire); ok {
@@ -435,18 +427,6 @@ func (a *App) Serve(ctx context.Context) error {
 		return err
 	}
 	return Serve(ctx, a.server, func(o *options) { o.frontend, o.checkErr = a.frontend, a.Err })
-}
-
-func (a *App) function(name string) *offered {
-	function, _ := a.functions.Load(name)
-	found, _ := function.(*offered)
-	return found
-}
-
-func (a *App) event(name string) *eventSource {
-	source, _ := a.events.Load(name)
-	found, _ := source.(*eventSource)
-	return found
 }
 
 func hasRegular(files fs.FS, name string) bool {

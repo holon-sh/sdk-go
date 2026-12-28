@@ -44,42 +44,48 @@ func (a *App) Event[In, Row any](
 	poll func(context.Context, In, string) ([]Row, error),
 	now func(context.Context, In) (string, error),
 ) {
-	if err := a.checkDecl("event", name, description); err != nil {
+	source, err := newEventSource(name, description, poll, now)
+	if err == nil {
+		err = a.claim(name, source)
+	}
+	if err != nil {
 		a.record(err)
-		return
+	}
+}
+
+func newEventSource[In, Row any](
+	name, description string,
+	poll func(context.Context, In, string) ([]Row, error),
+	now func(context.Context, In) (string, error),
+) (*eventSource, error) {
+	if err := checkDecl("event", name, description); err != nil {
+		return nil, err
 	}
 	if poll == nil || now == nil {
-		a.record(fmt.Errorf("holon: %s was given a nil function", name))
-		return
+		return nil, fmt.Errorf("holon: %s was given a nil function", name)
 	}
 	inSchema, validateRaw, err := inputSchema[In](name)
 	if err != nil {
-		a.record(err)
-		return
+		return nil, err
 	}
 	inputs, _ := inSchema.(*jsonschema.Schema)
 	if inline, err := inlineBytes(inputs, name+" input"); err != nil {
-		a.record(err)
-		return
+		return nil, err
 	} else if inline > 0 {
-		a.record(fmt.Errorf("holon: %s event input cannot contain files", name))
-		return
+		return nil, fmt.Errorf("holon: %s event input cannot contain files", name)
 	}
 	rowSchema, err := buildSchema[Row](name+" row", true)
 	if err != nil {
-		a.record(err)
-		return
+		return nil, err
 	}
 	idProp := rowSchema.Properties["id"]
 	if rowSchema.Type != "object" || idProp == nil || !slices.Contains(rowSchema.Required, "id") ||
 		idProp.Type != "string" && idProp.Type != "integer" {
-		a.record(fmt.Errorf("holon: %s needs rows that each have an id, a string or a whole number", name))
-		return
+		return nil, fmt.Errorf("holon: %s needs rows that each have an id, a string or a whole number", name)
 	}
 	validateRow, err := compileSchema(rowSchema, name+" row", "holon://"+name+"/row.json")
 	if err != nil {
-		a.record(err)
-		return
+		return nil, err
 	}
 	run := func(label string, fn func(context.Context, In) (any, error)) mcp.ToolHandler {
 		return handler(label, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -91,7 +97,7 @@ func (a *App) Event[In, Row any](
 			return &mcp.CallToolResult{StructuredContent: out}, err
 		})
 	}
-	source := &eventSource{
+	return &eventSource{
 		listed: listedEvent{name, strings.TrimSpace(description), []string{"poll"}, inSchema, rowSchema},
 		now:    run(name+"'s now", func(ctx context.Context, in In) (any, error) { return now(ctx, in) }),
 		poll: run(name, func(ctx context.Context, in In) (any, error) {
@@ -102,23 +108,16 @@ func (a *App) Event[In, Row any](
 			}
 			encoded := make([]json.RawMessage, len(rows))
 			for i, row := range rows {
-				data, err := jsonv2.Marshal(row, json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
-				if err == nil {
-					if vErr := validateRow(data); vErr != nil {
-						err = fmt.Errorf("output validation error: %w", vErr)
-					}
-				}
-				if err != nil {
+				if encoded[i], err = jsonv2.Marshal(row, outputOptions); err != nil {
 					return nil, err
 				}
-				encoded[i] = data
+				if err := validateRow(encoded[i]); err != nil {
+					return nil, fmt.Errorf("output validation error: %w", err)
+				}
 			}
 			return encoded, nil
 		}),
-	}
-	if err := a.claimName(name, func() { a.events.Store(name, source) }); err != nil {
-		a.record(err)
-	}
+	}, nil
 }
 
 type eventSource struct {
@@ -173,8 +172,10 @@ type occurrence struct {
 // listEvents answers events/list with declared event sources, https://modelcontextprotocol.io/seps/3415.
 func (a *App) listEvents(context.Context, *mcp.ServerSession, *listEventsParams) (*listEventsResult, error) {
 	listed := []listedEvent{}
-	for _, source := range a.events.Range {
-		listed = append(listed, source.(*eventSource).listed)
+	for _, declared := range a.declared.Range {
+		if source, ok := declared.(*eventSource); ok {
+			listed = append(listed, source.listed)
+		}
 	}
 	slices.SortFunc(listed, func(a, b listedEvent) int { return cmp.Compare(a.Name, b.Name) })
 	return &listEventsResult{ResultType: "complete", Events: listed}, nil
@@ -182,8 +183,9 @@ func (a *App) listEvents(context.Context, *mcp.ServerSession, *listEventsParams)
 
 // pollEvents answers events/poll with the rows after a cursor, or without one with the cursor of the newest row.
 func (a *App) pollEvents(ctx context.Context, session *mcp.ServerSession, asked *pollEventsParams) (*pollEventsResult, error) {
-	source := a.event(asked.Name)
-	if source == nil {
+	declared, _ := a.declared.Load(asked.Name)
+	source, ok := declared.(*eventSource)
+	if !ok {
 		return nil, &jsonrpc.Error{Code: -32023, Message: "There is no event " + asked.Name}
 	}
 	run := source.now
