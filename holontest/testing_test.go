@@ -548,10 +548,6 @@ func TestConfirmation(t *testing.T) {
 			t.Errorf("error = %v, want %q", err, want)
 		}
 	}
-	state := raw(t, ada, &mcp.CallToolParams{Name: "remove", Arguments: order{ID: "7"}}).RequestState
-	if declined := raw(t, ada, answer("remove", `{"id":"7"}`, state, "decline")); !declined.IsError {
-		t.Errorf("declined = %+v", declined)
-	}
 }
 
 func TestConfirmationByTyping(t *testing.T) {

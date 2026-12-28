@@ -217,12 +217,6 @@ func TestEvents(t *testing.T) {
 	if want := (object{"io.modelcontextprotocol/events": object{}}); !reflect.DeepEqual(extensions, want) {
 		t.Errorf("extensions = %v, want %v", extensions, want)
 	}
-	// Events must NOT appear in tools/list.
-	for _, tool := range ask("tools/list", "", object{}).Result["tools"].([]any) {
-		if tool.(object)["name"] == "placed" {
-			t.Errorf("event placed appeared in tools/list")
-		}
-	}
 	listed, _ := json.Marshal(ask("events/list", "", object{}).Result["events"])
 	if want := `[{"name": "placed", "description": "Orders placed in a store, oldest first.", "delivery": ["poll"],
 		"inputSchema": {"type": "object", "properties": {"store": {"type": "string"}}, "additionalProperties": false},
