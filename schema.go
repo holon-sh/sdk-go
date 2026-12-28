@@ -29,11 +29,10 @@ var (
 	// structTagPairRe matches the key:"value" pair a struct tag starts with, by the grammar of [reflect.StructTag].
 	structTagPairRe = regexp.MustCompile(`(?s)^ *([^\x00-\x20\x7f:"]+):"(?:[^"\\]|\\.)*"`)
 	constraintTags  = []string{"min", "max", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems", "enum", "accept", "maxSize"}
-	// unsupportedTags are names from JSON Schema and other libraries, which are refused because they would do nothing.
-	unsupportedTags = []string{
-		"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "regex", "regexp", "uniqueItems",
-		"minProperties", "maxProperties", "default", "const",
-	}
+	// knownTags adds names from JSON Schema and other libraries. A tag that is like one of these but is not a constraint tag
+	// would do nothing, so it is refused.
+	knownTags = append(slices.Clone(constraintTags), "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+		"multipleOf", "regex", "regexp", "uniqueItems", "minProperties", "maxProperties", "default", "const")
 	validFormats = []string{
 		"date-time", "date", "time", "duration", "email",
 		"hostname", "ipv4", "ipv6", "uri", "uri-reference", "uuid",
@@ -190,7 +189,7 @@ func applyFieldTags(sf reflect.StructField, prop *jsonschema.Schema, where strin
 	rest := string(sf.Tag)
 	for pair := structTagPairRe.FindStringSubmatch(rest); pair != nil; pair = structTagPairRe.FindStringSubmatch(rest) {
 		isTag := func(tag string) bool { return strings.EqualFold(tag, pair[1]) }
-		if !slices.Contains(constraintTags, pair[1]) && (slices.ContainsFunc(constraintTags, isTag) || slices.ContainsFunc(unsupportedTags, isTag)) {
+		if !slices.Contains(constraintTags, pair[1]) && slices.ContainsFunc(knownTags, isTag) {
 			return fmt.Errorf("holon: %s uses unknown constraint tag %q (supported: %s)", where, pair[1], strings.Join(constraintTags, ", "))
 		}
 		rest = rest[len(pair[0]):]
