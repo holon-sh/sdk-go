@@ -44,7 +44,6 @@ var (
 		"date-time", "date", "time", "duration", "email",
 		"hostname", "ipv4", "ipv6", "uri", "uri-reference", "uuid",
 	}
-	noInputSchemaJSON = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
 	defaultForOptions = &jsonschema.ForOptions{
 		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
 			reflect.TypeFor[time.Time]():       {Type: "string", Format: "date-time"},
@@ -60,21 +59,21 @@ func deref(rt reflect.Type) reflect.Type {
 	return rt
 }
 
-func inputSchema[In any](toolName string) (any, func(json.RawMessage) error, error) {
+func inputSchema[In any](toolName string) (*jsonschema.Schema, func(json.RawMessage) error, error) {
 	where := toolName + " input"
-	var schema any = noInputSchemaJSON
+	schema := &jsonschema.Schema{Type: "object", Properties: map[string]*jsonschema.Schema{}, AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}}}
 	if rt := reflect.TypeFor[In](); rt != reflect.TypeFor[struct{}]() {
+		notStruct := fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
 		if rt.Kind() != reflect.Struct {
-			return nil, nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
+			return nil, nil, notStruct
 		}
-		s, err := buildSchema[In](where, false)
-		if err != nil {
+		var err error
+		if schema, err = buildSchema[In](where, false); err != nil {
 			return nil, nil, err
 		}
-		if s.Type != "object" {
-			return nil, nil, fmt.Errorf("holon: %s must be a concrete struct type (got %v)", where, rt)
+		if schema.Type != "object" {
+			return nil, nil, notStruct
 		}
-		schema = s
 	}
 	validate, err := compileSchema(schema, where, "holon://"+toolName+"/in.json")
 	return schema, validate, err
