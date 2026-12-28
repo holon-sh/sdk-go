@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
@@ -407,8 +408,6 @@ func TestTaskBetweenApps(t *testing.T) {
 	}
 }
 
-const stillRunning = "Still running. It goes on; do not start it again."
-
 func TestTaskHoldWithoutTasksCapability(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		app := newReports()
@@ -427,30 +426,62 @@ func TestTaskHoldWithoutTasksCapability(t *testing.T) {
 		session := connect(t, holontest.New(t, app.App, holontest.As("alice")))
 		for _, tc := range []struct {
 			tool, store string
-			end         *state // where the task is after 600 ms, or nil if it goes on
+			after       *state
 			want        string
 		}{
 			{"export", "fast", &state{Status: holon.TaskCompleted, Value: exported{"/fast"}}, `{"url":"/fast"}`},
 			{"export", "bad", &state{Status: holon.TaskFailed, Message: "No orders."}, "No orders."},
 			{"export", "stop", &state{Status: holon.TaskCancelled}, "export was cancelled."},
-			{"export", "slow", nil, stillRunning},
-			{"hung", "", nil, stillRunning},
+			{"export", "so far", &state{Status: holon.TaskWorking, Value: exported{"/so-far"}}, `{"url":"/so-far"}`},
+			{"export", "slow", nil, ""},
+			{"hung", "", nil, ""},
 		} {
-			if tc.end != nil {
-				time.AfterFunc(600*time.Millisecond, func() { app.exports.Store(tc.store+" user:https://issuer.test:alice", tc.end) })
+			if tc.after != nil {
+				time.AfterFunc(600*time.Millisecond, func() { app.exports.Store(tc.store+" user:https://issuer.test:alice", tc.after) })
 			}
+			ctx, giveUp := context.WithTimeout(t.Context(), 10*time.Minute)
 			began := time.Now()
-			res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: tc.tool, Arguments: shopIn{tc.store}})
+			res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.tool, Arguments: shopIn{tc.store}})
 			waited := time.Since(began)
-			if err != nil || res.IsError != (tc.store != "fast") || text(res) != tc.want {
-				t.Errorf("%s %s = %+v, %v, want %s", tc.tool, tc.store, res, err, tc.want)
+			giveUp()
+			if tc.want == "" {
+				if !errors.Is(err, context.DeadlineExceeded) || waited != 10*time.Minute {
+					t.Errorf("%s %s = %+v, %v after %v, want a wait that its caller ends", tc.tool, tc.store, res, err, waited)
+				}
+				continue
 			}
-			if tc.end == nil && waited < 45*time.Second || tc.end != nil && waited > 2*time.Second || waited > 46*time.Second {
-				t.Errorf("%s %s answered after %v", tc.tool, tc.store, waited)
+			if failed := tc.store == "bad" || tc.store == "stop"; err != nil || res.IsError != failed || text(res) != tc.want || waited > 2*time.Second {
+				t.Errorf("%s %s = %+v, %v after %v, want %s", tc.tool, tc.store, res, err, waited, tc.want)
 			}
 		}
+		synctest.Wait()
 		if ctx := <-asked; !errors.Is(ctx.Err(), context.Canceled) {
 			t.Errorf("ctx of a status callback nobody waits for: %v", ctx.Err())
+		}
+	})
+}
+
+func TestTaskHoldEndsWhenAnOlderClientHangsUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var asked atomic.Int64
+		app := orders("")
+		app.Task.Read("audit", "Audit the orders.",
+			func(context.Context, struct{}) (string, error) { return "a1", nil },
+			func(context.Context, string) (*holon.TaskState[string], error) {
+				asked.Add(1)
+				return &holon.TaskState[string]{Status: holon.TaskWorking}, nil
+			},
+		)
+		ctx, hangUp := context.WithTimeout(t.Context(), 10*time.Second)
+		defer hangUp()
+		call := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"audit","arguments":{}}}`))
+		call.Header.Set("Content-Type", "application/json")
+		call.Header.Set("Accept", "application/json, text/event-stream")
+		app.Handler(false).ServeHTTP(httptest.NewRecorder(), call)
+		before := asked.Load()
+		time.Sleep(time.Minute)
+		if after := asked.Load(); before < 2 || after > before {
+			t.Errorf("asked %d times before the client hung up, and %d times in the minute after", before, after-before)
 		}
 	})
 }

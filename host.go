@@ -92,6 +92,7 @@ type (
 )
 
 type requestScope struct {
+	request   context.Context
 	token     string
 	identity  RequestContext
 	trace     http.Header
@@ -313,7 +314,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 					defer end()
 					defer context.AfterFunc(terminated, end)()
 				} else {
-					ctx = context.WithValue(ctx, shuttingDownKey{}, terminated.Done())
+					ctx = context.WithValue(ctx, shuttingDownKey{}, terminated)
 				}
 			}
 			return next(ctx, method, req)
@@ -358,6 +359,7 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr
 					return
 				}
 			}
+			scope.request = r.Context()
 			scope.trace = http.Header{"Traceparent": r.Header["Traceparent"], "Tracestate": r.Header["Tracestate"]}
 			defer scope.ended.Store(true)
 			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
