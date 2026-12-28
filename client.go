@@ -353,6 +353,10 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	as, _ := ctx.Value(actingKey{}).(*acting)
 	scope, _ := ctx.Value(scopeKey{}).(*requestScope)
 	r = r.Clone(ctx)
+	// The call belongs to the request's trace whoever it is made for (https://www.w3.org/TR/trace-context/).
+	if scope != nil && r.Header.Get("Traceparent") == "" {
+		maps.Copy(r.Header, scope.trace)
+	}
 	switch {
 	case t.unbound != nil:
 		return refuse(r, t.unbound)

@@ -208,6 +208,7 @@ type credentials struct {
 	Actor         string `json:"actor"`
 	ActorPresent  bool   `json:"actorPresent"`
 	Authorization string `json:"authorization"`
+	Trace         string `json:"trace"`
 }
 
 func readFrom(ctx context.Context, session *mcp.ClientSession) (credentials, error) {
@@ -228,6 +229,7 @@ func startPeer(t *testing.T) *mcp.Server {
 			Actor:         r.Extra.Header.Get("X-Holon-Actor"),
 			ActorPresent:  actorPresent,
 			Authorization: r.Extra.Header.Get("Authorization"),
+			Trace:         r.Extra.Header.Get("Traceparent") + r.Extra.Header.Get("Tracestate"),
 		}, nil
 	})
 	peer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -295,7 +297,12 @@ func TestRequestContext(t *testing.T) {
 		}
 		return nil, inspection{Context: string(identity), Leaked: leaked, Peer: peer, Acting: acting, AppOnly: appOnly}, errors.Join(err, actingErr, appErr)
 	})
-	const reporter = "session/reporter"
+	const (
+		reporter    = "session/reporter"
+		traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+		tracestate  = "vendor=1"
+		trace       = traceparent + tracestate
+	)
 	person := `{"iss":"urn:holon:identity","exp":4102444800,"sub_id":{"format":"iss_sub","iss":"issuer","sub":"user"},"client_id":"client",` +
 		`"scope":"read write","act":{"sub":"agent"},"tctx":{"session":"uid","claims":{"email":"ada@example.com","custom":{"values":[1,null]}}}}`
 	user := `{"issuer":"issuer","subject":"user","clientId":"client","scopes":["read","write"],` +
@@ -332,6 +339,8 @@ func TestRequestContext(t *testing.T) {
 				"X-Holon-Scope":   {"forged"},
 				"X-Holon-Subject": {"spoofed"},
 				"X-Holon-Actor":   {"spoofed-actor"},
+				"Traceparent":     {traceparent},
+				"Tracestate":      {tracestate},
 			}
 			if tc.context != "" {
 				header.Set("Txn-Token", tc.context)
@@ -350,13 +359,13 @@ func TestRequestContext(t *testing.T) {
 			if tc.origin == platformOrigin {
 				forwarded = tc.context
 			}
-			if got.Peer != (credentials{Context: forwarded, Authorization: "Bearer peer-secret"}) {
-				t.Errorf("peer call during the request: context %t, authorization %q", got.Peer.Context != "", got.Peer.Authorization)
+			if got.Peer != (credentials{Context: forwarded, Authorization: "Bearer peer-secret", Trace: trace}) {
+				t.Errorf("peer call during the request: context %t, authorization %q, trace %q", got.Peer.Context != "", got.Peer.Authorization, got.Peer.Trace)
 			}
-			if got.Acting != (credentials{Subject: "bob", Actor: "onboarding", ActorPresent: true, Authorization: "Bearer peer-secret"}) {
+			if got.Acting != (credentials{Subject: "bob", Actor: "onboarding", ActorPresent: true, Authorization: "Bearer peer-secret", Trace: trace}) {
 				t.Errorf("peer call acting for bob during the request: %+v", got.Acting)
 			}
-			if got.AppOnly != (credentials{Authorization: "Bearer peer-secret"}) {
+			if got.AppOnly != (credentials{Authorization: "Bearer peer-secret", Trace: trace}) {
 				t.Errorf("peer call as app during the request: %+v", got.AppOnly)
 			}
 			lateCtx := receive(t, retained)
@@ -365,13 +374,13 @@ func TestRequestContext(t *testing.T) {
 				if err == nil {
 					t.Errorf("peer call after ended authenticated request succeeded: %+v", late)
 				}
-			} else if err != nil || late != (credentials{Authorization: "Bearer peer-secret"}) {
+			} else if err != nil || late != (credentials{Authorization: "Bearer peer-secret", Trace: trace}) {
 				t.Errorf("peer call after standalone/anonymous request: %+v, %v", late, err)
 			}
-			if lateApp, err := readFrom(holon.AsApp(lateCtx), shared); err != nil || lateApp != (credentials{Authorization: "Bearer peer-secret"}) {
+			if lateApp, err := readFrom(holon.AsApp(lateCtx), shared); err != nil || lateApp != (credentials{Authorization: "Bearer peer-secret", Trace: trace}) {
 				t.Errorf("AsApp after ended request: %+v, %v", lateApp, err)
 			}
-			if lateAct, err := readFrom(holon.ActAs(lateCtx, "bob"), shared); err != nil || lateAct != (credentials{Subject: "bob", Authorization: "Bearer peer-secret"}) {
+			if lateAct, err := readFrom(holon.ActAs(lateCtx, "bob"), shared); err != nil || lateAct != (credentials{Subject: "bob", Authorization: "Bearer peer-secret", Trace: trace}) {
 				t.Errorf("ActAs after ended request: %+v, %v", lateAct, err)
 			}
 		})

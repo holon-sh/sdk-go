@@ -94,6 +94,7 @@ type (
 type requestScope struct {
 	token     string
 	identity  RequestContext
+	trace     http.Header
 	expiresAt time.Time
 	ended     atomic.Bool
 }
@@ -357,6 +358,7 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr
 					return
 				}
 			}
+			scope.trace = http.Header{"Traceparent": r.Header["Traceparent"], "Tracestate": r.Header["Tracestate"]}
 			defer scope.ended.Store(true)
 			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
 			for name := range r.Header {
