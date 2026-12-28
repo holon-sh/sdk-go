@@ -66,13 +66,13 @@ type Fn struct{ app *App }
 // Read declares a function that changes nothing. name is what callers call it by, and description tells them, and the
 // models that choose between functions, what it does.
 func (f Fn) Read[In, Out any](name, description string, fn func(context.Context, In) (Out, error)) *ReadFn[In, Out] {
-	return &ReadFn[In, Out]{decl[In, Out]{offer[In, Out](f.app, name, description, effectRead, fn, nil)}}
+	return &ReadFn[In, Out]{decl[In, Out]{offer(f.app, name, description, effectRead, fn, outputOf[Out], nil)}}
 }
 
 // Write declares a function that changes something. name is what callers call it by, and description tells them, and the
 // models that choose between functions, what it does.
 func (f Fn) Write[In, Out any](name, description string, fn func(context.Context, In) (Out, error)) *WriteFn[In, Out] {
-	return &WriteFn[In, Out]{decl[In, Out]{offer[In, Out](f.app, name, description, effectDestructive, fn, nil)}}
+	return &WriteFn[In, Out]{decl[In, Out]{offer(f.app, name, description, effectDestructive, fn, outputOf[Out], nil)}}
 }
 
 // Tasks declares the long-running tasks an app offers: Read one that changes nothing and Write one that changes
@@ -350,17 +350,13 @@ func offerTask[In, Out any](
 		app.record(fmt.Errorf("holon: %s was given a nil status function", name))
 		return &offered{app: app, name: name, task: new(taskFuncs)}
 	}
-	tf := &taskFuncs{
-		output: outputOf[Out],
-		get: func(ctx context.Context, id string) (*TaskState[any], error) {
-			state, err := status(ctx, id)
-			if state == nil || err != nil {
-				return nil, err
-			}
-			return &TaskState[any]{Status: state.Status, Message: state.Message, Value: state.Value, InputRequests: state.InputRequests}, nil
-		},
-	}
-	return offer[In, string](app, name, description, does, start, tf)
+	return offer(app, name, description, does, start, outputOf[Out], &taskFuncs{get: func(ctx context.Context, id string) (*TaskState[any], error) {
+		state, err := status(ctx, id)
+		if state == nil || err != nil {
+			return nil, err
+		}
+		return &TaskState[any]{Status: state.Status, Message: state.Message, Value: state.Value, InputRequests: state.InputRequests}, nil
+	}})
 }
 
 func offer[In, Out any](
@@ -368,6 +364,7 @@ func offer[In, Out any](
 	name, description string,
 	does effect,
 	run func(context.Context, In) (Out, error),
+	describe func(name string) (output, error),
 	task *taskFuncs,
 ) *offered {
 	fail := func(err error) *offered {
@@ -383,10 +380,6 @@ func offer[In, Out any](
 	inSchema, validateRaw, err := inputSchema[In](name)
 	if err != nil {
 		return fail(err)
-	}
-	describe := outputOf[Out]
-	if task != nil {
-		describe = task.output
 	}
 	out, err := describe(name)
 	if err != nil {
