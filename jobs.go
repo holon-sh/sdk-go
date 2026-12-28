@@ -31,7 +31,7 @@ func NewTaskID(ctx context.Context) (TaskID, error) {
 	if err != nil {
 		return "", err
 	}
-	made := fmt.Sprintf("%012x%s", time.Now().UnixMilli(), rand.Text())
+	made := fmt.Sprintf("%d:%s", time.Now().UnixMilli(), rand.Text())
 	return TaskID(made + ownerMark(made, owner)), nil
 }
 

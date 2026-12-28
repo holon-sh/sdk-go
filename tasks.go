@@ -325,8 +325,7 @@ func textContent(result *mcp.CallToolResult) string {
 }
 
 func taskOf(taskID, resultType string) *taskWire {
-	_, id, _ := strings.Cut(taskID, ":")
-	made, _ := strconv.ParseInt(id[:12], 16, 64)
+	made, _ := strconv.ParseInt(strings.Split(taskID, ":")[1], 10, 64)
 	return &taskWire{ResultType: resultType, DetailedTask: DetailedTask{TaskID: taskID, Status: TaskWorking, CreatedAt: time.UnixMilli(made).UTC(), LastUpdatedAt: time.Now().UTC()}}
 }
 
