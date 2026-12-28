@@ -61,8 +61,7 @@ var (
 )
 
 // ToolError is the only error of a function whose message and optional Data are returned to callers.
-// All other errors and panics are redacted behind a logged correlation UUID, unless Holon asks the caller for a permission
-// or an account.
+// All other errors and panics are redacted behind a logged correlation UUID.
 type ToolError struct {
 	// Message tells callers what went wrong.
 	Message string
@@ -445,8 +444,8 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 	}
 }
 
-// failure answers a call that ended with err: a refusal, the function's own [ToolError] or what Holon asks for, as a
-// result, and anything else as a protocol error, so that who watches the function or serves its events tries again.
+// failure answers a call that ended with err: the function's own refusal, a [ToolError], as a result, and anything else
+// as a protocol error, so that who watches the function or serves its events tries again.
 func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, error) {
 	shown, _ := errors.AsType[*ToolError](err)
 	asks, _ := errors.AsType[*jsonrpc.Error](err)
