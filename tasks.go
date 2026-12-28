@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"regexp"
 	"runtime/debug"
@@ -514,7 +513,11 @@ func (a *App) updateTask(ctx context.Context, _ *mcp.ServerSession, params *task
 		does, update := function.effect, function.task.update
 		a.mu.Unlock()
 		answers := params.InputResponses
-		maps.DeleteFunc(answers, func(key string, _ mcp.InputResponse) bool { return state.InputRequests[key] == nil })
+		for key := range answers {
+			if state.InputRequests[key] == nil {
+				delete(answers, key)
+			}
+		}
 		if state.Status != TaskInputRequired || len(answers) == 0 {
 			return nil
 		}
