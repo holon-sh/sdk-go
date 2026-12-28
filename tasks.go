@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"regexp"
 	"runtime/debug"
@@ -49,8 +50,7 @@ type TaskState[Out any] struct {
 	Status  TaskStatus
 	Message string // how far a working task is, what a waiting one waits for, or why a task failed
 	Value   Out    // what callers get of a completed task
-	// InputRequests is what a task with [TaskInputRequired] asks, as MCP writes it. A client without MCP's tasks cannot
-	// answer and gets the Value in place of an error, if the status callback sets one.
+	// InputRequests is what a task with [TaskInputRequired] asks, as MCP writes it.
 	InputRequests mcp.InputRequestMap
 }
 
@@ -377,13 +377,11 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 			if value := reflect.ValueOf(state.Value); value.IsValid() && !value.IsZero() {
 				return function.output.pack(ctx, state.Value)
 			}
-			waits := "Waiting for an answer that this client cannot give"
+			waits := "."
 			if state.Message != "" {
-				waits += ": " + state.Message
-			} else {
-				waits += "."
+				waits = ": " + state.Message
 			}
-			return failure(ctx, function.name, &ToolError{Message: waits + "\nIt goes on; do not start it again."})
+			return failure(ctx, function.name, &ToolError{Message: "Waiting for an answer that this client cannot give" + waits + "\nIt goes on; do not start it again."})
 		case TaskFailed:
 			return failure(ctx, function.name, &ToolError{Message: state.Message})
 		case TaskCancelled:
@@ -516,12 +514,8 @@ func (a *App) updateTask(ctx context.Context, _ *mcp.ServerSession, params *task
 		a.mu.Lock()
 		does, update := function.effect, function.task.update
 		a.mu.Unlock()
-		answers := mcp.InputResponseMap{}
-		for key, answer := range params.InputResponses {
-			if _, asked := state.InputRequests[key]; asked {
-				answers[key] = answer
-			}
-		}
+		answers := params.InputResponses
+		maps.DeleteFunc(answers, func(key string, _ mcp.InputResponse) bool { return state.InputRequests[key] == nil })
 		if state.Status != TaskInputRequired || len(answers) == 0 {
 			return nil
 		}
