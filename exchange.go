@@ -70,12 +70,8 @@ func (p *peer) open(ctx context.Context, endpoint, method, name string, params m
 	if err != nil {
 		return nil, err
 	}
-	if endpoint != p.endpoint {
-		ctx = context.WithValue(ctx, holonKey{}, true)
-	}
-	if name != "" {
-		ctx = context.WithValue(ctx, mcpNameKey{}, name)
-	}
+	ctx = context.WithValue(ctx, holonKey{}, endpoint != p.endpoint)
+	ctx = context.WithValue(ctx, mcpNameKey{}, name)
 	conn, err := (&mcp.StreamableClientTransport{
 		Endpoint: endpoint, HTTPClient: p.http, MaxRetries: -1, MaxEventSize: -1, DisableStandaloneSSE: true,
 	}).Connect(ctx)
@@ -132,11 +128,7 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 // start sends a call that can be answered with a task. It returns the task, or else the result that the call ended
 // with, such as the function's error.
 func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mcp.CallToolParams) (*DetailedTask, *mcp.CallToolResult, error) {
-	args := params.Arguments
-	if args == nil {
-		args = map[string]any{}
-	}
-	sent := map[string]any{"name": params.Name, "arguments": args, "_meta": params.Meta}
+	sent := map[string]any{"name": params.Name, "arguments": params.Arguments, "_meta": params.Meta}
 	if params.InputResponses != nil {
 		sent["inputResponses"], sent["requestState"] = params.InputResponses, params.RequestState
 	}
@@ -171,7 +163,7 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 }
 
 type (
-	// holonKey marks a request that goes to Holon and not to the app itself, whose token it leaves out.
+	// holonKey carries whether a request goes to Holon and not to the app itself, whose token it then leaves out.
 	holonKey struct{}
 	// mcpNameKey carries the [Mcp-Name] header value for methods the MCP client does not name itself.
 	//

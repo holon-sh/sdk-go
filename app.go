@@ -358,9 +358,7 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		switch r := result.(type) {
 		case *mcp.InitializeResult:
-			if r != nil && r.Capabilities.Resources != nil {
-				r.Capabilities.Resources.Subscribe = false
-			}
+			r.Capabilities.Resources.Subscribe = false
 		case *mcp.DiscoverResult:
 			if largest := a.maxInlineBytes(); largest > 0 {
 				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
