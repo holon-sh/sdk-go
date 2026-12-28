@@ -297,12 +297,7 @@ func TestRequestContext(t *testing.T) {
 		}
 		return nil, inspection{Context: string(identity), Leaked: leaked, Peer: peer, Acting: acting, AppOnly: appOnly}, errors.Join(err, actingErr, appErr)
 	})
-	const (
-		reporter    = "session/reporter"
-		traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
-		tracestate  = "vendor=1"
-		trace       = traceparent + tracestate
-	)
+	const reporter = "session/reporter"
 	person := `{"iss":"urn:holon:identity","exp":4102444800,"sub_id":{"format":"iss_sub","iss":"issuer","sub":"user"},"client_id":"client",` +
 		`"scope":"read write","act":{"sub":"agent"},"tctx":{"session":"uid","claims":{"email":"ada@example.com","custom":{"values":[1,null]}}}}`
 	user := `{"issuer":"issuer","subject":"user","clientId":"client","scopes":["read","write"],` +
@@ -339,8 +334,6 @@ func TestRequestContext(t *testing.T) {
 				"X-Holon-Scope":   {"forged"},
 				"X-Holon-Subject": {"spoofed"},
 				"X-Holon-Actor":   {"spoofed-actor"},
-				"Traceparent":     {traceparent},
-				"Tracestate":      {tracestate},
 			}
 			if tc.context != "" {
 				header.Set("Txn-Token", tc.context)
@@ -359,13 +352,13 @@ func TestRequestContext(t *testing.T) {
 			if tc.origin == platformOrigin {
 				forwarded = tc.context
 			}
-			if got.Peer != (credentials{Context: forwarded, Authorization: "Bearer peer-secret", Trace: trace}) {
-				t.Errorf("peer call during the request: context %t, authorization %q, trace %q", got.Peer.Context != "", got.Peer.Authorization, got.Peer.Trace)
+			if got.Peer != (credentials{Context: forwarded, Authorization: "Bearer peer-secret"}) {
+				t.Errorf("peer call during the request: context %t, authorization %q", got.Peer.Context != "", got.Peer.Authorization)
 			}
-			if got.Acting != (credentials{Subject: "bob", Actor: "onboarding", ActorPresent: true, Authorization: "Bearer peer-secret", Trace: trace}) {
+			if got.Acting != (credentials{Subject: "bob", Actor: "onboarding", ActorPresent: true, Authorization: "Bearer peer-secret"}) {
 				t.Errorf("peer call acting for bob during the request: %+v", got.Acting)
 			}
-			if got.AppOnly != (credentials{Authorization: "Bearer peer-secret", Trace: trace}) {
+			if got.AppOnly != (credentials{Authorization: "Bearer peer-secret"}) {
 				t.Errorf("peer call as app during the request: %+v", got.AppOnly)
 			}
 			lateCtx := receive(t, retained)
@@ -374,13 +367,13 @@ func TestRequestContext(t *testing.T) {
 				if err == nil {
 					t.Errorf("peer call after ended authenticated request succeeded: %+v", late)
 				}
-			} else if err != nil || late != (credentials{Authorization: "Bearer peer-secret", Trace: trace}) {
+			} else if err != nil || late != (credentials{Authorization: "Bearer peer-secret"}) {
 				t.Errorf("peer call after standalone/anonymous request: %+v, %v", late, err)
 			}
-			if lateApp, err := readFrom(holon.AsApp(lateCtx), shared); err != nil || lateApp != (credentials{Authorization: "Bearer peer-secret", Trace: trace}) {
+			if lateApp, err := readFrom(holon.AsApp(lateCtx), shared); err != nil || lateApp != (credentials{Authorization: "Bearer peer-secret"}) {
 				t.Errorf("AsApp after ended request: %+v, %v", lateApp, err)
 			}
-			if lateAct, err := readFrom(holon.ActAs(lateCtx, "bob"), shared); err != nil || lateAct != (credentials{Subject: "bob", Authorization: "Bearer peer-secret", Trace: trace}) {
+			if lateAct, err := readFrom(holon.ActAs(lateCtx, "bob"), shared); err != nil || lateAct != (credentials{Subject: "bob", Authorization: "Bearer peer-secret"}) {
 				t.Errorf("ActAs after ended request: %+v, %v", lateAct, err)
 			}
 		})
@@ -392,10 +385,11 @@ func TestRequestContext(t *testing.T) {
 		mallory := token(`{"sub_id":{"iss":"issuer","sub":"mallory"}}`)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
+		const traceparent, tracestate = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", "vendor=1"
 		var wg sync.WaitGroup
 		for _, tok := range []string{alice, mallory} {
 			wg.Go(func() {
-				result, err := tryTool(ctx, platformOrigin+"/mcp", http.Header{"Txn-Token": {tok}, "X-Overlap": {"1"}}, "inspect")
+				result, err := tryTool(ctx, platformOrigin+"/mcp", http.Header{"Txn-Token": {tok}, "Traceparent": {traceparent}, "Tracestate": {tracestate}, "X-Overlap": {"1"}}, "inspect")
 				if err != nil || result.IsError {
 					cancel() // The other call may be waiting for this one to arrive.
 					data, _ := json.Marshal(result)
@@ -409,6 +403,9 @@ func TestRequestContext(t *testing.T) {
 				}
 				if got.Peer.Context != tok {
 					t.Errorf("peer context leaked: got %q want %q", got.Peer.Context, tok)
+				}
+				if got.AppOnly.Trace != traceparent+tracestate {
+					t.Errorf("peer call as app has trace %q", got.AppOnly.Trace)
 				}
 			})
 		}
