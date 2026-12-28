@@ -171,9 +171,16 @@ func (w *WriteFn[In, Out]) PageVisibility(visibility ...string) *WriteFn[In, Out
 type ReadTask[In, Out any] struct{ decl[In, Out] }
 
 // Cancel takes the function that stops the work when a caller cancels the task, given the task's ID. It runs only for
-// a task that status says is working. Without it the work goes on.
+// a task that status says is not at its end. Without it the work goes on.
 func (r *ReadTask[In, Out]) Cancel(fn func(context.Context, string) error) *ReadTask[In, Out] {
 	r.fn.setCancel(fn)
+	return r
+}
+
+// Update takes the function that gets the answers to what a task with [TaskInputRequired] asked, given the task's ID.
+// It runs only for a task that status says waits for them.
+func (r *ReadTask[In, Out]) Update(fn func(context.Context, string, mcp.InputResponseMap) error) *ReadTask[In, Out] {
+	r.fn.setUpdate(fn)
 	return r
 }
 
@@ -211,9 +218,16 @@ func (w *WriteTask[In, Out]) Confirm(fn func(context.Context, In) (Question, err
 }
 
 // Cancel takes the function that stops the work when a caller cancels the task, given the task's ID. It runs only for
-// a task that status says is working. Without it the work goes on.
+// a task that status says is not at its end. Without it the work goes on.
 func (w *WriteTask[In, Out]) Cancel(fn func(context.Context, string) error) *WriteTask[In, Out] {
 	w.fn.setCancel(fn)
+	return w
+}
+
+// Update takes the function that gets the answers to what a task with [TaskInputRequired] asked, given the task's ID.
+// It runs only for a task that status says waits for them.
+func (w *WriteTask[In, Out]) Update(fn func(context.Context, string, mcp.InputResponseMap) error) *WriteTask[In, Out] {
+	w.fn.setUpdate(fn)
 	return w
 }
 
@@ -312,6 +326,18 @@ func (o *offered) setCancel(fn func(context.Context, string) error) {
 	o.app.mu.Unlock()
 }
 
+func (o *offered) setUpdate(fn func(context.Context, string, mcp.InputResponseMap) error) {
+	if fn == nil {
+		o.app.record(fmt.Errorf("holon: %s Update was given a nil function", o.name))
+		return
+	}
+	o.app.mu.Lock()
+	if o.task != nil {
+		o.task.update = fn
+	}
+	o.app.mu.Unlock()
+}
+
 func (o *offered) setPage(visibility []string) {
 	if o.app.server != nil && o.app.frontend.files == nil {
 		o.app.record(fmt.Errorf("holon: %s enables Page(), but AppConfig.Page and PageDir are unset", o.name))
@@ -349,7 +375,7 @@ func offerTask[In, Out any](
 			if state == nil || err != nil {
 				return nil, err
 			}
-			return &TaskState[any]{Status: state.Status, Message: state.Message, Value: state.Value}, nil
+			return &TaskState[any]{Status: state.Status, Message: state.Message, Value: state.Value, InputRequests: state.InputRequests}, nil
 		},
 	}
 	return offer[In, string](app, name, description, does, start, tf)

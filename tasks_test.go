@@ -404,8 +404,6 @@ func TestTaskBetweenApps(t *testing.T) {
 	}
 }
 
-const stillRunning = "Still running. It goes on; do not start it again."
-
 func TestTaskHoldWithoutTasksCapability(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		app := newReports()
@@ -424,28 +422,36 @@ func TestTaskHoldWithoutTasksCapability(t *testing.T) {
 		session := connect(t, holontest.New(t, app.App, holontest.As("alice")))
 		for _, tc := range []struct {
 			tool, store string
-			end         *state // where the task is after 600 ms, or nil if it goes on
-			want        string
+			after       *state // what the task's status returns after 600 ms, or nil if it stays at work with no value
+			want        string // what the call answers, or "" if it waits for as long as its caller does
 		}{
 			{"export", "fast", &state{Status: holon.TaskCompleted, Value: exported{"/fast"}}, `{"url":"/fast"}`},
 			{"export", "bad", &state{Status: holon.TaskFailed, Message: "No orders."}, "No orders."},
 			{"export", "stop", &state{Status: holon.TaskCancelled}, "export was cancelled."},
-			{"export", "slow", nil, stillRunning},
-			{"hung", "", nil, stillRunning},
+			{"export", "so far", &state{Status: holon.TaskWorking, Value: exported{"/so-far"}}, `{"url":"/so-far"}`},
+			{"export", "asks", &state{Status: holon.TaskInputRequired, Value: exported{"/asks"}}, `{"url":"/asks"}`},
+			{"export", "slow", nil, ""},
+			{"hung", "", nil, ""},
 		} {
-			if tc.end != nil {
-				time.AfterFunc(600*time.Millisecond, func() { app.exports.Store(tc.store+" user:https://issuer.test:alice", tc.end) })
+			if tc.after != nil {
+				time.AfterFunc(600*time.Millisecond, func() { app.exports.Store(tc.store+" user:https://issuer.test:alice", tc.after) })
 			}
+			ctx, giveUp := context.WithTimeout(t.Context(), 10*time.Minute)
 			began := time.Now()
-			res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: tc.tool, Arguments: shopIn{tc.store}})
+			res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.tool, Arguments: shopIn{tc.store}})
 			waited := time.Since(began)
-			if err != nil || res.IsError != (tc.store != "fast") || text(res) != tc.want {
-				t.Errorf("%s %s = %+v, %v, want %s", tc.tool, tc.store, res, err, tc.want)
+			giveUp()
+			if tc.want == "" {
+				if !errors.Is(err, context.DeadlineExceeded) || waited != 10*time.Minute {
+					t.Errorf("%s %s = %+v, %v after %v, want a wait that its caller ends", tc.tool, tc.store, res, err, waited)
+				}
+				continue
 			}
-			if tc.end == nil && waited < 45*time.Second || tc.end != nil && waited > 2*time.Second || waited > 46*time.Second {
-				t.Errorf("%s %s answered after %v", tc.tool, tc.store, waited)
+			if failed := tc.store == "bad" || tc.store == "stop"; err != nil || res.IsError != failed || text(res) != tc.want || waited > 2*time.Second {
+				t.Errorf("%s %s = %+v, %v after %v, want %s", tc.tool, tc.store, res, err, waited, tc.want)
 			}
 		}
+		synctest.Wait()
 		if ctx := <-asked; !errors.Is(ctx.Err(), context.Canceled) {
 			t.Errorf("ctx of a status callback nobody waits for: %v", ctx.Err())
 		}
@@ -667,5 +673,153 @@ func TestTaskAnswers(t *testing.T) {
 				t.Errorf("result: %s, with %d answers to come", got, len(tc.answers))
 			}
 		})
+	}
+}
+
+// A job that outlasts a call, as a run of a workflow does: it can wait for a person, and its status returns the job so far.
+type (
+	runIn struct {
+		Workflow string `json:"workflow"`
+	}
+	runRef struct {
+		RunID string `json:"runId"`
+	}
+	run struct {
+		RunID    string `json:"runId"`
+		Status   string `json:"status"` // running, waiting, completed or cancelled
+		Output   string `json:"output,omitempty"`
+		Question string `json:"question,omitempty"` // where a person answers what a waiting run asks
+	}
+)
+
+func TestTaskForEveryCaller(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		runs = map[string]run{}
+	)
+	set := func(id, status string, change func(*run)) {
+		mu.Lock()
+		defer mu.Unlock()
+		r := runs[id]
+		r.RunID, r.Status = id, status
+		if change != nil {
+			change(&r)
+		}
+		runs[id] = r
+	}
+	get := func(id string) (run, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		r, ok := runs[id]
+		return r, ok
+	}
+	asks := func(r *run) { r.Question = "https://engine.test/connect" }
+	done := func(r *run) { r.Output = "42" }
+	retry := func(_ context.Context, id string) error {
+		set(id, "running", func(r *run) { r.Question = "" })
+		return nil
+	}
+
+	app := holon.NewApp(holon.AppConfig{Name: "com.example/engine", Version: "1", Description: "Runs workflows"})
+	app.Task.Write("run_workflow", "Run a workflow.",
+		func(_ context.Context, in runIn) (string, error) {
+			set(in.Workflow, "running", nil)
+			return in.Workflow, nil
+		},
+		func(_ context.Context, id string) (*holon.TaskState[run], error) {
+			r, ok := get(id)
+			switch {
+			case !ok:
+				return nil, nil
+			case r.Status == "completed":
+				return &holon.TaskState[run]{Status: holon.TaskCompleted, Value: r}, nil
+			case r.Status == "cancelled":
+				return &holon.TaskState[run]{Status: holon.TaskCancelled}, nil
+			case r.Status == "waiting":
+				question := &mcp.ElicitParams{Mode: "url", Message: "Connect your account.", URL: r.Question, ElicitationID: id}
+				return &holon.TaskState[run]{Status: holon.TaskInputRequired, Message: question.Message, Value: r, InputRequests: mcp.InputRequestMap{"connect": question}}, nil
+			}
+			return &holon.TaskState[run]{Status: holon.TaskWorking, Message: "Step 1 of 2", Value: r}, nil
+		},
+	).NonDestructive().Cancel(func(_ context.Context, id string) error { set(id, "cancelled", nil); return nil }).Update(func(ctx context.Context, id string, answers mcp.InputResponseMap) error {
+		if answer, _ := answers["connect"].(*mcp.ElicitResult); answer == nil || answer.Action != "accept" {
+			return &holon.ToolError{Message: "Connect the account first."}
+		}
+		return retry(ctx, id)
+	})
+	// What a client without MCP's tasks asks again with, over the same functions.
+	app.Fn.Read("get_run", "Return a run.", func(_ context.Context, in runRef) (run, error) {
+		r, ok := get(in.RunID)
+		if !ok {
+			return run{}, &holon.ToolError{Message: "No such run."}
+		}
+		return r, nil
+	})
+	app.Fn.Write("retry_step", "Go on with a run that waited.", holon.Void(func(ctx context.Context, in runRef) error { return retry(ctx, in.RunID) })).NonDestructive()
+
+	// A client without MCP's tasks gets the run so far at once, and asks again through get_run.
+	plain := connect(t, holontest.New(t, app, holontest.As("alice")))
+	ask := func(tool string, in any) run {
+		t.Helper()
+		result, err := plain.CallTool(t.Context(), &mcp.CallToolParams{Name: tool, Arguments: in})
+		if err != nil || result.IsError {
+			t.Fatalf("%s: %+v, %v", tool, result, err)
+		}
+		got, _ := decode[run](result.StructuredContent)
+		return got
+	}
+	if started := ask("run_workflow", runIn{"a"}); started != (run{RunID: "a", Status: "running"}) {
+		t.Fatalf("start without tasks: %+v", started)
+	}
+	set("a", "waiting", asks)
+	if waiting := ask("get_run", runRef{"a"}); waiting.Status != "waiting" || waiting.Question == "" {
+		t.Errorf("a waiting run without tasks: %+v", waiting)
+	}
+	ask("retry_step", runRef{"a"})
+	set("a", "completed", done)
+	if ended := ask("get_run", runRef{"a"}); ended != (run{RunID: "a", Status: "completed", Output: "42"}) {
+		t.Errorf("a completed run without tasks: %+v", ended)
+	}
+
+	// A client with MCP's tasks gets a task, which says what it waits for and takes the answer.
+	session := caller(t, app, func(http.ResponseWriter, *http.Request, message) bool { return false })
+	tasks := holon.MCPTasks{Caller: session}
+	_, task, err := tasks.Start(t.Context(), &mcp.CallToolParams{Name: "run_workflow", Arguments: runIn{"b"}})
+	if err != nil || task == nil || task.Status != holon.TaskWorking {
+		t.Fatalf("start with tasks: %+v, %v", task, err)
+	}
+	set("b", "waiting", asks)
+	waiting, err := tasks.Get(t.Context(), task.TaskID)
+	if question, _ := waiting.InputRequests["connect"].(*mcp.ElicitParams); err != nil || waiting.Status != holon.TaskInputRequired ||
+		waiting.StatusMessage != "Connect your account." || waiting.Result != nil || question == nil || question.URL != "https://engine.test/connect" {
+		t.Fatalf("a waiting run with tasks: %+v, %v", waiting, err)
+	}
+	typed := holon.TaskOf(session, "run_workflow", task.TaskID, decodeCall[run]("run_workflow"))
+	if state, err := typed.Status(t.Context()); err != nil || state.Status != holon.TaskInputRequired || state.InputRequests["connect"] == nil {
+		t.Errorf("a waiting run through a typed handle: %+v, %v", state, err)
+	}
+	if err := tasks.Update(t.Context(), task.TaskID, mcp.InputResponseMap{"connect": &mcp.ElicitResult{Action: "decline"}}); err == nil || !strings.Contains(err.Error(), "Connect the account first.") {
+		t.Errorf("an answer that the app refuses: %v", err)
+	}
+	if err := tasks.Update(t.Context(), task.TaskID, mcp.InputResponseMap{"connect": &mcp.ElicitResult{Action: "accept"}}); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if again, err := tasks.Get(t.Context(), task.TaskID); err != nil || again.Status != holon.TaskWorking || again.StatusMessage != "Step 1 of 2" || again.Result != nil {
+		t.Errorf("a run after its answer: %+v, %v", again, err)
+	}
+
+	// A task that waits can be cancelled.
+	set("b", "waiting", asks)
+	if err := tasks.Cancel(t.Context(), task.TaskID); err != nil {
+		t.Errorf("cancel of a waiting run: %v", err)
+	}
+	if stopped, err := tasks.Get(t.Context(), task.TaskID); err != nil || stopped.Status != holon.TaskCancelled {
+		t.Errorf("a cancelled run: %+v, %v", stopped, err)
+	}
+
+	// A plain call, as a generated client makes it, waits for the task's end.
+	time.AfterFunc(100*time.Millisecond, func() { set("c", "completed", done) })
+	if got, err := call[runIn, run]("run_workflow")(t.Context(), session, runIn{"c"}); err != nil || got != (run{RunID: "c", Status: "completed", Output: "42"}) {
+		t.Errorf("plain call: %+v, %v", got, err)
 	}
 }

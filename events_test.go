@@ -230,7 +230,7 @@ func TestEvents(t *testing.T) {
 		t.Errorf("events = %s, want %s", listed, want)
 	}
 
-	for _, method := range []string{"events/poll", "tasks/get", "tasks/cancel"} {
+	for _, method := range []string{"events/poll", "tasks/get", "tasks/cancel", "tasks/update"} {
 		if answer := ask(method, "quiet", object{"name": "placed", "taskId": "placed:1:a"}); answer.Error == nil || answer.Error.Code != -32020 {
 			t.Errorf("%s with a header that names another function: %+v", method, answer)
 		}

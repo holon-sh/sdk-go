@@ -179,6 +179,7 @@ func NewApp(cfg AppConfig) *App {
 	if err := errors.Join(
 		mcp.AddReceivingCustomMethod(srv, "tasks/get", app.getTask),
 		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelTask),
+		mcp.AddReceivingCustomMethod(srv, "tasks/update", app.updateTask),
 		mcp.AddReceivingCustomMethod(srv, "events/list", app.listEvents),
 		mcp.AddReceivingCustomMethod(srv, "events/poll", app.pollEvents),
 	); err != nil {
@@ -326,7 +327,7 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		switch method {
 		case "resources/subscribe", "resources/unsubscribe":
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound}
-		case "events/poll", "tasks/get", "tasks/cancel":
+		case "events/poll", "tasks/get", "tasks/cancel", "tasks/update":
 			if !mcp.HasParams(req) {
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: method + " needs params"}
 			}
