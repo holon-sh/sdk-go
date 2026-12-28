@@ -61,11 +61,7 @@ func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(contex
 			yield(*new(Out), err)
 			return
 		}
-		listening, stop := context.WithCancel(ctx)
-		changed := make(chan struct{}, 1)
-		var listener sync.WaitGroup
-		listener.Go(func() { p.listen(listening, changed) })
-		defer listener.Wait()
+		changed, stop := p.changes(ctx)
 		defer stop()
 
 		var last *mcp.CallToolResult
@@ -112,6 +108,16 @@ func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(contex
 			}
 		}
 	}
+}
+
+// changes returns a channel that says when to read again, as [peer.listen] does, and a function that ends it and waits
+// until it has ended.
+func (p *peer) changes(ctx context.Context) (changed <-chan struct{}, stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	told := make(chan struct{}, 1)
+	var listener sync.WaitGroup
+	listener.Go(func() { p.listen(ctx, told) })
+	return told, func() { cancel(); listener.Wait() }
 }
 
 // listen sends to changed when it is time to read again, until ctx ends: when it first listens to the app, or can't, and
