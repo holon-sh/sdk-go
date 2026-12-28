@@ -128,7 +128,7 @@ func TestListedFileFunctions(t *testing.T) {
 	if got, _ := json.Marshal(listed.Tools[1].InputSchema); !reflect.DeepEqual(listed.Tools[1].InputSchema, want) {
 		t.Errorf("input schema = %s", got)
 	}
-	if exports := listed.Tools[0]; exports.OutputSchema != nil || exports.Meta["sh.holon/fn"].(map[string]any)["output"] != "file" {
+	if exports := listed.Tools[0]; exports.OutputSchema != nil {
 		t.Errorf("a function that returns a file = %+v", exports)
 	}
 	note := *listed.Tools[2]

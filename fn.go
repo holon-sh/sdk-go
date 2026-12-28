@@ -14,8 +14,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const fnMetaKey = "sh.holon/fn"
-
 type effect int
 
 const (
@@ -276,17 +274,13 @@ func (o *offered) publish() {
 	if o.serve == nil || o.app.server == nil {
 		return
 	}
-	marks := map[string]any{"output": o.output.kind}
-	if o.task != nil {
-		marks["task"] = true
-	}
-	meta := mcp.Meta{fnMetaKey: marks}
+	var meta mcp.Meta
 	if o.page {
 		ui := map[string]any{"resourceUri": pageURI}
 		if len(o.pageVisibility) > 0 {
 			ui["visibility"] = o.pageVisibility
 		}
-		meta["ui"] = ui
+		meta = mcp.Meta{"ui": ui}
 	}
 	hints := &mcp.ToolAnnotations{ReadOnlyHint: o.effect == effectRead, IdempotentHint: o.idempotent || o.effect == effectRead}
 	if o.effect != effectRead {
@@ -484,7 +478,7 @@ func (o output) pack(ctx context.Context, out any) (*mcp.CallToolResult, error) 
 		return embedFile(ctx, returned)
 	}
 	if o.kind == "void" {
-		return &mcp.CallToolResult{Content: []mcp.Content{}}, nil
+		return &mcp.CallToolResult{Content: []mcp.Content{}, StructuredContent: map[string]any{"result": nil}}, nil
 	}
 	encoded, err := jsonv2.Marshal(out, outputOptions)
 	if err != nil {

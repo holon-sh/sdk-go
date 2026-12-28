@@ -75,7 +75,7 @@ func inputSchema[In any](toolName string) (*jsonschema.Schema, func(json.RawMess
 func outputOf[Out any](toolName string) (output, error) {
 	switch reflect.TypeFor[Out]() {
 	case reflect.TypeFor[struct{}]():
-		return output{kind: "void"}, nil
+		return output{kind: "void", schema: json.RawMessage(`{"type":"object","properties":{"result":{"type":"null"}},"required":["result"]}`)}, nil
 	case reflect.TypeFor[file.File]():
 		return output{kind: "file"}, nil
 	}
