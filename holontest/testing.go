@@ -157,7 +157,7 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 
 // Call invokes a typed Holon function or awaits a typed Holon task, decoding its typed output. A tool error is returned
 // as a *holon.ToolError. If the function asks its caller first, Call returns an error and the function does not run;
-// use [CallConfirmed].
+// use [CallConfirmed]. A task whose Result returns another type than its job takes [Start], and [Task] with that type.
 func Call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In) (Out, error) {
 	return call(ctx, c, tool, in, nil, nil)
 }

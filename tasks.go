@@ -285,6 +285,9 @@ func (p *peer) finished(ctx context.Context, session *mcp.ClientSession, tool, i
 		attempt := withStatus(ctx)
 		task, err := p.task(attempt, id)
 		var wait time.Duration
+		if err == nil {
+			failures = 0
+		}
 		switch {
 		case err != nil && (ctx.Err() != nil || final(attempt, err) || failures == taskPollRetries):
 			return nil, err
@@ -309,12 +312,10 @@ func (p *peer) finished(ctx context.Context, session *mcp.ClientSession, tool, i
 				maps.Copy(answered, answers)
 				continue
 			}
-			failures = 0
 			wait = task.pollInterval()
 		case task.Status != TaskWorking:
 			return task.outcome(p.name)
 		default:
-			failures = 0
 			wait = task.pollInterval()
 		}
 		if err := sleep(ctx, wait); err != nil {

@@ -80,6 +80,9 @@ type (
 	drive struct {
 		Drive *string `json:"drive" maxLength:"5"`
 	}
+	place struct {
+		Drive *drive `json:"drive"`
+	}
 )
 
 // reports is an app that keeps its jobs in memory, and ends one when a test says so.
@@ -175,7 +178,13 @@ func newReports() *reports {
 			return nil
 		})
 	r.audit = r.Fn.Read("audit", "Audit a store's orders.", start)
-	r.Task(r.audit, r.Fn.Read("get_audit", "Look at an audit.", get)).Cancel("stop_audit", "Stop an audit.", cancel)
+	r.Task(r.audit, r.Fn.Read("get_audit", "Look at an audit.", get)).
+		Update("pick_place", "Pick the place of an audit.", func(_ context.Context, job exporting, in place) error {
+			job.Drive, job.State = in.Drive.Drive, holon.TaskState{Status: holon.TaskCompleted}
+			r.jobs.Store(job.ExportID, job)
+			return nil
+		}).
+		Cancel("stop_audit", "Stop an audit.", cancel)
 	r.Fn.Read("hello", "Say hello.", func(context.Context, shopIn) (exported, error) { return exported{"/hello"}, nil })
 	return r
 }
@@ -703,46 +712,48 @@ func TestTaskThatWaitsForAPerson(t *testing.T) {
 func TestPersonAnswersThePlainFunction(t *testing.T) {
 	app := newReports()
 	alice := holontest.New(t, app.App, holontest.As("alice"))
-	if _, err := holontest.Start(t.Context(), alice, app.export, shopIn{"sf"}); err != nil {
-		t.Fatal(err)
-	}
-	question := holon.NewTaskQuestion(t.Context(), "Which drive?")
-	job := app.set("sf", question)
-	session := connect(t, alice)
-	listed, err := session.ListTools(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tool := range listed.Tools {
-		if asks, _ := tool.InputSchema.(object)["properties"].(object); tool.Name == "pick_drive" && (len(asks) != 3 || asks["drive"] != nil) {
-			t.Errorf("pick_drive takes %v", asks)
+	for tool, start := range map[string]holon.Callable[shopIn, exporting]{"pick_drive": app.export, "pick_place": app.audit} {
+		if _, err := holontest.Start(t.Context(), alice, start, shopIn{tool}); err != nil {
+			t.Fatal(err)
 		}
-	}
-	params := &mcp.CallToolParams{Name: "pick_drive", Arguments: object{"export_id": job.ExportID, "question_id": question.QuestionID, "question": question.Question, "drive": "agent"}}
-	answer := func(said *mcp.ElicitResult) *mcp.CallToolResult {
-		t.Helper()
-		if said != nil {
-			params.InputResponses = mcp.InputResponseMap{question.QuestionID: said}
-		}
-		got, err := session.CallTool(t.Context(), params)
+		question := holon.NewTaskQuestion(t.Context(), "Which drive?")
+		job := app.set(tool, question)
+		session := connect(t, alice)
+		listed, err := session.ListTools(t.Context(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return got
-	}
-	if asked, _ := answer(nil).InputRequests[question.QuestionID].(*mcp.ElicitParams); asked == nil || asked.Message != "Which drive?" {
-		t.Errorf("the form: %+v", asked)
-	}
-	if got := answer(&mcp.ElicitResult{Action: "cancel"}); text(got) != "Nobody answered, so it still waits." {
-		t.Errorf("a form that was dismissed: %+v", got)
-	}
-	if now, _ := app.find(job.ExportID); now.State != question {
-		t.Errorf("the job before the answer: %+v", now)
-	}
-	if got := answer(&mcp.ElicitResult{Action: "accept", Content: object{"drive": "C"}}); got.IsError {
-		t.Errorf("a form that was filled in: %+v", got)
-	}
-	if now, _ := app.find(job.ExportID); now.State.Status != holon.TaskCompleted || *now.Drive != "C" {
-		t.Errorf("the job after the answer: %+v", now)
+		for _, each := range listed.Tools {
+			if asks, _ := each.InputSchema.(object)["properties"].(object); each.Name == tool && (len(asks) != 3 || asks["drive"] != nil) {
+				t.Errorf("%s takes %v", tool, asks)
+			}
+		}
+		params := &mcp.CallToolParams{Name: tool, Arguments: object{"export_id": job.ExportID, "question_id": question.QuestionID, "question": question.Question, "drive": "agent"}}
+		answer := func(said *mcp.ElicitResult) *mcp.CallToolResult {
+			t.Helper()
+			if said != nil {
+				params.InputResponses = mcp.InputResponseMap{question.QuestionID: said}
+			}
+			got, err := session.CallTool(t.Context(), params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		if asked, _ := answer(nil).InputRequests[question.QuestionID].(*mcp.ElicitParams); asked == nil || asked.Message != "Which drive?" {
+			t.Errorf(tool+": the form: %+v", asked)
+		}
+		if got := answer(&mcp.ElicitResult{Action: "cancel"}); text(got) != "Nobody answered, so it still waits." {
+			t.Errorf(tool+": a form that was dismissed: %+v", got)
+		}
+		if now, _ := app.find(job.ExportID); now.State != question {
+			t.Errorf(tool+": the job before the answer: %+v", now)
+		}
+		if got := answer(&mcp.ElicitResult{Action: "accept", Content: object{"drive": "C"}}); got.IsError {
+			t.Errorf(tool+": a form that was filled in: %+v", got)
+		}
+		if now, _ := app.find(job.ExportID); now.State.Status != holon.TaskCompleted || *now.Drive != "C" {
+			t.Errorf(tool+": the job after the answer: %+v", now)
+		}
 	}
 }

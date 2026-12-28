@@ -417,6 +417,7 @@ type answer struct {
 	update   *offered
 	field    string
 	yesOrNo  bool
+	flat     bool               // the form asks for the fields of the answer, a struct
 	form     *jsonschema.Schema // what the person fills in, https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation
 	whole    *jsonschema.Schema // what the function takes from a client that can't show the form
 	unfilled *jsonschema.Schema // and from one that can
@@ -424,11 +425,12 @@ type answer struct {
 
 func (j *jobs) answerTo(name string, takes reflect.Type, input *jsonschema.Schema) (*answer, error) {
 	refuse := func(why string) (*answer, error) { return nil, fmt.Errorf("holon: %s: %v %s", name, takes, why) }
-	if len(input.Properties) != 1 || takes.NumField() != 1 {
+	if takes.NumField() != 1 || input.Properties[jsonName(takes.Field(0))] == nil {
 		return refuse("is not a struct with one field, the answer")
 	}
 	a := &answer{jobs: j, field: jsonName(takes.Field(0)), yesOrNo: takes.Field(0).Type.Kind() == reflect.Bool}
 	given := *input.Properties[a.field]
+	a.flat = given.Properties != nil
 	switch {
 	case !a.yesOrNo && takes.Field(0).Type.Kind() != reflect.Pointer:
 		return refuse("holds neither a bool nor a pointer, which is nil when the person declines")
@@ -438,7 +440,7 @@ func (j *jobs) answerTo(name string, takes reflect.Type, input *jsonschema.Schem
 	a.form = &jsonschema.Schema{Type: "object", Properties: map[string]*jsonschema.Schema{}}
 	if !a.yesOrNo {
 		asks, required := map[string]*jsonschema.Schema{a.field: &given}, []string{a.field}
-		if given.Properties != nil {
+		if a.flat {
 			asks, required = given.Properties, given.Required
 		}
 		for name, prop := range asks {
@@ -480,7 +482,7 @@ func (a *answer) from(said *mcp.ElicitResult, arguments map[string]any) {
 		arguments[a.field] = said.Action == "accept"
 	case said.Action != "accept":
 		arguments[a.field] = nil
-	case a.form.Properties[a.field] == nil:
+	case a.flat:
 		whole := map[string]any{}
 		maps.Copy(whole, said.Content)
 		arguments[a.field] = whole
