@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -81,79 +80,56 @@ func TestSubscribe(t *testing.T) {
 	}
 }
 
-func TestEventsDirectPollAndEventOnlyApp(t *testing.T) {
-	// Event-only app (zero app.Fn.Read) must still advertise events extension,
-	// enable holon://changes (resources.subscribe), hide events from tools/list,
-	// and work directly with EventNow + SubscribeEvent without Holon proxy.
-	var rows []row
-	app := holon.NewApp(holon.AppConfig{Name: "com.example/events-only", Version: "1", Description: "Event only"})
-	app.Event("order_placed", "An order was placed.",
-		func(_ context.Context, _ struct{}, since string) ([]row, error) {
-			var out []row
-			for _, r := range rows {
-				if since == "" || fmt.Sprint(r.ID) > since {
-					out = append(out, r)
-				}
+// Without Holon's endpoint a subscriber polls the app itself, at once when the app says that something changed, and goes
+// on when the app has been away.
+func TestSubscribeByPolling(t *testing.T) {
+	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
+	synctest.Test(t, func(t *testing.T) {
+		app := newShop()
+		handler, away := app.Handler(true), false
+		session := inMemory(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if away && r.Header.Get("Mcp-Method") == "events/poll" {
+				away = false
+				http.Error(w, "restarting", http.StatusServiceUnavailable)
+				return
 			}
-			return out, nil
-		},
-		func(context.Context, struct{}) (string, error) {
-			if len(rows) == 0 {
-				return "", nil
+			handler.ServeHTTP(w, r)
+		}))
+		since, err := holon.EventNow(t.Context(), session, "placed", storeFilter{})
+		if err != nil || since != "start" {
+			t.Fatalf("cursor without rows = %q, %v; want start", since, err)
+		}
+		app.add()
+		app.add()
+		var got []holon.Event[row]
+		told := time.Now()
+		for event, err := range holon.SubscribeEvent[storeFilter, row](t.Context(), session, "placed", storeFilter{}, since) {
+			if err != nil {
+				t.Fatal(err)
 			}
-			return fmt.Sprint(rows[len(rows)-1].ID), nil
-		},
-	)
-	served := httptest.NewServer(app.Handler(true))
-	defer served.Close()
-	t.Setenv("SHOP_MCP_URL", served.URL+"/mcp")
-	session := open(t, "shop")
-
-	discovered, err := session.Discover(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if discovered.Capabilities.Resources == nil || !discovered.Capabilities.Resources.Subscribe {
-		t.Errorf("event-only app resources.subscribe = %+v, want true", discovered.Capabilities.Resources)
-	}
-	if discovered.Capabilities.Extensions["io.modelcontextprotocol/events"] == nil {
-		t.Errorf("event-only app missing events extension: %+v", discovered.Capabilities.Extensions)
-	}
-	listed, err := session.ListTools(t.Context(), nil)
-	if err != nil || len(listed.Tools) != 0 {
-		t.Errorf("events leaked into tools/list: %+v, %v", listed, err)
-	}
-
-	// 0-row EventNow returns "start", and subsequent SubscribeEvent receives rows added right after.
-	since, err := holon.EventNow(t.Context(), session, "order_placed", struct{}{})
-	if err != nil || since != "start" {
-		t.Fatalf("0-row EventNow = %q, %v; want start", since, err)
-	}
-	rows = append(rows, row{1}, row{2})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	var got []holon.Event[row]
-	for ev, err := range holon.SubscribeEvent[struct{}, row](ctx, session, "order_placed", struct{}{}, since) {
-		if err != nil {
-			t.Fatal(err)
+			if waited := time.Since(told); waited > 2*time.Second {
+				t.Errorf("event %s came after %v", event.ID, waited)
+			}
+			if got = append(got, event); len(got) == 4 {
+				break
+			}
+			if len(got) > 1 {
+				synctest.Wait()
+				away, told = len(got) == 3, time.Now()
+				app.add()
+				app.Changed(t.Context())
+			}
 		}
-		got = append(got, ev)
-		if len(got) == 2 {
-			rows = append(rows, row{3})
-			app.Changed(t.Context())
+		want := []holon.Event[row]{{ID: "1", Cursor: "1", Data: row{1}}, {ID: "2", Cursor: "2", Data: row{2}}, {ID: "3", Cursor: "3", Data: row{3}}, {ID: "4", Cursor: "4", Data: row{4}}}
+		if !reflect.DeepEqual(got, want) || away {
+			t.Errorf("events = %+v, want %+v", got, want)
 		}
-		if len(got) == 3 {
-			break
+		for _, err := range holon.SubscribeEvent[storeFilter, struct{ ID bool }](t.Context(), session, "placed", storeFilter{}, "start") {
+			if err == nil || !strings.Contains(err.Error(), `shop.placed: event "1"`) {
+				t.Errorf("a row of another type: %v", err)
+			}
 		}
-	}
-	want := []holon.Event[row]{
-		{ID: "1", Cursor: "1", Data: row{1}},
-		{ID: "2", Cursor: "2", Data: row{2}},
-		{ID: "3", Cursor: "3", Data: row{3}},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("direct poll events = %+v, want %+v", got, want)
-	}
+	})
 }
 
 func TestSubscriptionStreams(t *testing.T) {

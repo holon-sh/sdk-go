@@ -10,10 +10,8 @@ import (
 	"io"
 	"iter"
 	"log/slog"
-	"maps"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -248,11 +246,11 @@ func EventNow[In any](ctx context.Context, caller ToolCaller, event string, in I
 	if err != nil {
 		return "", err
 	}
-	var cursor string
-	if err := followEvent[struct{}](ctx, p, event, map[string]any{"name": event, "arguments": in}, &cursor, func(*Event[struct{}]) bool { return false }); err != nil {
+	now := subscription[struct{}]{peer: p, event: event, in: in, tell: func(*Event[struct{}]) bool { return false }}
+	if err := now.follow(ctx); err != nil {
 		return "", err
 	}
-	return cmp.Or(cursor, beginning), nil
+	return cmp.Or(now.cursor, beginning), nil
 }
 
 // SubscribeEvent yields occurrences from another app's event source starting after since (a cursor from [EventNow] or a
@@ -265,45 +263,56 @@ func SubscribeEvent[In, Row any](ctx context.Context, caller ToolCaller, event s
 			yield(Event[Row]{}, err)
 			return
 		}
-		cursor := since
-		if err := followEvent(ctx, p, event, map[string]any{"name": event, "arguments": in}, &cursor, func(ev *Event[Row]) bool {
+		events := subscription[Row]{peer: p, event: event, in: in, cursor: since, tell: func(ev *Event[Row]) bool {
 			return ev == nil || yield(*ev, nil)
-		}); err != nil {
+		}}
+		if err := events.follow(ctx); err != nil {
 			yield(Event[Row]{}, err)
 		}
 	}
 }
 
-// followEvent delivers events from Holon's events/stream, falling back to direct events/poll when the peer has no
-// stream endpoint, until tell returns false, ctx ends, or a non-retryable error occurs.
-func followEvent[Row any](
-	ctx context.Context,
-	p *peer,
-	eventName string,
-	baseParams map[string]any,
-	cursor *string,
-	tell func(*Event[Row]) bool,
-) error {
-	for failures := 0; ; failures++ {
+// subscription follows another app's event source.
+type subscription[Row any] struct {
+	peer     *peer
+	event    string
+	in       any
+	cursor   string
+	failures int                    // in a row
+	tell     func(*Event[Row]) bool // gets nil when only the cursor may have moved, and returns false to end it
+}
+
+func (s *subscription[Row]) params() map[string]any {
+	params := map[string]any{"name": s.event, "arguments": s.in}
+	if s.cursor != "" {
+		params["cursor"] = s.cursor
+	}
+	return params
+}
+
+// follow delivers events from Holon's events/stream, falling back to direct events/poll when the peer has no stream
+// endpoint, until tell returns false, ctx ends, or a non-retryable error occurs.
+func (s *subscription[Row]) follow(ctx context.Context) error {
+	read, polling := s.stream, false
+	for {
 		attempt := withStatus(ctx)
-		err := readEventStream(attempt, p, eventName, baseParams, cursor, func(ev *Event[Row]) bool {
-			failures = 0
-			return tell(ev)
-		})
+		err := read(attempt)
 		je, isRPC := errors.AsType[*jsonrpc.Error](err)
 		switch {
 		case err == nil:
 			return nil
-		case isRPC && je.Code == jsonrpc.CodeMethodNotFound:
-			return pollEventLoop(ctx, p, eventName, baseParams, cursor, tell)
+		case isRPC && je.Code == jsonrpc.CodeMethodNotFound && !polling:
+			read, polling = s.poll, true
+			continue
 		case ctx.Err() != nil:
 			return ctx.Err()
 		case final(attempt, err):
 			return err
 		}
-		if err := sleep(ctx, backoff(failures)); err != nil {
+		if err := sleep(ctx, backoff(s.failures)); err != nil {
 			return err
 		}
+		s.failures++
 	}
 }
 
@@ -317,21 +326,10 @@ type eventNotice struct {
 	Error       *jsonrpc.Error  `json:"error"`
 }
 
-func readEventStream[Row any](
-	ctx context.Context,
-	p *peer,
-	eventName string,
-	baseParams map[string]any,
-	cursor *string,
-	tell func(*Event[Row]) bool,
-) error {
+func (s *subscription[Row]) stream(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	params := maps.Clone(baseParams)
-	if *cursor != "" {
-		params["cursor"] = *cursor
-	}
-	stream, err := p.open(ctx, p.holon, "events/stream", eventName, params)
+	stream, err := s.peer.open(ctx, s.peer.holon, "events/stream", s.event, s.params())
 	if err != nil {
 		return err
 	}
@@ -348,109 +346,89 @@ func readEventStream[Row any](
 			err = json.Unmarshal(message.Params, &notice)
 		}
 		if err != nil {
-			return fmt.Errorf("%s.%s: %w", p.name, eventName, err)
+			return fmt.Errorf("%s.%s: %w", s.peer.name, s.event, err)
 		}
 		var ev *Event[Row]
 		switch message.Method {
 		case "notifications/events/active":
 			if notice.Truncated {
-				slog.WarnContext(ctx, p.name+"."+eventName+" no longer has the events after the cursor, so some were missed")
+				slog.WarnContext(ctx, s.peer.name+"."+s.event+" no longer has the events after the cursor, so some were missed")
 			}
 			silence = deadHeartbeats * time.Duration(max(notice.HeartbeatMs, 1000)) * time.Millisecond
 		case "notifications/events/heartbeat":
 		case "notifications/events/event":
-			c := cmp.Or(notice.EventID, *cursor)
-			if notice.Cursor != nil {
-				c = *notice.Cursor
+			if ev, err = s.decode(notice.EventID, notice.Data); err != nil {
+				return err
 			}
-			ev = &Event[Row]{ID: notice.EventID, Cursor: c}
-			if err := json.Unmarshal(notice.Data, &ev.Data); err != nil {
-				return refusal{fmt.Errorf("%s.%s: event %q: %w", p.name, eventName, notice.EventID, err)}
-			}
+			s.cursor = cmp.Or(notice.EventID, s.cursor)
 		case "notifications/events/terminated":
 			return refusal{notice.Error}
 		default:
 			continue
 		}
 		if notice.Cursor != nil {
-			*cursor = *notice.Cursor
-		} else if ev != nil {
-			*cursor = ev.Cursor
+			s.cursor = *notice.Cursor
 		}
-		if !tell(ev) {
+		if ev != nil {
+			ev.Cursor = s.cursor
+		}
+		s.failures = 0
+		if !s.tell(ev) {
 			return nil
 		}
 	}
 }
 
-func pollEventLoop[Row any](
-	ctx context.Context,
-	p *peer,
-	eventName string,
-	baseParams map[string]any,
-	cursor *string,
-	tell func(*Event[Row]) bool,
-) error {
-	listening, stop := context.WithCancel(ctx)
-	changed := make(chan struct{}, 1)
-	var listener sync.WaitGroup
-	var started bool
-	defer listener.Wait()
-	defer stop()
+func (s *subscription[Row]) decode(id string, data json.RawMessage) (*Event[Row], error) {
+	ev := &Event[Row]{ID: id}
+	if err := json.Unmarshal(data, &ev.Data); err != nil {
+		return nil, refusal{fmt.Errorf("%s.%s: event %q: %w", s.peer.name, s.event, id, err)}
+	}
+	return ev, nil
+}
 
-	for failures := 0; ; {
-		params := maps.Clone(baseParams)
-		if *cursor != "" {
-			params["cursor"] = *cursor
-		}
-		attempt := withStatus(ctx)
-		raw, err := p.request(attempt, "events/poll", eventName, params)
+func (s *subscription[Row]) poll(ctx context.Context) error {
+	var changed <-chan struct{}
+	for {
+		raw, err := s.peer.request(ctx, "events/poll", s.event, s.params())
 		if err != nil {
-			if ctx.Err() != nil || final(attempt, err) {
-				return cmp.Or(ctx.Err(), err)
-			}
-			if err := sleep(ctx, backoff(failures)); err != nil {
-				return err
-			}
-			failures++
-			continue
+			return err
 		}
 		var res pollEventsResult
 		if err := json.Unmarshal(raw, &res); err != nil {
-			return fmt.Errorf("%s.%s: %w", p.name, eventName, err)
+			return refusal{fmt.Errorf("%s.%s: %w", s.peer.name, s.event, err)}
 		}
-		failures = 0
+		s.failures = 0
 		if len(res.Events) == 0 {
-			*cursor = cmp.Or(res.Cursor, *cursor)
-			if !tell(nil) {
+			s.cursor = cmp.Or(res.Cursor, s.cursor)
+			if !s.tell(nil) {
 				return nil
 			}
 		}
 		for _, occ := range res.Events {
-			var data Row
-			if err := json.Unmarshal(occ.Data, &data); err != nil {
-				return fmt.Errorf("%s.%s: event %q: %w", p.name, eventName, occ.EventID, err)
+			ev, err := s.decode(occ.EventID, occ.Data)
+			if err != nil {
+				return err
 			}
-			*cursor = cmp.Or(occ.EventID, res.Cursor, *cursor)
-			if !tell(&Event[Row]{ID: occ.EventID, Cursor: *cursor, Data: data}) {
+			s.cursor = cmp.Or(occ.EventID, res.Cursor, s.cursor)
+			ev.Cursor = s.cursor
+			if !s.tell(ev) {
 				return nil
 			}
 		}
 		if res.HasMore {
 			continue
 		}
-		if !started {
-			started = true
-			listener.Go(func() { p.listen(listening, changed) })
+		if changed == nil {
+			var stop func()
+			changed, stop = s.peer.changes(ctx)
+			defer stop()
 		}
-		timer := time.NewTimer(cmp.Or(time.Duration(res.NextPollMs)*time.Millisecond, 10*time.Second))
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return ctx.Err()
 		case <-changed:
-			timer.Stop()
-		case <-timer.C:
+		case <-time.After(cmp.Or(time.Duration(res.NextPollMs)*time.Millisecond, 10*time.Second)):
 		}
 	}
 }
