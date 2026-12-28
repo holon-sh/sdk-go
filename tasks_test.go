@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -362,8 +363,9 @@ func TestTaskBetweenApps(t *testing.T) {
 		_, _, mcpStartErr := tasks.Start(ctx, &mcp.CallToolParams{Name: "export", Arguments: in})
 		mcpCancelErr := tasks.Cancel(ctx, exportStarted.ID())
 		mcpCancelReadErr := tasks.Cancel(ctx, auditStarted.ID())
-		return "", &holon.ToolError{Message: fmt.Sprintf("start=%v|cancelWrite=%v|cancelMismatched=%v|cancelFallback=%v|cancelRead=%v|mcpStart=%v|mcpCancel=%v|mcpCancelRead=%v",
-			startErr, cancelWriteErr, cancelMismatchedErr, cancelFallbackErr, cancelReadErr, mcpStartErr, mcpCancelErr, mcpCancelReadErr)}
+		mcpUpdateErr := tasks.Update(ctx, exportStarted.ID(), mcp.InputResponseMap{})
+		return "", &holon.ToolError{Message: fmt.Sprintf("start=%v|cancelWrite=%v|cancelMismatched=%v|cancelFallback=%v|cancelRead=%v|mcpStart=%v|mcpCancel=%v|mcpCancelRead=%v|mcpUpdate=%v",
+			startErr, cancelWriteErr, cancelMismatchedErr, cancelFallbackErr, cancelReadErr, mcpStartErr, mcpCancelErr, mcpCancelReadErr, mcpUpdateErr)}
 	})
 	nonDestructive := web.Fn.Write("non_destructive", "Try task cancels from non-destructive write.", func(ctx context.Context, _ struct{}) (string, error) {
 		cancelExportErr := holon.TaskOf(session, "export", exportStarted.ID(), decodeCall[exported]("export")).Cancel(ctx)
@@ -380,7 +382,8 @@ func TestTaskBetweenApps(t *testing.T) {
 		!strings.Contains(err.Error(), "cancelRead=<nil>") ||
 		!strings.Contains(err.Error(), "mcpStart=reads is declared read and called shop.export") ||
 		!strings.Contains(err.Error(), "mcpCancel=reads is declared read and called shop.export") ||
-		!strings.Contains(err.Error(), "mcpCancelRead=<nil>") {
+		!strings.Contains(err.Error(), "mcpCancelRead=<nil>") ||
+		!strings.Contains(err.Error(), "mcpUpdate=reads is declared read and called shop.export") {
 		t.Errorf("read caller task effect check: %v", err)
 	}
 	if _, err := holontest.Call(t.Context(), webClient, nonDestructive, struct{}{}); err == nil ||
@@ -667,5 +670,70 @@ func TestTaskAnswers(t *testing.T) {
 				t.Errorf("result: %s, with %d answers to come", got, len(tc.answers))
 			}
 		})
+	}
+}
+
+func TestTaskThatWaitsForAPerson(t *testing.T) {
+	question := &mcp.ElicitParams{Mode: "url", Message: "Connect your account.", URL: "https://shop.test/connect", ElicitationID: "1"}
+	asks := state{Status: holon.TaskInputRequired, Message: "Which account?", InputRequests: mcp.InputRequestMap{"connect": question}}
+	app := newReports()
+	app.export.Update(func(_ context.Context, id string, answers mcp.InputResponseMap) error {
+		if answers["connect"].(*mcp.ElicitResult).Action != "accept" {
+			return &holon.ToolError{Message: "Connect the account first."}
+		}
+		app.exports.Store(id, &state{Status: holon.TaskCompleted, Value: exported{"/sf"}})
+		return nil
+	})
+	app.Task.Read("ask", "Ask.",
+		func(_ context.Context, in shopIn) (string, error) { return in.Store, nil },
+		func(_ context.Context, id string) (*state, error) {
+			asked := asks
+			if id == "so far" {
+				asked.Value = exported{"/so-far"}
+			}
+			return &asked, nil
+		},
+	)
+	alice := holontest.New(t, app.App, holontest.As("alice"))
+
+	plain := connect(t, alice)
+	for store, want := range map[string]string{
+		"so far": `{"url":"/so-far"}`,
+		"sf":     "Waiting for an answer that this client cannot give: Which account?\nIt goes on; do not start it again.",
+	} {
+		res, err := plain.CallTool(t.Context(), &mcp.CallToolParams{Name: "ask", Arguments: shopIn{store}})
+		if err != nil || res.IsError != (store == "sf") || text(res) != want {
+			t.Errorf("%s without tasks: %+v, %v, want %s", store, res, err, want)
+		}
+	}
+
+	export, err := holontest.Start(t.Context(), alice, app.export, shopIn{"sf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "sf user:https://issuer.test:alice"
+	app.exports.Store(key, &asks)
+	if st, err := export.Status(t.Context()); err != nil || !reflect.DeepEqual(*st, asks) {
+		t.Errorf("status of a task that asks: %+v, %v", st, err)
+	}
+	for _, tc := range []struct{ id, question, action, want string }{
+		{export.ID(), "earlier", "accept", "<nil>"},
+		{export.ID(), "connect", "decline", "Connect the account first."},
+		{fmt.Sprintf("ask:%d:sf", time.Now().UnixMilli()), "connect", "accept", "ask takes no answers."},
+		{export.ID(), "connect", "accept", "<nil>"},
+	} {
+		err := alice.Tasks().Update(t.Context(), tc.id, mcp.InputResponseMap{tc.question: &mcp.ElicitResult{Action: tc.action}})
+		if !strings.Contains(fmt.Sprint(err), tc.want) {
+			t.Errorf("%s of %q for %s: %v, want %s", tc.action, tc.question, tc.id, err, tc.want)
+		}
+	}
+	if out, err := export.Result(t.Context()); err != nil || out.URL != "/sf" {
+		t.Errorf("result after the answer: %v, %v", out, err)
+	}
+
+	app.exports.Store(key, &asks)
+	cancelled := export.Cancel(t.Context())
+	if st, err := export.Status(t.Context()); cancelled != nil || err != nil || st.Status != holon.TaskCancelled {
+		t.Errorf("cancel of a task that asks: %v, then %+v, %v", cancelled, st, err)
 	}
 }

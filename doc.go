@@ -45,6 +45,10 @@
 // result, and then answers with the error "Still running. It goes on; do not start it again." The call answers that
 // early when the app is told to stop, and the work goes on for as long as the app keeps it going.
 //
+// A task that needs a person says so with [TaskInputRequired] and its [TaskState.InputRequests], and gets the answers
+// through the function given to Update. A client without MCP's tasks cannot answer. Its call ends with the Value that goes
+// with the status, or with an error that says what the task waits for.
+//
 // # Watching
 //
 // Every read can be watched, with nothing declared: a watcher reads again when a write ends or the app calls
