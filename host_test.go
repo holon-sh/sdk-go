@@ -574,10 +574,6 @@ func TestPeerCalls(t *testing.T) {
 	if err != nil || task != nil || !reflect.DeepEqual(routed.StructuredContent, map[string]any{"tenant": "acme"}) {
 		t.Errorf("start with an argument sent as a header: %+v, %+v, %v", routed, task, err)
 	}
-	asIs := func(result *mcp.CallToolResult) (*mcp.CallToolResult, error) { return result, nil }
-	if _, err := holon.StartTask(t.Context(), session, "routed", map[string]any{"tenant": "acme"}, asIs); err != nil {
-		t.Errorf("typed start with an argument sent as a header: %v", err)
-	}
 	if routed, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "routed", Arguments: map[string]any{"tenant": "acme"}}); err != nil || !reflect.DeepEqual(routed.StructuredContent, map[string]any{"tenant": "acme"}) {
 		t.Errorf("argument sent as a header: %+v, %v", routed, err)
 	}

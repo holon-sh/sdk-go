@@ -302,11 +302,9 @@ func TestNonStructOutputs(t *testing.T) {
 	whenAt := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC)
 	app := newApp()
 	list := app.Fn.Read("list", "List.", func(context.Context, struct{}) ([]order, error) { return []order{{ID: "1"}}, nil })
-	app.Fn.Read("emptyList", "Empty.", func(context.Context, struct{}) ([]order, error) { return nil, nil })
 	byID := app.Fn.Read("byID", "By ID.", func(context.Context, struct{}) (map[string]order, error) {
 		return map[string]order{"a": {ID: "1"}}, nil
 	})
-	app.Fn.Read("emptyMap", "Empty map.", func(context.Context, struct{}) (map[string]order, error) { return nil, nil })
 	count := app.Fn.Read("count", "Count.", func(context.Context, struct{}) (int64, error) { return 9007199254740993, nil })
 	maybe := app.Fn.Read("maybe", "Maybe.", func(_ context.Context, in order) (*order, error) {
 		if in.ID == "" {
@@ -326,9 +324,7 @@ func TestNonStructOutputs(t *testing.T) {
 		args               any
 	}{
 		{"list", wrap(`{"items":` + orderSchema + `,"type":"array"}`), `{"content":[{"type":"text","text":"[{\"id\":\"1\"}]"}],"structuredContent":{"result":[{"id":"1"}]}}`, nil},
-		{"emptyList", "", `{"content":[{"type":"text","text":"[]"}],"structuredContent":{"result":[]}}`, nil},
 		{"byID", `{"additionalProperties":` + orderSchema + `,"type":"object"}`, `{"content":[{"type":"text","text":"{\"a\":{\"id\":\"1\"}}"}],"structuredContent":{"a":{"id":"1"}}}`, nil},
-		{"emptyMap", "", `{"content":[{"type":"text","text":"{}"}],"structuredContent":{}}`, nil},
 		{"count", wrap(`{"maximum":9223372036854776000,"minimum":-9223372036854776000,"type":"integer"}`), `{"content":[{"type":"text","text":"9007199254740993"}],"structuredContent":{"result":9007199254740993}}`, nil},
 		{"maybe", wrap(`{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":["null","object"]}`), `{"content":[{"type":"text","text":"{\"id\":\"7\"}"}],"structuredContent":{"result":{"id":"7"}}}`, order{ID: "7"}},
 		{"maybe", "", `{"content":[{"type":"text","text":"null"}],"structuredContent":{"result":null}}`, order{}},

@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -66,8 +65,7 @@ func newEventSource[In, Row any](
 	if err != nil {
 		return nil, err
 	}
-	inputs, _ := inSchema.(*jsonschema.Schema)
-	if inline, err := inlineBytes(inputs, name+" input"); err != nil {
+	if inline, err := inlineBytes(inSchema, name+" input"); err != nil {
 		return nil, err
 	} else if inline > 0 {
 		return nil, fmt.Errorf("holon: %s event input cannot contain files", name)
