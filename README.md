@@ -7,150 +7,123 @@
 [![Apache 2.0 License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/jXExyBdy)
 
-This repository contains the Go runtime for [`holon`](https://github.com/holon-sh/cli).
+**Write a function once. Agents and traditional apps can both call it.**
 
-## Install
+Holon turns a function into a tool that agents such as Claude and ChatGPT can use, and into a typed client for your web pages and other services. There's no separate API to write for either.
 
-```sh
-go get github.com/holon-sh/sdk-go@latest
-```
+```go
+// server.go
+package main
 
-## Invoking MCP servers
+import (
+	"context"
+	"log"
 
-List the MCP servers your app uses under `sh.holon.requires` in a [`server.json`](https://modelcontextprotocol.io/registry/quickstart#step-4-create-server-json) next to your server. This example uses the public [Hugging Face](https://huggingface.co/docs/hub/en/hf-mcp-server) MCP server:
+	holon "github.com/holon-sh/sdk-go"
+)
 
-```json
-{
-  "name": "com.example/foo",
-  "version": "0.1.0",
-  "description": "Example Foo",
-  "_meta": {
-    "io.modelcontextprotocol.registry/publisher-provided": {
-      "sh.holon": {
-        "requires": {
-          "huggingface": { "url": "https://huggingface.co/mcp" }
-        }
-      }
-    }
-  }
+type Product struct {
+	Item string `json:"item"`
+}
+
+var prices = map[string]int{"tea": 450}
+
+func priceOf(_ context.Context, in Product) (int, error) {
+	cents, ok := prices[in.Item]
+	if !ok {
+		return 0, &holon.ToolError{Message: in.Item + " is not on sale."}
+	}
+	return cents, nil
+}
+
+func order(ctx context.Context, in Product) error {
+	if _, err := priceOf(ctx, in); err != nil {
+		return err
+	}
+	log.Println("New order:", in.Item)
+	return nil
+}
+
+func main() {
+	app := holon.NewApp(holon.AppConfig{
+		Name:        "com.example/shop",
+		Version:     "0.1.0",
+		Description: "A shop",
+	})
+	app.Fn.Read("price_of", "Look up what an item costs, in cents.", priceOf)
+	app.Fn.Write("order", "Order an item.", holon.Void(order))
+	if err := app.Serve(context.Background()); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
-### Type-checking MCP invocations
+That is a whole app. Holon describes each function to its callers from its name, description and Go types, and checks what they send against those types. `app.Fn.Read` declares a function that changes nothing. `app.Fn.Write` declares one that can change something, so agents may ask the person before they call it.
+
+## Get started
 
 ```sh
-holon types generate
-go test ./...
+curl -fsSL https://holonlabs.ai/install.sh | sh
+holon init shop --lang go
+cd shop
+holon login https://<team>.holon.tools
+holon dev
 ```
 
-`holon types generate` writes a package with a typed client for each server into your project's `holon` directory. Connect with `holon.Connect` and pass the `*mcp.ClientSession` to the generated client:
+This makes an app with one function and a web page, and runs it in the cloud. `<team>.holon.tools` is your address in Holon Cloud, which is in early access: [request yours](https://holon.tools/). An app is also a standard [MCP](https://modelcontextprotocol.io) server, so you can run it yourself with `go run .`.
+
+In a module you already have, run `go get github.com/holon-sh/sdk-go@latest`.
+
+## Call it from anywhere
+
+**An agent** needs only the app's address. For example, in Claude Code:
+
+```sh
+claude mcp add --transport http shop https://<team>.holon.tools/mcp/shop
+```
+
+**A web page** calls the same functions through [`holon-ui`](https://github.com/holon-sh/sdk-ui):
+
+```ts
+import { connect } from "#holon-ui";
+
+const { app } = await connect();
+const cents = await app.price_of({ item: "tea" });
+```
+
+**Another app or service** gets a typed client, in Go, TypeScript or Python:
 
 ```go
-import (
-	holon "github.com/holon-sh/sdk-go"
-
-	"example.com/foo/holon/huggingface"
-)
-
-session, err := holon.Connect(ctx, "huggingface")
+session, err := holon.Connect(ctx, "shop")
 if err != nil {
 	return err
 }
 defer session.Close()
 
-hub := huggingface.Client{Caller: session}
-
-query, limit := "llama", "3"
-
-hub.HubRepoSearch(ctx, huggingface.HubRepoSearchInput{Query: &query})
-
-hub.HubRepoSearch(ctx, huggingface.HubRepoSearchInput{Limit: &limit})
-// cannot use &limit (value of type *string) as *"encoding/json".Number value in struct literal
-
-hub.HubSearch(ctx, huggingface.HubRepoSearchInput{Query: &query})
-// hub.HubSearch undefined (type huggingface.Client has no field or method HubSearch)
+client := shop.Client{Caller: session}
+cents, err := client.PriceOf(ctx, shop.PriceOfInput{Item: "tea"})
 ```
 
-Sessions can be shared across requests. Calls carry the requester's identity from `ctx` (valid for up to 5 minutes per request), or override it per call with `holon.ActAs(ctx, subject)` or `holon.AsApp(ctx)`, also to wait longer than that for a task. Pass `holon.WithActor(app)` only when calling on behalf of another app whose `mayAct` lists this app. MCP resource subscriptions (`session.Subscribe`) are not supported on shared sessions.
+Name the apps you call in `server.json`, and `holon check` [generates their clients](https://holonlabs.ai/docs/types/) and checks every call. A wrong function name or argument doesn't compile. This works for any MCP server, not only for Holon apps. A service that runs outside Holon sets `SHOP_MCP_URL` to the app's address.
 
-## Functions, tasks, watching, and events
+## Run it in the cloud
 
-Declare functions on `app.Fn`, tasks on `app.Task`, and event sources on `app.Event`. Chain modifiers like `.NonDestructive()`, `.Idempotent()`, `.Confirm(...)`, `.Cancel(...)`, `.Page()`, and `.PageVisibility(...)` directly on the returned declaration.
+`holon dev` runs your app in the cloud and gives it a URL. Each save goes to the app that is already running, so there's no image to build and no deploy to wait for.
 
-```go
-type StoreIn struct {
-	Store string `json:"store"`
-}
+`holon deploy` puts it in production, at an address that stays the same. A deployed app keeps running, so a call doesn't wait for it to start.
 
-type OrderIn struct {
-	ID int `json:"id"`
-}
+## What else a function can do
 
-type Order struct {
-	ID   int    `json:"id"`
-	Item string `json:"item"`
-}
+- **[Know who is calling](https://holonlabs.ai/docs/identity-and-authorization/).** Holon signs people in and tells the function which person or app called. Calls to other apps are made for the same person.
+- **[Ask before it runs](https://holonlabs.ai/docs/#ask-before-running).** The person confirms, in the agent or in the browser.
+- **[Keep callers up to date](https://holonlabs.ai/docs/#live-updates).** Callers can watch a read or subscribe to events instead of asking again and again.
+- **[Work in the background](https://holonlabs.ai/docs/#tasks).** Callers can start a long task, leave, and come back for the result.
+- **[Take and return files](https://holonlabs.ai/docs/#files).**
+- **[Be tested](https://holonlabs.ai/docs/#tests)** as any person or app you name, without a server.
 
-type Export struct {
-	CSV string `json:"csv"`
-}
+## Learn more
 
-func main() {
-	app := holon.NewApp(holon.AppConfig{}) // name, version, and description come from server.json
-	app.Fn.Read("orders", "List the caller's orders in a store.", orders)
-	app.Fn.Write("cancel_order", "Cancel one of the caller's orders.", holon.Void(cancelOrder)).
-		Confirm(confirmCancel)
-	app.Task.Write("export_orders", "Export the caller's orders in a store as CSV.", startExport, exportStatus).
-		Cancel(stopExport).
-		NonDestructive()
-	app.Event("order_placed", "An order was placed in a store.", ordersAfter, newestOrder)
-	log.Fatal(app.Serve(context.Background()))
-}
-```
-
-An input is checked against its type's schema, and then by the type's `Validate() error` method if it has one. Callers see either error.
-
-Tasks belong to the app: neither Holon nor this package keeps, retries, or ends them. Mint a random ID in `start`, record it with `holon.Owner(ctx)`, and check ownership in `status`. Callers with MCP task support get a task handle immediately; callers without MCP task support hold for up to 45 seconds before receiving a `"Still running. It goes on; do not start it again."` result.
-
-After a change that no write function made, such as in a webhook, call `app.Changed(ctx)`, so that watchers and subscribers read again.
-
-### Calling another app's tasks, watches, and events
-
-Generated clients expose plain calls, task handles, watches, and events directly on `*Client`:
-
-```go
-// Plain call waits for the completed task result.
-export, err := rep.ExportOrders(ctx, reports.ExportOrdersInput{Store: store})
-
-// Or start, store the ID, and inspect or cancel later.
-started, err := rep.StartExportOrders(ctx, reports.ExportOrdersInput{Store: store})
-task := rep.ExportOrdersTask(started.ID())
-state, err := task.Status(ctx)
-if state.Status == holon.TaskWorking {
-	err = task.Cancel(ctx)
-}
-
-// Watch a read for changes.
-for current, err := range rep.WatchOrders(ctx, reports.OrdersInput{Store: store}) {
-	if err != nil {
-		return err
-	}
-	log.Printf("orders: %d", len(current))
-}
-
-// Subscribe to events with a persisted cursor.
-since, err := rep.OrderPlacedNow(ctx, reports.OrderPlacedInput{Store: store})
-for event, err := range rep.SubscribeOrderPlaced(ctx, reports.OrderPlacedInput{Store: store}, since) {
-	if err != nil {
-		return err
-	}
-	log.Printf("order %s: %s", event.ID, event.Data.Item)
-	since = event.Cursor
-}
-```
-
-Run background watchers and subscribers with `holon.AsApp(ctx)`. Do not exit on `holon.ErrNotBound`: `holon types generate` starts apps without dependency URLs configured.
-
-## Community
-
-Ask questions and share what you're building on the [Holon Discord](https://discord.gg/jXExyBdy).
+- [Build an app](https://holonlabs.ai/docs/build-an-app/), a tutorial
+- [Documentation](https://holonlabs.ai/docs/)
+- [API reference](https://pkg.go.dev/github.com/holon-sh/sdk-go), with every function, option and type of this SDK
+- [Discord](https://discord.gg/jXExyBdy), for questions and what you're building
