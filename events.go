@@ -45,9 +45,7 @@ func (a *App) Event[In, Row any](
 	if err == nil {
 		err = a.claim(name, source)
 	}
-	if err != nil {
-		a.record(err)
-	}
+	a.record(err)
 }
 
 func newEventSource[In, Row any](

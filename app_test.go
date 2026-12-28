@@ -49,7 +49,8 @@ func TestAppConfig(t *testing.T) {
 			cfg := valid()
 			tc.mutate(&cfg)
 			app := holon.NewApp(cfg)
-			// Declarations chained onto a misconfigured App must not panic.
+			// Declarations on a misconfigured App, or on its server, must not panic.
+			app.Server().AddPrompt(&mcp.Prompt{Name: "noop"}, nil)
 			app.Fn.Write("noop", "Noop.", holon.Void(func(context.Context, struct{}) error { return nil })).NonDestructive()
 			if err := app.Err(); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Err() = %v, want %q", err, tc.want)
