@@ -449,7 +449,8 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 // as a protocol error, so that who watches the function or serves its events tries again.
 func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, error) {
 	shown, ok := errors.AsType[*ToolError](err)
-	if asks, _ := errors.AsType[*jsonrpc.Error](err); !ok && asks != nil && strings.Contains(string(asks.Data), "https://holonlabs.ai/problems/") {
+	var problem struct{ Type string }
+	if asks, _ := errors.AsType[*jsonrpc.Error](err); !ok && asks != nil && json.Unmarshal(asks.Data, &problem) == nil && strings.HasPrefix(problem.Type, "https://holonlabs.ai/problems/") {
 		shown, ok = &ToolError{Message: asks.Message}, true
 	}
 	switch {
