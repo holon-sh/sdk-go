@@ -65,12 +65,14 @@ type Callable[In, Out any] interface {
 // what a Read function can. Any declaration error is accumulated on the [App] (see [App.Err]).
 type Fn struct{ app *App }
 
-// Read declares a function that changes nothing.
+// Read declares a function that changes nothing. name is what callers call it by, and description tells them, and the
+// models that choose between functions, what it does.
 func (f Fn) Read[In, Out any](name, description string, fn func(context.Context, In) (Out, error)) *ReadFn[In, Out] {
 	return &ReadFn[In, Out]{decl[In, Out]{offer[In, Out](f.app, name, description, effectRead, fn, nil)}}
 }
 
-// Write declares a function that changes something.
+// Write declares a function that changes something. name is what callers call it by, and description tells them, and the
+// models that choose between functions, what it does.
 func (f Fn) Write[In, Out any](name, description string, fn func(context.Context, In) (Out, error)) *WriteFn[In, Out] {
 	return &WriteFn[In, Out]{decl[In, Out]{offer[In, Out](f.app, name, description, effectDestructive, fn, nil)}}
 }
@@ -81,8 +83,9 @@ func (f Fn) Write[In, Out any](name, description string, fn func(context.Context
 // [task]: https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks
 type Tasks struct{ app *App }
 
-// Read declares a read-only task. start mints and stores a random ID, and status returns the task's state or nil if the
-// caller has no such task.
+// Read declares a task that changes nothing. start begins the work and returns a random ID that it has stored, and status
+// returns the state of the task with that ID, or nil if the caller has no such task. Callers who can start a task may
+// ask about any ID, so status must check whose it is.
 func (t Tasks) Read[In, Out any](
 	name, description string,
 	start func(context.Context, In) (string, error),
@@ -91,8 +94,9 @@ func (t Tasks) Read[In, Out any](
 	return &ReadTask[In, Out]{decl[In, Out]{offerTask(t.app, name, description, effectRead, start, status)}}
 }
 
-// Write declares a mutating task. start mints and stores a random ID, and status returns the task's state or nil if the
-// caller has no such task.
+// Write declares a task that changes something. start begins the work and returns a random ID that it has stored, and
+// status returns the state of the task with that ID, or nil if the caller has no such task. Callers who can start a task
+// may ask about any ID, so status must check whose it is.
 func (t Tasks) Write[In, Out any](
 	name, description string,
 	start func(context.Context, In) (string, error),
@@ -110,10 +114,11 @@ func (*decl[In, Out]) callable(In, Out) {}
 // ReadFn is a declared read function.
 type ReadFn[In, Out any] struct{ decl[In, Out] }
 
-// Page binds the tool to the application's ui://page MCP App view.
+// Page shows the app's page with the function's result in hosts that have MCP Apps. The app needs an [AppConfig.Page] or an
+// [AppConfig.PageDir].
 func (r *ReadFn[In, Out]) Page() *ReadFn[In, Out] { r.fn.setPage(nil); return r }
 
-// PageVisibility binds the tool to ui://page and limits which of "model" or "app" can call it.
+// PageVisibility is Page and says who may call the function: "model", the page ("app"), or both, as with Page.
 func (r *ReadFn[In, Out]) PageVisibility(visibility ...string) *ReadFn[In, Out] {
 	r.fn.setPage(slices.Clone(visibility))
 	return r
@@ -122,28 +127,31 @@ func (r *ReadFn[In, Out]) PageVisibility(visibility ...string) *ReadFn[In, Out] 
 // WriteFn is a declared write function.
 type WriteFn[In, Out any] struct{ decl[In, Out] }
 
-// NonDestructive marks the write function as non-destructive.
+// NonDestructive says that the function only adds something, such as an order. Clients often ask the person before each
+// call of one that is not marked.
 func (w *WriteFn[In, Out]) NonDestructive() *WriteFn[In, Out] {
 	w.fn.mutate(func() { w.fn.effect = effectWrite })
 	return w
 }
 
-// Idempotent marks the write function as idempotent.
+// Idempotent says that calling the function again with the same input changes nothing more, so a client may retry it.
 func (w *WriteFn[In, Out]) Idempotent() *WriteFn[In, Out] {
 	w.fn.mutate(func() { w.fn.idempotent = true })
 	return w
 }
 
-// Confirm asks the caller the question returned by fn before running the write function.
+// Confirm asks the caller the question that fn returns, made by [Ask], before the function runs. fn gets the function's
+// input, and a [ToolError] from it refuses the call. A client that cannot ask gets an error, and the function does not run.
 func (w *WriteFn[In, Out]) Confirm(fn func(context.Context, In) (Question, error)) *WriteFn[In, Out] {
 	w.fn.setConfirm(wrapConfirm(fn))
 	return w
 }
 
-// Page binds the tool to the application's ui://page MCP App view.
+// Page shows the app's page with the function's result in hosts that have MCP Apps. The app needs an [AppConfig.Page] or an
+// [AppConfig.PageDir].
 func (w *WriteFn[In, Out]) Page() *WriteFn[In, Out] { w.fn.setPage(nil); return w }
 
-// PageVisibility binds the tool to ui://page and limits which of "model" or "app" can call it.
+// PageVisibility is Page and says who may call the function: "model", the page ("app"), or both, as with Page.
 func (w *WriteFn[In, Out]) PageVisibility(visibility ...string) *WriteFn[In, Out] {
 	w.fn.setPage(slices.Clone(visibility))
 	return w
@@ -152,16 +160,18 @@ func (w *WriteFn[In, Out]) PageVisibility(visibility ...string) *WriteFn[In, Out
 // ReadTask is a declared read-only task.
 type ReadTask[In, Out any] struct{ decl[In, Out] }
 
-// Cancel registers the handler that stops a working task.
+// Cancel takes the function that stops the work when a caller cancels the task, given the task's ID. It runs only for
+// a task that status says is working. Without it the work goes on.
 func (r *ReadTask[In, Out]) Cancel(fn func(context.Context, string) error) *ReadTask[In, Out] {
 	r.fn.setCancel(fn)
 	return r
 }
 
-// Page binds the task tool to the application's ui://page MCP App view.
+// Page shows the app's page with the task's result in hosts that have MCP Apps. The app needs an [AppConfig.Page] or an
+// [AppConfig.PageDir].
 func (r *ReadTask[In, Out]) Page() *ReadTask[In, Out] { r.fn.setPage(nil); return r }
 
-// PageVisibility binds the task tool to ui://page and limits which of "model" or "app" can call it.
+// PageVisibility is Page and says who may call the task: "model", the page ("app"), or both, as with Page.
 func (r *ReadTask[In, Out]) PageVisibility(visibility ...string) *ReadTask[In, Out] {
 	r.fn.setPage(slices.Clone(visibility))
 	return r
@@ -170,34 +180,38 @@ func (r *ReadTask[In, Out]) PageVisibility(visibility ...string) *ReadTask[In, O
 // WriteTask is a declared mutating task.
 type WriteTask[In, Out any] struct{ decl[In, Out] }
 
-// NonDestructive marks the task as non-destructive.
+// NonDestructive says that the task only adds something, such as an export. Clients often ask the person before each call
+// of one that is not marked.
 func (w *WriteTask[In, Out]) NonDestructive() *WriteTask[In, Out] {
 	w.fn.mutate(func() { w.fn.effect = effectWrite })
 	return w
 }
 
-// Idempotent marks the task as idempotent.
+// Idempotent says that starting the task again with the same input changes nothing more, so a client may retry it.
 func (w *WriteTask[In, Out]) Idempotent() *WriteTask[In, Out] {
 	w.fn.mutate(func() { w.fn.idempotent = true })
 	return w
 }
 
-// Confirm asks the caller the question returned by fn before starting the task.
+// Confirm asks the caller the question that fn returns, made by [Ask], before the task starts. fn gets the task's input,
+// and a [ToolError] from it refuses the call. A client that cannot ask gets an error, and the task does not start.
 func (w *WriteTask[In, Out]) Confirm(fn func(context.Context, In) (Question, error)) *WriteTask[In, Out] {
 	w.fn.setConfirm(wrapConfirm(fn))
 	return w
 }
 
-// Cancel registers the handler that stops a working task.
+// Cancel takes the function that stops the work when a caller cancels the task, given the task's ID. It runs only for
+// a task that status says is working. Without it the work goes on.
 func (w *WriteTask[In, Out]) Cancel(fn func(context.Context, string) error) *WriteTask[In, Out] {
 	w.fn.setCancel(fn)
 	return w
 }
 
-// Page binds the task tool to the application's ui://page MCP App view.
+// Page shows the app's page with the task's result in hosts that have MCP Apps. The app needs an [AppConfig.Page] or an
+// [AppConfig.PageDir].
 func (w *WriteTask[In, Out]) Page() *WriteTask[In, Out] { w.fn.setPage(nil); return w }
 
-// PageVisibility binds the task tool to ui://page and limits which of "model" or "app" can call it.
+// PageVisibility is Page and says who may call the task: "model", the page ("app"), or both, as with Page.
 func (w *WriteTask[In, Out]) PageVisibility(visibility ...string) *WriteTask[In, Out] {
 	w.fn.setPage(slices.Clone(visibility))
 	return w

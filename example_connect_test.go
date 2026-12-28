@@ -22,10 +22,10 @@ func ExampleConnect() {
 	defer session.Close()
 
 	type input struct {
-		Query string `json:"query"`
+		Repos []string `json:"repo_ids" jsonschema:"such as google-bert/bert-base-uncased"`
 	}
-	search := func(ctx context.Context, in input) (string, error) {
-		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "hub_repo_search", Arguments: in})
+	details := func(ctx context.Context, in input) (string, error) {
+		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "hub_repo_details", Arguments: in})
 		if err != nil {
 			return "", err
 		}
@@ -34,19 +34,19 @@ func ExampleConnect() {
 				return text.Text, nil
 			}
 		}
-		return "", errors.New("hub_repo_search failed")
+		return "", errors.New("hub_repo_details failed")
 	}
 
 	app := holon.NewApp(holon.AppConfig{
 		Name:        "com.example/models",
 		Version:     "0.1.0",
-		Description: "Find models",
+		Description: "Describe models",
 	})
-	// A request's context carries its caller, so this function searches for whoever calls it.
-	app.Fn.Read("search_models", "Search for models.", search)
+	// A request's context carries its caller, so this function asks for whoever calls it.
+	app.Fn.Read("describe_models", "Describe models.", details)
 	// AsApp leaves the caller out, here because the answer is the same for everyone.
-	app.Fn.Read("list_llama_models", "List Llama models.", func(ctx context.Context, _ struct{}) (string, error) {
-		return search(holon.AsApp(ctx), input{Query: "llama"})
+	app.Fn.Read("describe_bert", "Describe BERT.", func(ctx context.Context, _ struct{}) (string, error) {
+		return details(holon.AsApp(ctx), input{Repos: []string{"google-bert/bert-base-uncased"}})
 	})
 
 	if err := app.Serve(ctx); err != nil {
