@@ -42,10 +42,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -156,7 +158,7 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 
 // Call invokes a typed Holon function or awaits a typed Holon task, decoding its typed output. A tool error is returned
 // as a *holon.ToolError. If the function asks its caller first, Call returns an error and the function does not run;
-// use [CallConfirmed].
+// use [CallConfirmed]. A task that waits for input is an error too; [Start] it and answer with [Client.Tasks].
 func Call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In) (Out, error) {
 	return call(ctx, c, tool, in, nil, nil)
 }
@@ -234,6 +236,15 @@ func start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, 
 func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
 	if res.IsError {
 		return out, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
+	}
+	if res.NeedsInput() {
+		asks := slices.Sorted(maps.Keys(res.InputRequests))
+		for i, id := range asks {
+			if question, ok := res.InputRequests[id].(*mcp.ElicitParams); ok {
+				asks[i] = fmt.Sprintf("%s (%s)", id, question.Message)
+			}
+		}
+		return out, fmt.Errorf("the task waits for input: %s", strings.Join(asks, ", "))
 	}
 	rt := reflect.TypeFor[Out]()
 	switch rt {

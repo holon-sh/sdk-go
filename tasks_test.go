@@ -683,6 +683,9 @@ func TestTaskThatWaitsForAPerson(t *testing.T) {
 	if st, err := export.Status(t.Context()); err != nil || !reflect.DeepEqual(*st, asks) {
 		t.Errorf("status of a task that asks: %+v, %v", st, err)
 	}
+	if out, err := export.Result(t.Context()); err == nil || err.Error() != "the task waits for input: connect (Connect your account.)" {
+		t.Errorf("result of a task that asks: %+v, %v", out, err)
+	}
 	for _, tc := range []struct{ id, question, action, want string }{
 		{export.ID(), "earlier", "accept", "<nil>"},
 		{export.ID(), "connect", "decline", "Connect the account first."},
