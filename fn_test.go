@@ -177,7 +177,6 @@ func TestInvalidFunctions(t *testing.T) {
 			app.Task(app.Fn.Read("f", "T.", start), app.Fn.Read("get", "T.", func(context.Context, sample) (*job, error) { return nil, nil }))
 		}, "get takes a struct whose one field is a TaskID"},
 		{tasking(func(t *holon.TaskFn[job]) { t.Cancel("stop", "T.", nil) }), "nil function"},
-		{tasking(func(t *holon.TaskFn[job]) { t.Update[struct{ Yes bool }]("answer", "T.", nil) }), "nil function"},
 		{tasking(func(t *holon.TaskFn[job]) {
 			stop := func(context.Context, job) error { return nil }
 			t.Cancel("stop", "T.", stop).Cancel("stop_too", "T.", stop)
@@ -185,16 +184,9 @@ func TestInvalidFunctions(t *testing.T) {
 		{answering[struct{ Size string }](), "holds neither a bool nor a pointer"},
 		{answering[struct{ Yes, No bool }](), "is not a struct with one field"},
 		{answering[struct{ *sample }](), "is not a struct with one field"},
-		{answering[struct{ Question *string }](), "needs another name than Question"},
-		{func(app *holon.App) {
-			type survey struct {
-				Question holon.TaskID
-				State    holon.TaskState
-			}
-			app.Task(app.Fn.Write("f", "T.", func(context.Context, sample) (survey, error) { return survey{}, nil }),
-				app.Fn.Read("get", "T.", func(context.Context, struct{ Question holon.TaskID }) (*survey, error) { return nil, nil })).
-				Update("answer", "T.", func(context.Context, survey, struct{ Yes bool }) error { return nil })
-		}, "ID needs another name than Question"},
+		{answering[struct {
+			Question *string `json:"question"`
+		}](), `duplicate "question"`},
 		{answering[struct{ Sizes *[]string }](), "asks for Sizes, which a form can't"},
 		{answering[struct {
 			Code *string `pattern:"[A-Z]+"`

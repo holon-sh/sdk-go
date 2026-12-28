@@ -160,7 +160,6 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 	}
 }
 
-// answers has the session's handler answer what a tool or its task asks.
 func (p *peer) answers(ctx context.Context, session *mcp.ClientSession, tool string, asks mcp.InputRequestMap) (mcp.InputResponseMap, error) {
 	answers := mcp.InputResponseMap{}
 	for id, asked := range asks {

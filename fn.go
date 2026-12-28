@@ -80,13 +80,6 @@ type decl[In, Out any] struct{ fn *offered }
 func (d *decl[In, Out]) Name() string              { return d.fn.name }
 func (d *decl[In, Out]) callable(In, Out) *offered { return d.fn }
 
-func (d *decl[In, Out]) setConfirm(fn func(context.Context, In) (Question, error)) {
-	d.fn.set("Confirm", fn == nil, func() {
-		d.fn.confirm = func(ctx context.Context, in any) (Question, error) { return fn(ctx, in.(In)) }
-		d.fn.publish()
-	})
-}
-
 // ReadFn is a declared read function.
 type ReadFn[In, Out any] struct{ decl[In, Out] }
 
@@ -119,7 +112,13 @@ func (w *WriteFn[In, Out]) Idempotent() *WriteFn[In, Out] {
 // Confirm asks the caller the question that fn returns, made by [Ask], before the function runs. fn gets the function's
 // input, and a [ToolError] from it refuses the call. A client that cannot ask gets an error, and the function does not run.
 func (w *WriteFn[In, Out]) Confirm(fn func(context.Context, In) (Question, error)) *WriteFn[In, Out] {
-	w.setConfirm(fn)
+	if fn == nil {
+		w.fn.app.record(fmt.Errorf("holon: %s Confirm was given a nil function", w.fn.name))
+		return w
+	}
+	w.fn.mutate(func() {
+		w.fn.confirm = func(ctx context.Context, in any) (Question, error) { return fn(ctx, in.(In)) }
+	})
 	return w
 }
 
@@ -162,9 +161,9 @@ type offered struct {
 	page           bool
 	pageVisibility []string
 	confirm        func(context.Context, any) (Question, error)
-	inline         int64      // the most bytes of files a call can hold
-	jobs           *jobs      // of a function that starts a task, and of the get that finds its jobs
-	followers      []*offered // what a caller does to a task has the effect of the function that starts it
+	inline         int64 // the most bytes of files a call can hold
+	jobs           *jobs
+	followers      []*offered
 	answer         *answer
 	output         output
 	inSchema       *jsonschema.Schema
@@ -210,17 +209,6 @@ func (o *offered) mutate(fn func()) {
 	}
 }
 
-// set keeps the callback that the declaration's method was given, unless it is missing.
-func (o *offered) set(method string, missing bool, keep func()) {
-	if missing {
-		o.app.record(fmt.Errorf("holon: %s %s was given a nil function", o.name, method))
-		return
-	}
-	o.app.mu.Lock()
-	defer o.app.mu.Unlock()
-	keep()
-}
-
 func (o *offered) setPage(visibility []string) {
 	if o.app.frontend.files == nil {
 		o.app.record(fmt.Errorf("holon: %s enables Page(), but AppConfig.Page and PageDir are unset", o.name))
@@ -256,7 +244,6 @@ func offer[In, Out any](app *App, name, description string, does effect, run fun
 	return o
 }
 
-// add offers o, unless err or a check says why it can't be.
 func (a *App) add(o *offered, missing bool, err error) {
 	o.app = a
 	o.description = strings.TrimSpace(o.description)

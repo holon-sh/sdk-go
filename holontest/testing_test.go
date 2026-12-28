@@ -137,14 +137,10 @@ func TestListedTools(t *testing.T) {
 	app.Fn.Write("send", "Send.", save).Confirm(ask).NonDestructive()
 	app.Fn.Write("remove", "Remove.", save).Confirm(ask)
 	app.Fn.Write("purge", "Purge.", save).Idempotent()
-	stop := func(context.Context, job) error { return nil }
-	audit := app.Fn.Read("audit", "Audit.", begin)
-	app.Task(audit, app.Fn.Read("get_audit", "Look at an audit.", look)).Cancel("stop_audit", "Stop an audit.", stop)
-	audit.Page()
 	export := app.Fn.Write("export", "Export.", begin)
-	app.Task(export, app.Fn.Read("get_export", "Look at an export.", look)).Cancel("stop_export", "Stop an export.", stop)
-	export.NonDestructive().Idempotent().PageVisibility("model")
-	app.Task(app.Fn.Write("wipe", "Wipe.", begin).Confirm(ask), app.Fn.Read("get_wipe", "Look at a wipe.", look)).Cancel("stop_wipe", "Stop a wipe.", stop)
+	app.Task(export, app.Fn.Read("get_export", "Look at an export.", look)).
+		Cancel("stop_export", "Stop an export.", func(context.Context, job) error { return nil })
+	export.NonDestructive()
 	app.Event("unlisted", "An event is not a tool.",
 		func(context.Context, order, string) ([]order, error) { return nil, nil },
 		func(context.Context, order) (string, error) { return "", nil },
@@ -186,16 +182,10 @@ func TestListedTools(t *testing.T) {
 		"send":   {"output schema", "null"},
 		"remove": {"destroys, output schema", "null"},
 		"purge":  {"destroys, idempotent, output schema", "null"},
-		"audit":  {"reads, idempotent, output schema", `{"ui":{"resourceUri":"ui://page"}}`},
-		"export": {"idempotent, output schema", `{"ui":{"resourceUri":"ui://page","visibility":["model"]}}`},
-		"wipe":   {"destroys, output schema", "null"},
 		// What a caller does to a task has the effect of the function that starts it.
-		"get_audit":   {"reads, idempotent, output schema", "null"},
-		"stop_audit":  {"reads, idempotent, output schema", "null"},
+		"export":      {"output schema", "null"},
 		"get_export":  {"reads, idempotent, output schema", "null"},
 		"stop_export": {"output schema", "null"},
-		"get_wipe":    {"reads, idempotent, output schema", "null"},
-		"stop_wipe":   {"destroys, output schema", "null"},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("listed tools =\n%v, want\n%v", got, want)

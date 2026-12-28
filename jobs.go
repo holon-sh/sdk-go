@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -30,9 +31,7 @@ func NewTaskID(ctx context.Context) (TaskID, error) {
 	if err != nil {
 		return "", err
 	}
-	random := make([]byte, 12)
-	rand.Read(random)
-	made := fmt.Sprintf("%x", random)
+	made := fmt.Sprintf("%012x%s", time.Now().UnixMilli(), rand.Text())
 	return TaskID(made + ownerMark(made, owner)), nil
 }
 
@@ -41,7 +40,6 @@ func ownerMark(made, owner string) string {
 	return fmt.Sprintf("%x", sum[:8])
 }
 
-// callersTaskID reads a TaskID among a function's arguments, and refuses one that was made for someone else.
 func callersTaskID(ctx context.Context) *jsonv2.Unmarshalers {
 	return jsonv2.UnmarshalFromFunc(func(d *jsontext.Decoder, dst *TaskID) error {
 		id, err := d.ReadToken()
@@ -50,7 +48,7 @@ func callersTaskID(ctx context.Context) *jsonv2.Unmarshalers {
 		}
 		*dst = TaskID(id.String())
 		owner, err := Owner(ctx)
-		if made := min(24, len(*dst)); err == nil && string((*dst)[made:]) != ownerMark(string((*dst)[:made]), owner) {
+		if made := max(0, len(*dst)-16); err == nil && string((*dst)[made:]) != ownerMark(string((*dst)[:made]), owner) {
 			err = errors.New("you have none with this ID")
 		}
 		return err
@@ -77,8 +75,7 @@ type TaskState struct {
 
 type (
 	findingKey struct{}
-	// declinedKey carries the question that a person said no to, for the function that then cancels the job.
-	declinedKey struct{}
+	foundKey   struct{}
 )
 
 // NewTaskQuestion returns the state of a job that waits for a person's answer. Call it when the work starts to wait, and
@@ -91,7 +88,6 @@ func NewTaskQuestion(ctx context.Context, question string) TaskState {
 	return state
 }
 
-// key names the question in a task's inputRequests.
 func (s TaskState) key() string {
 	told, _ := json.Marshal([]string{s.QuestionID, s.Question, s.URL})
 	return fmt.Sprintf("%x", sha256.Sum256(told))[:16]
@@ -111,7 +107,7 @@ func (s TaskState) key() string {
 func (a *App) Task[In, ID, Job any](start Callable[In, Job], get *ReadFn[ID, *Job]) *TaskFn[Job] {
 	t := &TaskFn[Job]{start: start.callable(*new(In), *new(Job)), jobs: get.fn.jobs}
 	if t.jobs == nil {
-		t.jobs = jobsOf[ID, Job](get.fn)
+		t.jobs = jobsOf[ID, Job](get.fn, t.start.output)
 	}
 	run := t.start.run
 	t.start.mutate(func() {
@@ -137,23 +133,19 @@ func (t *TaskFn[Job]) Update[Answer any](name, description string, fn func(conte
 	o := &offered{name: name, description: description, effect: t.start.effect, output: j.taken}
 	input, validate, err := inputSchema[Answer](name)
 	if err == nil && j.get.inSchema != nil {
-		o.answer, err = j.answerTo(name, reflect.TypeFor[Answer](), input)
-	}
-	if o.answer != nil {
-		o.answer.update = o
-		o.inSchema = o.answer.whole
-		validate, err = compileSchema(o.inSchema, name+" input", "holon://"+name+"/in.json")
+		validate, err = j.answered(o, reflect.TypeFor[Answer](), input)
 	}
 	o.decode = func(ctx context.Context, raw json.RawMessage, _ *bool) (any, error) {
-		ref, err := j.decode(ctx, validate, raw)
+		answer, err := decodeAndValidate[Answer](ctx, validate, raw, inputUnmarshalers)
 		if err != nil {
 			return nil, err
 		}
-		given := reply{ref: ref}
-		if err := json.Unmarshal(raw, &given); err != nil {
+		var sent map[string]any
+		if err := json.Unmarshal(raw, &sent); err != nil {
 			return nil, err
 		}
-		given.answer, err = decodeAndValidate[Answer](ctx, nil, raw, inputUnmarshalers)
+		given := reply{answer: answer, id: sent["question_id"].(string), question: sent["question"].(string)}
+		given.ref, err = j.ref(ctx, sent[j.id].(string))
 		return given, err
 	}
 	o.run = func(ctx context.Context, in any) (any, error) {
@@ -178,10 +170,7 @@ func (t *TaskFn[Job]) Cancel(name, description string, fn func(context.Context, 
 	}
 	j.cancel = j.byID(name, description, t.start.effect, j.taken, func(ctx context.Context, job any, state TaskState) (any, error) {
 		if state.Status != TaskWorking && state.Status != TaskInputRequired {
-			return nil, errEnded
-		}
-		if declined, ok := ctx.Value(declinedKey{}).(TaskState); ok && state != declined {
-			return nil, errNotAsked
+			return nil, &ToolError{Message: "It has already ended."}
 		}
 		return j.goesOn(), fn(context.WithoutCancel(ctx), job.(Job))
 	})
@@ -201,64 +190,46 @@ func (t *TaskFn[Job]) Result[Out any](name, description string, fn func(context.
 		switch state.Status {
 		case TaskCompleted:
 			return fn(ctx, job.(Job))
-		case TaskWorking:
-			return nil, &ToolError{Message: strings.TrimSuffix("It is still running: "+state.Message, ": ")}
-		case TaskFailed:
-			return nil, &ToolError{Message: state.Message}
 		case TaskCancelled:
-			return nil, &ToolError{Message: "It was cancelled."}
+			state.Message = ""
 		}
-		return nil, &ToolError{Message: j.waits(state)}
+		return nil, &ToolError{Message: cmp.Or(j.waits(state), strings.TrimSuffix(fmt.Sprintf("It is %s: %s", state.Status, state.Message), ": "))}
 	})
 	t.start.app.add(j.result, fn == nil, err)
 	return t
 }
 
-var (
-	errEnded    = &ToolError{Message: "It has already ended."}
-	errNotAsked = &ToolError{Message: "It waits for no answer."}
-)
-
-// jobs is what an app keeps of a kind of job: the read that finds one by its ID, and the functions of its tasks.
 type jobs struct {
-	get       *offered
-	id        string // the JSON name of a job's TaskID
-	decode    func(ctx context.Context, validate func(json.RawMessage) error, raw json.RawMessage) (any, error)
-	read      func(job any) (TaskID, TaskState)
-	taken     output
-	errNone   *ToolError
-	errOthers *ToolError
-	updates   map[string]*offered
-	cancel    *offered
-	result    *offered
+	get     *offered
+	id      string
+	read    func(job any) (TaskID, TaskState)
+	taken   output
+	errNone *ToolError
+	updates map[string]*offered
+	cancel  *offered
+	result  *offered
 }
 
-func jobsOf[ID, Job any](get *offered) *jobs {
+func jobsOf[ID, Job any](get *offered, out output) *jobs {
 	ref, held := reflect.TypeFor[ID](), reflect.TypeFor[Job]()
 	refID, _ := fieldOf[TaskID](ref)
 	id, idAt := fieldOf[TaskID](held)
 	_, stateAt := fieldOf[TaskState](held)
 	taken, _ := outputOf[string](get.name)
 	j := &jobs{
-		get:       get,
-		id:        id,
-		taken:     taken,
-		errNone:   &ToolError{Message: "You have no such " + id + "."},
-		errOthers: &ToolError{Message: "It asks another question now. Look at it with " + get.name + "."},
-		updates:   map[string]*offered{},
-		decode: func(ctx context.Context, validate func(json.RawMessage) error, raw json.RawMessage) (any, error) {
-			return decodeAndValidate[ID](ctx, validate, raw, inputUnmarshalers)
-		},
+		get:     get,
+		id:      id,
+		taken:   taken,
+		errNone: &ToolError{Message: "You have no such " + id + "."},
+		updates: map[string]*offered{},
 		read: func(job any) (TaskID, TaskState) {
 			value := reflect.ValueOf(job)
 			return value.FieldByIndex(idAt).Interface().(TaskID), value.FieldByIndex(stateAt).Interface().(TaskState)
 		},
 	}
-	out, err := outputOf[Job](get.name)
 	if id == "" || refID != id || ref.NumField() != 1 || stateAt == nil {
-		err = fmt.Errorf("holon: %s takes a struct whose one field is a TaskID, and %v has that field, by the same name, and a TaskState", get.name, held)
+		get.app.record(fmt.Errorf("holon: %s takes a struct whose one field is a TaskID, and %v has that field, by the same name, and a TaskState", get.name, held))
 	}
-	get.app.record(err)
 	find := get.run
 	get.mutate(func() {
 		get.jobs, get.output = j, out
@@ -291,7 +262,6 @@ func (j *jobs) goesOn() string {
 	return "Taken. Look at how it goes on with " + j.get.name + "."
 }
 
-// byID makes a function that takes the ID of a job.
 func (j *jobs) byID(name, description string, does effect, out output, run func(ctx context.Context, job any, state TaskState) (any, error)) *offered {
 	return &offered{
 		name: name, description: description, effect: does, inSchema: j.get.inSchema, output: out, decode: j.get.decode,
@@ -305,9 +275,11 @@ func (j *jobs) byID(name, description string, does effect, out output, run func(
 	}
 }
 
-// find returns the caller's job that ref names, and how it is.
 func (j *jobs) find(ctx context.Context, ref any) (any, TaskState, error) {
-	job, err := j.get.run(context.WithValue(ctx, runningKey{}, running{j.get.name, effectRead}), ref)
+	job, err := ctx.Value(foundKey{}), error(nil)
+	if job == nil {
+		job, err = j.get.run(context.WithValue(ctx, runningKey{}, running{j.get.name, effectRead}), ref)
+	}
 	if err != nil {
 		return nil, TaskState{}, err
 	}
@@ -343,7 +315,6 @@ func (j *jobs) updateFor(state TaskState) string {
 	return state.Update
 }
 
-// waits is what a client reads that can't show its person what a job asks.
 func (j *jobs) waits(state TaskState) string {
 	switch {
 	case state.URL != "":
@@ -354,7 +325,6 @@ func (j *jobs) waits(state TaskState) string {
 	return ""
 }
 
-// asks is what a job with [TaskInputRequired] asks, as MCP writes it.
 func (j *jobs) asks(state TaskState) *mcp.ElicitParams {
 	if state.URL != "" {
 		return &mcp.ElicitParams{Mode: "url", Message: state.Question, URL: state.URL}
@@ -362,12 +332,19 @@ func (j *jobs) asks(state TaskState) *mcp.ElicitParams {
 	return &mcp.ElicitParams{Mode: "form", Message: state.Question, RequestedSchema: j.updates[j.updateFor(state)].answer.form}
 }
 
-func (j *jobs) args(id string) json.RawMessage {
+func (j *jobs) ref(ctx context.Context, id string) (any, error) {
 	raw, _ := json.Marshal(map[string]string{j.id: id})
-	return raw
+	return j.get.decode(ctx, raw, nil)
 }
 
-// pack is what the caller of start or get receives for the job that it returned.
+func (j *jobs) look(ctx context.Context, id string) (any, TaskState, error) {
+	ref, err := j.ref(ctx, id)
+	if err != nil {
+		return nil, TaskState{}, j.errNone
+	}
+	return j.find(ctx, ref)
+}
+
 func (j *jobs) pack(ctx context.Context, req *mcp.CallToolRequest, function *offered, job any) (*mcp.CallToolResult, error) {
 	state, err := j.state(job)
 	if err != nil {
@@ -375,14 +352,10 @@ func (j *jobs) pack(ctx context.Context, req *mcp.CallToolRequest, function *off
 	}
 	if client := req.ClientCapabilities(); function != j.get && client != nil && client.Extensions[tasksExtension] != nil {
 		id, _ := j.read(job)
-		ref, err := j.decode(ctx, nil, j.args(string(id)))
-		if err == nil {
-			_, _, err = j.find(ctx, ref)
-		}
-		if err != nil {
+		if _, _, err := j.look(ctx, string(id)); err != nil {
 			return nil, fmt.Errorf("holon: %s, for the job that %s returned: %v", j.get.name, function.name, err)
 		}
-		return started(function.name, string(id)), nil
+		return &mcp.CallToolResult{StructuredContent: taskOf(function.name+":"+string(id), "task")}, nil
 	}
 	result, err := function.output.pack(ctx, job)
 	if waits := j.waits(state); err == nil && waits != "" {
@@ -391,53 +364,45 @@ func (j *jobs) pack(ctx context.Context, req *mcp.CallToolRequest, function *off
 	return result, err
 }
 
-// reply is what a caller sends to a function that takes an answer.
 type reply struct {
-	ref, answer any
-	QuestionID  string `json:"question_id"`
-	Question    string `json:"question"`
+	ref, answer  any
+	id, question string
 }
 
-// asked returns the job if it still waits for update to take the answer to the question that given names.
 func (j *jobs) asked(ctx context.Context, update string, given reply) (any, TaskState, error) {
 	job, state, err := j.find(ctx, given.ref)
 	switch {
 	case err != nil:
 	case state.Status != TaskInputRequired || state.URL != "":
-		err = errNotAsked
-	case j.updateFor(state) != update || state.QuestionID != given.QuestionID || state.Question != given.Question:
-		err = j.errOthers
+		err = &ToolError{Message: "It waits for no answer."}
+	case j.updateFor(state) != update || state.QuestionID != given.id || state.Question != given.question:
+		err = &ToolError{Message: "It asks another question now. Look at it with " + j.get.name + "."}
 	}
 	return job, state, err
 }
 
-// answer is how a person gives the answer that an update takes.
 type answer struct {
 	jobs     *jobs
 	update   *offered
 	field    string
 	yesOrNo  bool
-	flat     bool               // the form asks for the fields of the answer, a struct
-	form     *jsonschema.Schema // what the person fills in, https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation
-	whole    *jsonschema.Schema // what the function takes from a client that can't show the form
-	unfilled *jsonschema.Schema // and from one that can
+	flat     bool
+	form     *jsonschema.Schema // https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation
+	unfilled *jsonschema.Schema
 }
 
-func (j *jobs) answerTo(name string, takes reflect.Type, input *jsonschema.Schema) (*answer, error) {
-	refuse := func(why string) (*answer, error) { return nil, fmt.Errorf("holon: %s: %v %s", name, takes, why) }
+func (j *jobs) answered(o *offered, takes reflect.Type, input *jsonschema.Schema) (func(json.RawMessage) error, error) {
+	refuse := func(why string) (func(json.RawMessage) error, error) {
+		return nil, fmt.Errorf("holon: %s: %v %s", o.name, takes, why)
+	}
 	if takes.NumField() != 1 || input.Properties[jsonName(takes.Field(0))] == nil {
 		return refuse("is not a struct with one field, the answer")
 	}
-	a := &answer{jobs: j, field: jsonName(takes.Field(0)), yesOrNo: takes.Field(0).Type.Kind() == reflect.Bool}
+	a := &answer{jobs: j, update: o, field: jsonName(takes.Field(0)), yesOrNo: takes.Field(0).Type.Kind() == reflect.Bool}
 	given := *input.Properties[a.field]
 	a.flat = given.Properties != nil
-	switch {
-	case !a.yesOrNo && takes.Field(0).Type.Kind() != reflect.Pointer:
+	if !a.yesOrNo && takes.Field(0).Type.Kind() != reflect.Pointer {
 		return refuse("holds neither a bool nor a pointer, which is nil when the person declines")
-	case slices.ContainsFunc([]string{j.id, "question_id", "question"}, func(name string) bool { return strings.EqualFold(name, a.field) }):
-		return refuse("needs another name than " + a.field)
-	case strings.EqualFold(j.id, "question_id") || strings.EqualFold(j.id, "question"):
-		return refuse("answers a question of a job, whose ID needs another name than " + j.id)
 	}
 	a.form = &jsonschema.Schema{Type: "object", Properties: map[string]*jsonschema.Schema{}}
 	if !a.yesOrNo {
@@ -473,11 +438,10 @@ func (j *jobs) answerTo(name string, takes reflect.Type, input *jsonschema.Schem
 	whole.Properties[a.field] = &given
 	whole.Required = append(slices.Clone(unfilled.Required), a.field)
 	unfilled.PropertyOrder, whole.PropertyOrder = unfilled.Required, whole.Required
-	a.unfilled, a.whole = &unfilled, &whole
-	return a, nil
+	a.unfilled, o.answer, o.inSchema = &unfilled, a, &whole
+	return compileSchema(o.inSchema, o.name+" input", "holon://"+o.name+"/in.json")
 }
 
-// from writes the person's answer to a form among the arguments of the function that takes it.
 func (a *answer) from(said *mcp.ElicitResult, arguments map[string]any) {
 	switch {
 	case a.yesOrNo:
@@ -496,8 +460,6 @@ func (a *answer) from(said *mcp.ElicitResult, arguments map[string]any) {
 	}
 }
 
-// ask serves a call of the function that takes the answer. Where the client can show a form, the person fills in the answer
-// in place of the agent.
 func (a *answer) ask(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	if !shows(req.ClientCapabilities(), "form") {
 		return a.update.call(ctx, req)
@@ -531,7 +493,6 @@ func (a *answer) ask(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallTo
 	return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{id: a.jobs.asks(state)}}, nil
 }
 
-// shows reports whether a client can show its person a form, or open a URL for them.
 func shows(client *mcp.ClientCapabilities, mode string) bool {
 	if client == nil || client.Elicitation == nil {
 		return false
@@ -542,7 +503,6 @@ func shows(client *mcp.ClientCapabilities, mode string) bool {
 	return client.Elicitation.Form != nil || client.Elicitation.URL == nil
 }
 
-// fitted lists each function as the client gets it.
 func (a *App) fitted(tools []*mcp.Tool, client *mcp.ClientCapabilities) []*mcp.Tool {
 	listed := slices.Clone(tools)
 	for i, tool := range listed {

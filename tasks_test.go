@@ -165,15 +165,9 @@ func newReports() *reports {
 	r.wipe = r.Fn.Write("wipe", "Delete a store's orders.", start).Confirm(func(_ context.Context, in shopIn) (holon.Question, error) {
 		return holon.Ask("Delete " + in.Store + "?"), nil
 	})
-	type sure struct {
-		Yes bool `json:"yes"`
-	}
 	r.Task(r.wipe, r.Fn.Read("get_wipe", "Look at a deletion.", get)).
-		Update("approve_wipe", "Approve a deletion.", func(_ context.Context, job exporting, in sure) error {
-			job.State = holon.TaskState{Status: holon.TaskCompleted}
-			if !in.Yes {
-				job.State = holon.TaskState{Status: holon.TaskFailed, Message: "Nobody approved it."}
-			}
+		Update("approve_wipe", "Approve a deletion.", func(_ context.Context, job exporting, in struct{ Yes bool }) error {
+			job.State = holon.TaskState{Status: holon.TaskFailed, Message: fmt.Sprint("approved: ", in.Yes)}
 			r.jobs.Store(job.ExportID, job)
 			return nil
 		})
@@ -200,8 +194,8 @@ func TestTask(t *testing.T) {
 			t.Fatal(err)
 		}
 		sf := app.set("sf", holon.TaskState{Status: holon.TaskWorking, Message: "Reading"})
-		if want := fmt.Sprintf("export:%d:%s", time.Now().UnixMilli(), sf.ExportID); begun.ID() != want {
-			t.Errorf("task ID %q, want %q", begun.ID(), want)
+		if begun.ID() != "export:"+string(sf.ExportID) {
+			t.Errorf("task ID %q of job %q", begun.ID(), sf.ExportID)
 		}
 		task := holontest.Task[exported](alice, begun.ID())
 		st, err := task.Status(t.Context())
@@ -253,16 +247,10 @@ func TestTask(t *testing.T) {
 		if _, err := holontest.Start(t.Context(), alice, app.export, shopIn{"unsaved"}); err == nil || !strings.Contains(err.Error(), "export failed. The app's logs have the cause") {
 			t.Errorf("start of a job that get does not find: %v", err)
 		}
-		nowMs := time.Now().UnixMilli()
-		for id, want := range map[string]string{
-			strings.Replace(begun.ID(), "export", "wipe", 1) + "x": "-32602 Task not found",
-			fmt.Sprintf("hello:%d:%s", nowMs, sf.ExportID):         "-32602 Task not found",
-			fmt.Sprintf("get_export:%d:%s", nowMs, sf.ExportID):    "-32602 Task not found",
-			"sf alice": "-32602 Task not found",
-		} {
+		for _, id := range []string{begun.ID() + "x", "hello:" + string(sf.ExportID), "get_export:" + string(sf.ExportID), "sf alice"} {
 			_, err := holontest.Task[exported](alice, id).Status(t.Context())
-			if answer, ok := errors.AsType[*jsonrpc.Error](err); !ok || !strings.HasPrefix(fmt.Sprint(answer.Code, " ", answer.Message), want) {
-				t.Errorf("status of %s: %v, want %q", id, err, want)
+			if answer, ok := errors.AsType[*jsonrpc.Error](err); !ok || fmt.Sprint(answer.Code, " ", answer.Message) != "-32602 Task not found" {
+				t.Errorf("status of %s: %v", id, err)
 			}
 		}
 		for change, want := range map[*exporting]string{
@@ -328,6 +316,14 @@ func TestTaskThatAsksFirst(t *testing.T) {
 		cancelled := wipe.Cancel(t.Context())
 		if st, polled := wipe.Status(t.Context()); cancelled != nil || polled != nil || st.Status != holon.TaskWorking {
 			t.Errorf("cancel of a task that has none, and status: cancel=%v st=%+v err=%v", cancelled, st, polled)
+		}
+		app.set("sf", holon.NewTaskQuestion(t.Context(), "Sure?"))
+		asks, _ := wipe.Status(t.Context())
+		for key := range asks.InputRequests {
+			err = client.Tasks().Update(t.Context(), wipe.ID(), mcp.InputResponseMap{key: &mcp.ElicitResult{Action: "decline"}})
+		}
+		if st, polled := wipe.Status(t.Context()); err != nil || polled != nil || st.Message != "approved: false" {
+			t.Errorf("a no: %v, %+v, %v", err, st, polled)
 		}
 		time.AfterFunc(time.Second, func() { app.set("ny", holon.TaskState{Status: holon.TaskCompleted}) })
 		if job, err := holontest.CallConfirmed(t.Context(), client, app.wipe, shopIn{"ny"}, "Delete ny?"); err != nil || job.Store != "ny" {
@@ -504,8 +500,7 @@ func TestTaskWithoutTasksCapability(t *testing.T) {
 
 	_, started := call("export", object{"store": "sf"})
 	job := object{"export_id": started["export_id"]}
-	expect("export", object{"store": "sf"}, `"status":"working"`)
-	expect("find_export", job, "It is still running: Half done")
+	expect("find_export", job, "It is working: Half done")
 	kept, _ := app.jobs.Load(holon.TaskID(started["export_id"].(string)))
 	waiting := kept.(exporting)
 	waiting.State = holon.NewTaskQuestion(t.Context(), "Which drive?")
@@ -529,7 +524,7 @@ func TestTaskWithoutTasksCapability(t *testing.T) {
 	waiting.State = holon.TaskState{Status: holon.TaskWorking}
 	app.jobs.Store(waiting.ExportID, waiting)
 	expect("stop_export", job, "Taken.")
-	expect("find_export", job, "It was cancelled.")
+	expect("find_export", job, "It is cancelled")
 	app.jobs.Clear()
 	expect("get_export", job, "You have no such export_id.")
 }

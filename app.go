@@ -517,8 +517,7 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Qu
 			return nil, ctx.Err()
 		}
 	}
-	declared := req.ClientCapabilities()
-	if declared == nil || declared.Elicitation == nil || declared.Elicitation.Form == nil && declared.Elicitation.URL != nil {
+	if !shows(req.ClientCapabilities(), "form") {
 		return nil, &ToolError{Message: tool + " asks its caller to confirm first, which this client cannot do."}
 	}
 	state, err := a.confirmSeal(ctx, now.Add(a.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments)
