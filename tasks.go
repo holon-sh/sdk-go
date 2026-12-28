@@ -434,7 +434,7 @@ type taskParams struct {
 	mcp.ParamsBase
 
 	TaskID         string               `json:"taskId"`
-	InputResponses mcp.InputResponseMap `json:"inputResponses,omitempty"` // of tasks/update
+	InputResponses mcp.InputResponseMap `json:"inputResponses,omitempty"`
 }
 
 type cancelResult struct {
@@ -508,7 +508,6 @@ func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *task
 	})
 }
 
-// updateTask answers tasks/update once the task's update callback has taken the answers.
 func (a *App) updateTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
 	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, function *offered, _ int64, id string, state *TaskState[any]) error {
 		a.mu.Lock()
