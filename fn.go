@@ -273,7 +273,7 @@ type offered struct {
 	inline         int64 // the most bytes of files a call can hold
 	task           *taskFuncs
 	output         output
-	inSchema       any
+	inSchema       *jsonschema.Schema
 	serve          mcp.ToolHandler
 }
 
@@ -410,8 +410,7 @@ func offer[In, Out any](
 	if err != nil {
 		return fail(err)
 	}
-	inputs, _ := inSchema.(*jsonschema.Schema)
-	inline, err := inlineBytes(inputs, name+" input")
+	inline, err := inlineBytes(inSchema, name+" input")
 	if err != nil {
 		return fail(err)
 	}
@@ -432,7 +431,7 @@ func offer[In, Out any](
 		readable := false
 		unmarshalers := inputUnmarshalers
 		if inline > 0 {
-			unmarshalers = fileUnmarshalers(inputs, &readable)
+			unmarshalers = fileUnmarshalers(inSchema, &readable)
 		}
 		in, err := decodeAndValidate[In](validateRaw, req.Params.Arguments, unmarshalers)
 		if err != nil {
