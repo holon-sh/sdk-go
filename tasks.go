@@ -368,13 +368,13 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 		if state == nil {
 			break
 		}
+		if value := reflect.ValueOf(state.Value); (state.Status == TaskWorking || state.Status == TaskInputRequired) && value.IsValid() && !value.IsZero() {
+			return function.output.pack(ctx, state.Value)
+		}
 		switch state.Status {
 		case TaskCompleted:
 			return function.output.pack(ctx, state.Value)
 		case TaskInputRequired:
-			if value := reflect.ValueOf(state.Value); value.IsValid() && !value.IsZero() {
-				return function.output.pack(ctx, state.Value)
-			}
 			waits := "."
 			if state.Message != "" {
 				waits = ": " + state.Message
@@ -385,9 +385,6 @@ func (a *App) holdTask(ctx context.Context, req *mcp.CallToolRequest, function *
 		case TaskCancelled:
 			return failure(ctx, function.name, &ToolError{Message: function.name + " was cancelled."})
 		case TaskWorking:
-			if value := reflect.ValueOf(state.Value); value.IsValid() && !value.IsZero() {
-				return function.output.pack(ctx, state.Value)
-			}
 			if progressToken != nil && req.Session != nil {
 				finishes(func(notifyCtx context.Context) {
 					_ = req.Session.NotifyProgress(notifyCtx, &mcp.ProgressNotificationParams{
