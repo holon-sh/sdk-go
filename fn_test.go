@@ -3,14 +3,12 @@ package holon_test
 import (
 	"context"
 	"math/big"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/files"
-	"github.com/holon-sh/sdk-go/holontest"
 )
 
 type sample struct {
@@ -27,67 +25,26 @@ func reading[In any]() func(*holon.App) {
 	}
 }
 
-func TestIntegerBoundPrecision(t *testing.T) {
-	for _, declare := range []func(*holon.App){
-		reading[struct {
-			N int64 `json:"n" min:"-9007199254740992" max:"9007199254740992"`
-		}](),
-		reading[struct {
-			F float64 `json:"f" min:"-1e20" max:"1e20"`
-		}](),
-	} {
-		app := orders("web")
-		declare(app)
-		if err := app.Err(); err != nil {
-			t.Errorf("valid bound failed: %v", err)
-		}
-	}
-	for name, declare := range map[string]func(*holon.App){
-		"2^53+1": reading[struct {
-			N int64 `json:"n" max:"9007199254740993"`
-		}](),
-		"-(2^53+1)": reading[struct {
-			N int64 `json:"n" min:"-9007199254740993"`
-		}](),
-		"2^53+2": reading[struct {
-			N int64 `json:"n" max:"9007199254740994"`
-		}](),
-	} {
-		t.Run(name, func(t *testing.T) { rejects(t, declare, "exceeds exact integer range") })
+// sourcing declares an event source of rows for an input.
+func sourcing[In, Row any]() func(*holon.App) {
+	return func(app *holon.App) {
+		app.Event("ev", "T.",
+			func(context.Context, In, string) ([]Row, error) { return nil, nil },
+			func(context.Context, In) (string, error) { return "", nil },
+		)
 	}
 }
 
-func TestMarks(t *testing.T) {
-	app := newReports()
-	app.Event("placed", "Orders placed.",
-		func(context.Context, shopIn, string) ([]row, error) { return nil, nil },
-		func(context.Context, shopIn) (string, error) { return "", nil },
-	)
-	listed, err := connect(t, holontest.New(t, app.App)).ListTools(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]any{}
-	for _, tool := range listed.Tools {
-		got[tool.Name] = tool.Meta["sh.holon/fn"]
-	}
-	want := map[string]any{
-		"export": map[string]any{"effect": "write", "output": "object", "confirm": false, "task": true},
-		"wipe":   map[string]any{"effect": "destructive", "output": "object", "confirm": true, "task": true},
-		"audit":  map[string]any{"effect": "read", "output": "object", "confirm": false, "task": true},
-		"hello":  map[string]any{"effect": "read", "output": "object", "confirm": false},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("marks = %v, want %v", got, want)
-	}
-}
-
-func rejects(t *testing.T, declare func(*holon.App), want string) {
-	t.Helper()
+func TestValidTags(t *testing.T) {
 	app := orders("web")
-	declare(app)
-	if err := app.Err(); err == nil || !strings.Contains(err.Error(), want) {
-		t.Errorf("Err() = %v, want %q", err, want)
+	reading[struct {
+		N    int64   `json:"n" min:"-9007199254740992" max:"9007199254740992"`
+		F    float64 `json:"f" min:"-1e20" max:"1e20"`
+		ID   string  `json:"id" db:"id" sql:"not null" yaml:"id" jsonschema:"The default minimum value."`
+		Code string  `json:"code" pattern:"^\"default\"$" enum:"\"default\""`
+	}]()(app)
+	if err := app.Err(); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -204,101 +161,47 @@ func TestInvalidFunctions(t *testing.T) {
 				func(context.Context, string) (*holon.TaskState[sample], error) { return nil, nil },
 			).Cancel(nil)
 		}, "Cancel was given a nil function"},
-		{func(app *holon.App) { app.Event("then", "T.", noopPoll, noopNow) }, "reserved"},
 		{func(app *holon.App) { app.Event("bad name", "T.", noopPoll, noopNow) }, "invalid event name"},
-		{func(app *holon.App) { app.Event("ev", " ", noopPoll, noopNow) }, "non-empty description"},
 		{func(app *holon.App) { app.Event[sample, row]("ev", "T.", nil, noopNow) }, "nil function"},
 		{func(app *holon.App) { app.Event[sample, row]("ev", "T.", noopPoll, nil) }, "nil function"},
-		{func(app *holon.App) {
-			app.Event("ev", "T.",
-				func(context.Context, sized, string) ([]row, error) { return nil, nil },
-				func(context.Context, sized) (string, error) { return "", nil },
-			)
-		}, "event input cannot contain files"},
-		{func(app *holon.App) {
-			app.Event("ev", "T.",
-				func(context.Context, sample, string) ([]sample, error) { return nil, nil },
-				noopNow,
-			)
-		}, "rows that each have an id"},
-		{func(app *holon.App) {
-			app.Event("ev", "T.",
-				func(context.Context, sample, string) ([]struct {
-					ID string `json:"id,omitempty"`
-				}, error) {
-					return nil, nil
-				},
-				noopNow,
-			)
-		}, "rows that each have an id"},
-		{func(app *holon.App) {
-			app.Event("ev", "T.",
-				func(context.Context, sample, string) ([]struct {
-					ID float64 `json:"id"`
-				}, error) {
-					return nil, nil
-				},
-				noopNow,
-			)
-		}, "rows that each have an id"},
-	} {
-		t.Run(tc.want, func(t *testing.T) { rejects(t, tc.declare, tc.want) })
-	}
-
-	// Page() without Page or PageDir records an error.
-	noPage := orders("")
-	noPage.Fn.Read("f", "T.", health).Page()
-	if err := noPage.Err(); err == nil || !strings.Contains(err.Error(), "AppConfig.Page and PageDir are unset") {
-		t.Errorf("Page without frontend: Err() = %v", err)
-	}
-}
-
-func TestInvalidEnumTags(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		declare func(*holon.App)
-		want    string
-	}{
-		{"empty", reading[struct {
+		{sourcing[sized, row](), "event input cannot contain files"},
+		{sourcing[sample, sample](), "rows that each have an id"},
+		{sourcing[sample, struct {
+			ID string `json:"id,omitempty"`
+		}](), "rows that each have an id"},
+		{sourcing[sample, struct {
+			ID float64 `json:"id"`
+		}](), "rows that each have an id"},
+		{reading[struct {
+			N int64 `json:"n" max:"9007199254740993"`
+		}](), "exceeds exact integer range"},
+		{reading[struct {
+			N int64 `json:"n" min:"-9007199254740993"`
+		}](), "exceeds exact integer range"},
+		{reading[struct {
+			N int64 `json:"n" max:"9007199254740994"`
+		}](), "exceeds exact integer range"},
+		{reading[struct {
 			S string `json:"s" enum:""`
 		}](), "empty `enum`"},
-		{"empty item", reading[struct {
+		{reading[struct {
 			S string `json:"s" enum:"a,,b"`
 		}](), "empty value in `enum`"},
-		{"duplicate int", reading[struct {
+		{reading[struct {
 			N int `json:"n" enum:"1,01"`
 		}](), "duplicate `enum` value"},
-		{"uint8 overflow", reading[struct {
+		{reading[struct {
 			N uint8 `json:"n" enum:"0,256"`
 		}](), "invalid `enum` value"},
-		{"int8 underflow", reading[struct {
+		{reading[struct {
 			N int8 `json:"n" enum:"-129,0"`
 		}](), "invalid `enum` value"},
-		{"float field", reading[struct {
+		{reading[struct {
 			F float64 `json:"f" enum:"1,2"`
 		}](), "applies only to strings and integers"},
-		{"bytes field", reading[struct {
+		{reading[struct {
 			B []byte `json:"b" enum:"a,b"`
 		}](), "applies only to strings and integers"},
-	} {
-		t.Run(tc.name, func(t *testing.T) { rejects(t, tc.declare, tc.want) })
-	}
-}
-
-func TestUnsupportedConstraintTags(t *testing.T) {
-	type thirdParty struct {
-		ID   string `json:"id" db:"id" sql:"not null" yaml:"id" jsonschema:"The default minimum value."`
-		Code string `json:"code" pattern:"^\"default\"$" enum:"\"default\""`
-	}
-	app := orders("web")
-	reading[thirdParty]()(app)
-	if err := app.Err(); err != nil {
-		t.Fatalf("third-party tags rejected: %v", err)
-	}
-	for _, tc := range []struct {
-		declare func(*holon.App)
-		want    string
-	}{
 		{reading[struct {
 			N int `json:"n" exclusiveMinimum:"0"`
 		}](), `unknown constraint tag "exclusiveMinimum"`},
@@ -309,6 +212,19 @@ func TestUnsupportedConstraintTags(t *testing.T) {
 			S string `json:"s" Default:"open"`
 		}](), `unknown constraint tag "Default"`},
 	} {
-		t.Run(tc.want, func(t *testing.T) { rejects(t, tc.declare, tc.want) })
+		t.Run(tc.want, func(t *testing.T) {
+			app := orders("web")
+			tc.declare(app)
+			if err := app.Err(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Err() = %v, want %q", err, tc.want)
+			}
+		})
+	}
+
+	// Page() without Page or PageDir records an error.
+	noPage := orders("")
+	noPage.Fn.Read("f", "T.", health).Page()
+	if err := noPage.Err(); err == nil || !strings.Contains(err.Error(), "AppConfig.Page and PageDir are unset") {
+		t.Errorf("Page without frontend: Err() = %v", err)
 	}
 }

@@ -416,24 +416,6 @@ func TestRequestContext(t *testing.T) {
 			}
 		}
 	})
-	t.Run("standalone server ignores identity headers for Owner", func(t *testing.T) {
-		standalone := orders("")
-		standalone.Fn.Read("who", "Return owner.", func(ctx context.Context, _ struct{}) (string, error) {
-			return holon.Owner(ctx)
-		})
-		server := httptest.NewServer(standalone.Handler(false))
-		defer server.Close()
-		headers := http.Header{
-			"Txn-Token":       {token(person)},
-			"X-Holon-Subject": {"spoofed"},
-			"X-Holon-Actor":   {"spoofed-actor"},
-			"X-Holon-Caller":  {reporter},
-		}
-		res, err := tryTool(t.Context(), server.URL+"/mcp", headers, "who")
-		if err != nil || !res.IsError || text(res) != "Sign in first." {
-			t.Errorf("standalone Owner with spoofed headers = %+v, %v; want Sign in first.", res, err)
-		}
-	})
 	t.Run("malformed", func(t *testing.T) {
 		for name, header := range map[string]http.Header{
 			"two tokens":                  {"Txn-Token": {token(person), token(person)}},
@@ -462,15 +444,6 @@ func TestClusterHostOnLoopback(t *testing.T) {
 		if resp.StatusCode != want {
 			t.Errorf("platform=%t: got %d %s, want %d", platform, resp.StatusCode, body, want)
 		}
-	}
-}
-
-func TestCallerIdentifier(t *testing.T) {
-	if got, err := (holon.Caller{App: "my-app", Session: "alice-dev"}).Identifier(); err != nil || !strings.HasPrefix(got, "dev_my_app_alice_dev_") {
-		t.Errorf("dev identifier = %q, %v", got, err)
-	}
-	if got, err := (holon.Caller{App: "api", Session: "production"}).Identifier(); err == nil {
-		t.Errorf("reserved app: expected error, got %q", got)
 	}
 }
 

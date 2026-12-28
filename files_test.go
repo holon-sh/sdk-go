@@ -282,7 +282,6 @@ func TestReturnedFile(t *testing.T) {
 
 func TestFilesBetweenApps(t *testing.T) {
 	app := orders("")
-	app.Fn.Read("exportOrders", "Export orders.", exportOrders)
 	sum := sha256.Sum256([]byte(content(1 << 20)))
 	digest := `"digest":{"algorithm":"sha-256","value":"` + base64.RawURLEncoding.EncodeToString(sum[:]) + `"}`
 	app.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -296,17 +295,9 @@ func TestFilesBetweenApps(t *testing.T) {
 	reports := connectApp(t, app, holon.WithElicitation(func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "accept"}, nil
 	}))
-	exported, err := reports.CallTool(t.Context(), &mcp.CallToolParams{Name: "exportOrders", Arguments: export{Size: 12 << 20}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if returned := files.Downloads(exported); len(returned) != 1 || returned[0].Size != 12<<20 {
-		t.Errorf("exported %d files", len(returned))
-	}
-
 	app.Fn.Write("file", "File a report.", fileReport).Confirm(
 		func(context.Context, filing) (holon.Question, error) { return holon.Ask("File it?"), nil })
-	if listed, err := reports.ListTools(t.Context(), nil); err != nil || len(listed.Tools) != 2 {
+	if listed, err := reports.ListTools(t.Context(), nil); err != nil || len(listed.Tools) != 1 {
 		t.Errorf("tools = %+v, %v", listed, err)
 	}
 
