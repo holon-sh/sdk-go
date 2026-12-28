@@ -132,10 +132,7 @@ func NewApp(cfg AppConfig) *App {
 	app.Task = Tasks{app}
 
 	_, callerFile, _, _ := runtime.Caller(1)
-	if err := validateAppConfig(&cfg, callerFile); err != nil {
-		app.record(err)
-		return app
-	}
+	app.record(validateAppConfig(&cfg, callerFile))
 	within := cmp.Or(cfg.ConfirmWithin, defaultConfirmWithin)
 
 	key := make([]byte, 32)
@@ -176,16 +173,13 @@ func NewApp(cfg AppConfig) *App {
 	app.server, app.frontend, app.hmacKey, app.confirmWithin = srv, site, key, within
 
 	srv.AddReceivingMiddleware(app.middleware)
-	if err := errors.Join(
+	app.record(errors.Join(
 		mcp.AddReceivingCustomMethod(srv, "tasks/get", app.getTask),
 		mcp.AddReceivingCustomMethod(srv, "tasks/cancel", app.cancelTask),
 		mcp.AddReceivingCustomMethod(srv, "tasks/update", app.updateTask),
 		mcp.AddReceivingCustomMethod(srv, "events/list", app.listEvents),
 		mcp.AddReceivingCustomMethod(srv, "events/poll", app.pollEvents),
-	); err != nil {
-		app.record(err)
-		return app
-	}
+	))
 
 	if site.files != nil {
 		srv.AddResource(&mcp.Resource{URI: pageURI, Name: "Page", MIMEType: pageMIMEType},
@@ -237,6 +231,7 @@ func (a *App) Err() error {
 	return a.err
 }
 
+// record adds err to what [App.Err] returns, unless it is nil.
 func (a *App) record(err error) {
 	a.mu.Lock()
 	a.err = errors.Join(a.err, err)

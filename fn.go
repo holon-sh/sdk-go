@@ -271,7 +271,7 @@ type offered struct {
 }
 
 func (o *offered) publish() {
-	if o.serve == nil || o.app.server == nil {
+	if o.serve == nil {
 		return
 	}
 	var meta mcp.Meta
@@ -315,7 +315,7 @@ func (o *offered) set(method string, missing bool, keep func()) {
 }
 
 func (o *offered) setPage(visibility []string) {
-	if o.app.server != nil && o.app.frontend.files == nil {
+	if o.app.frontend.files == nil {
 		o.app.record(fmt.Errorf("holon: %s enables Page(), but AppConfig.Page and PageDir are unset", o.name))
 		return
 	}
@@ -383,7 +383,7 @@ func offer[In, Out any](
 	if err != nil {
 		return fail(err)
 	}
-	if inline > 0 && app.server != nil {
+	if inline > 0 {
 		fileApps.Store(app.server, app)
 	}
 	o := &offered{
