@@ -106,6 +106,14 @@ func Context(ctx context.Context) RequestContext {
 	return RequestContext{}
 }
 
+// SignedIn returns the principal of ctx's request, or a [ToolError] asking the caller to sign in first.
+func SignedIn(ctx context.Context) (*Principal, error) {
+	if who := Context(ctx); who.Principal != nil {
+		return who.Principal, nil
+	}
+	return nil, &ToolError{Message: "Sign in first."}
+}
+
 // Owner returns a stable identifier for who made the request ctx belongs to: "user:<issuer>:<subject>" for a signed-in
 // principal, or [Caller.Identifier] when an app called without one. If neither is present, it returns a [ToolError]
 // asking the caller to sign in first.
