@@ -144,16 +144,18 @@ func buildSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error)
 	if err := enrichType(rt, schema, where, isOutput); err != nil {
 		return nil, err
 	}
-	if deref(rt).Kind() == reflect.Struct && (schema.Type == "object" || slices.Contains(schema.Types, "object")) && len(schema.Properties) == 0 {
+	if _, own := reflect.New(deref(rt)).Interface().(describer); !own && deref(rt).Kind() == reflect.Struct && (schema.Type == "object" || slices.Contains(schema.Types, "object")) && len(schema.Properties) == 0 {
 		return nil, fmt.Errorf("holon: %s struct %v has no exported JSON fields; use struct{} for empty shapes", where, rt)
 	}
 	return schema, nil
 }
 
+type describer interface{ JSONSchema() *jsonschema.Schema }
+
 func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutput bool) error {
 	pointer := rt.Kind() == reflect.Pointer
 	rt = deref(rt)
-	if own, ok := reflect.New(rt).Interface().(interface{ JSONSchema() *jsonschema.Schema }); ok {
+	if own, ok := reflect.New(rt).Interface().(describer); ok {
 		described := own.JSONSchema().CloneSchemas()
 		if pointer {
 			described = &jsonschema.Schema{AnyOf: []*jsonschema.Schema{described, {Type: "null"}}}
@@ -415,7 +417,7 @@ func applyEnumTag(sf reflect.StructField, ft reflect.Type, isInt, isOutput bool,
 		values = append(values, val)
 	}
 	// A nil pointer in a result is written as null, which its enum must list too.
-	if isOutput && slices.Contains(prop.Types, "null") {
+	if isOutput && sf.Type.Kind() == reflect.Pointer {
 		values = append(values, nil)
 	}
 	prop.Enum = values
