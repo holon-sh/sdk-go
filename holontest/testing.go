@@ -41,6 +41,7 @@ import (
 	"encoding"
 	"encoding/base64"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -156,25 +157,29 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 
 // Call invokes a typed Holon function or awaits a typed Holon task, decoding its typed output. A tool error is returned
 // as a *holon.ToolError. If the function asks its caller first, Call returns an error and the function does not run;
-// use [CallConfirmed].
+// use [CallConfirmed]. A task whose Result returns another type than its job takes [Start], and [Task] with that type.
 func Call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In) (Out, error) {
-	return call(ctx, c, tool, in, nil, nil)
+	_, out, err := run(ctx, c, tool, in, nil, nil, true)
+	return out, err
 }
 
 // CallConfirmed invokes a confirmed Holon function or task, asserting that it prompts with expectedQuestion before
 // accepting. It answers a question that wants text typed with typed.
 func CallConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion string, typed ...string) (Out, error) {
-	return call(ctx, c, tool, in, &expectedQuestion, typed)
+	_, out, err := run(ctx, c, tool, in, &expectedQuestion, typed, true)
+	return out, err
 }
 
 // Start starts a typed Holon task and returns its handle without waiting for completion.
 func Start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In) (*holon.Task[Out], error) {
-	return start(ctx, c, tool, in, nil, nil)
+	task, _, err := run(ctx, c, tool, in, nil, nil, false)
+	return task, err
 }
 
 // StartConfirmed starts a confirmed Holon task, asserting expectedQuestion before accepting, and returns its handle.
 func StartConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion string, typed ...string) (*holon.Task[Out], error) {
-	return start(ctx, c, tool, in, &expectedQuestion, typed)
+	task, _, err := run(ctx, c, tool, in, &expectedQuestion, typed, false)
+	return task, err
 }
 
 // Task returns the task handle for id as c sees it. Out is the type of its completed value.
@@ -200,15 +205,7 @@ func (c *Client) peer(elicit func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 	return session
 }
 
-func call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (out Out, err error) {
-	task, err := start(ctx, c, tool, in, expectedQuestion, typed)
-	if err != nil {
-		return out, err
-	}
-	return task.Result(ctx)
-}
-
-func start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string) (*holon.Task[Out], error) {
+func run[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In, expectedQuestion *string, typed []string, wait bool) (task *holon.Task[Out], out Out, err error) {
 	asked := false
 	session := c.peer(func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		asked = true
@@ -224,16 +221,22 @@ func start[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, 
 		}
 		return &mcp.ElicitResult{Action: "accept", Content: content}, nil
 	})
-	task, err := holon.StartTask(ctx, session, tool.Name(), in, decodeResult[Out])
-	if err == nil && expectedQuestion != nil && !asked {
-		return nil, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
+	task, err = holon.StartTask(ctx, session, tool.Name(), in, decodeResult[Out])
+	if err == nil && wait {
+		out, err = task.Result(ctx)
 	}
-	return task, err
+	if err == nil && expectedQuestion != nil && !asked {
+		return nil, out, fmt.Errorf("%s ran without asking expected confirmation %q", tool.Name(), *expectedQuestion)
+	}
+	return task, out, err
 }
 
 func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
 	if res.IsError {
 		return out, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
+	}
+	for _, asked := range res.InputRequests {
+		return out, fmt.Errorf("the task waits for an answer: %+v", asked)
 	}
 	rt := reflect.TypeFor[Out]()
 	switch rt {
@@ -250,15 +253,21 @@ func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
 	if err != nil {
 		return out, err
 	}
+	read := func(into any) error {
+		return jsonv2.Unmarshal(raw, into, json.DefaultOptionsV1(), jsonv2.RejectUnknownMembers(true))
+	}
 	if (rt.Kind() == reflect.Struct || rt.Kind() == reflect.Map) &&
 		!reflect.PointerTo(rt).Implements(reflect.TypeFor[encoding.TextMarshaler]()) {
-		err = json.Unmarshal(raw, &out)
+		err = read(&out)
 		return out, err
 	}
 	var wrapped struct {
 		Result Out `json:"result"`
 	}
-	err = json.Unmarshal(raw, &wrapped)
+	if err = read(&wrapped); err != nil && rt.Kind() == reflect.Pointer {
+		err = read(&out)
+		return out, err
+	}
 	return wrapped.Result, err
 }
 

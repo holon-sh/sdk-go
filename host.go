@@ -86,13 +86,9 @@ type RequestContext struct {
 	Caller    *Caller    `json:"caller"`
 }
 
-type (
-	scopeKey        struct{}
-	shuttingDownKey struct{}
-)
+type scopeKey struct{}
 
 type requestScope struct {
-	request   context.Context
 	token     string
 	identity  RequestContext
 	trace     http.Header
@@ -307,15 +303,11 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	defer app.Close()
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if ctx.Value(http.ServerContextKey) == app {
-				if method == "subscriptions/listen" {
-					var end context.CancelFunc
-					ctx, end = context.WithCancel(ctx)
-					defer end()
-					defer context.AfterFunc(terminated, end)()
-				} else {
-					ctx = context.WithValue(ctx, shuttingDownKey{}, terminated)
-				}
+			if method == "subscriptions/listen" && ctx.Value(http.ServerContextKey) == app {
+				var end context.CancelFunc
+				ctx, end = context.WithCancel(ctx)
+				defer end()
+				defer context.AfterFunc(terminated, end)()
 			}
 			return next(ctx, method, req)
 		}
@@ -358,7 +350,6 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr
 					return
 				}
 			}
-			scope.request = r.Context()
 			scope.trace = http.Header{"Traceparent": r.Header["Traceparent"], "Tracestate": r.Header["Tracestate"]}
 			defer scope.ended.Store(true)
 			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))

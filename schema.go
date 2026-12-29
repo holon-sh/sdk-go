@@ -157,8 +157,8 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutp
 		return enrichType(rt.Elem(), schema.Items, where+"[]", isOutput)
 	case reflect.Struct:
 		for _, sf := range reflect.VisibleFields(rt) {
-			name, opts, _ := strings.Cut(sf.Tag.Get("json"), ",")
-			name = cmp.Or(name, sf.Name)
+			name := jsonName(sf)
+			_, opts, _ := strings.Cut(sf.Tag.Get("json"), ",")
 			prop := schema.Properties[name]
 			if prop == nil || !sf.IsExported() {
 				continue
@@ -176,6 +176,11 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutp
 		}
 	}
 	return nil
+}
+
+func jsonName(sf reflect.StructField) string {
+	name, _, _ := strings.Cut(sf.Tag.Get("json"), ",")
+	return cmp.Or(name, sf.Name)
 }
 
 func isText(rt reflect.Type) bool {

@@ -19,6 +19,28 @@ func orders(pageDir string) *holon.App {
 	return holon.NewApp(holon.AppConfig{Name: "com.example/orders", Version: "0.1.0", Description: "Orders", PageDir: pageDir})
 }
 
+type (
+	jobRef struct{ JobID holon.TaskID }
+	job    struct {
+		JobID holon.TaskID
+		State holon.TaskState
+	}
+)
+
+func start(context.Context, sample) (job, error) { return job{}, nil }
+
+func tasking(declare func(*holon.TaskFn[job])) func(*holon.App) {
+	return func(app *holon.App) {
+		declare(app.Task(app.Fn.Write("f", "T.", start), app.Fn.Read("get", "T.", func(context.Context, jobRef) (*job, error) { return nil, nil })))
+	}
+}
+
+func answering[Answer any]() func(*holon.App) {
+	return tasking(func(t *holon.TaskFn[job]) {
+		t.Update("answer", "T.", func(context.Context, job, Answer) error { return nil })
+	})
+}
+
 func reading[In any]() func(*holon.App) {
 	return func(app *holon.App) {
 		app.Fn.Read("f", "T.", func(context.Context, In) (sample, error) { return sample{}, nil })
@@ -152,20 +174,25 @@ func TestInvalidFunctions(t *testing.T) {
 			app.Fn.Read("f", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil }).PageVisibility("user")
 		}, "invalid page visibility"},
 		{func(app *holon.App) {
-			app.Task.Read[sample, sample]("f", "T.", func(context.Context, sample) (string, error) { return "", nil }, nil)
-		}, "nil status function"},
+			app.Task(app.Fn.Read("f", "T.", start), app.Fn.Read("get", "T.", func(context.Context, sample) (*job, error) { return nil, nil }))
+		}, "get takes a struct whose one field is a TaskID"},
 		{func(app *holon.App) {
-			app.Task.Write("f", "T.",
-				func(context.Context, sample) (string, error) { return "", nil },
-				func(context.Context, string) (*holon.TaskState[sample], error) { return nil, nil },
-			).Cancel(nil)
-		}, "Cancel was given a nil function"},
-		{func(app *holon.App) {
-			app.Task.Write("f", "T.",
-				func(context.Context, sample) (string, error) { return "", nil },
-				func(context.Context, string) (*holon.TaskState[sample], error) { return nil, nil },
-			).Update(nil)
-		}, "Update was given a nil function"},
+			app.Task(app.Fn.Read("f", "T.", start), app.Fn.Read("get", "T.", func(context.Context, string) (*job, error) { return nil, nil })).
+				Cancel("stop", "T.", func(context.Context, job) error { return nil })
+		}, "get input must be a concrete struct type"},
+		{tasking(func(t *holon.TaskFn[job]) { t.Cancel("stop", "T.", nil) }), "nil function"},
+		{tasking(func(t *holon.TaskFn[job]) {
+			stop := func(context.Context, job) error { return nil }
+			t.Cancel("stop", "T.", stop).Cancel("stop_too", "T.", stop)
+		}), "the task has a Cancel, stop"},
+		{answering[struct{ Size string }](), "holds neither a bool nor a pointer"},
+		{answering[struct{ Yes, No bool }](), "is not a struct with one field"},
+		{answering[struct{ *sample }](), "is not a struct with one field"},
+		{answering[struct{ Question *string }](), "needs another name than Question"},
+		{answering[struct{ Sizes *[]string }](), "asks for Sizes, which a form can't"},
+		{answering[struct {
+			Code *string `pattern:"[A-Z]+"`
+		}](), "asks for Code, which a form can't"},
 		{func(app *holon.App) { app.Event("bad name", "T.", noopPoll, noopNow) }, "invalid event name"},
 		{func(app *holon.App) { app.Event[sample, row]("ev", "T.", nil, noopNow) }, "nil function"},
 		{func(app *holon.App) { app.Event[sample, row]("ev", "T.", noopPoll, nil) }, "nil function"},

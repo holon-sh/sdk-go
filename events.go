@@ -83,7 +83,7 @@ func newEventSource[In, Row any](
 	}
 	run := func(label string, fn func(context.Context, In) (any, error)) mcp.ToolHandler {
 		return handler(label, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			in, err := decodeAndValidate[In](validateRaw, req.Params.Arguments, inputUnmarshalers)
+			in, err := decodeAndValidate[In](ctx, validateRaw, req.Params.Arguments, inputUnmarshalers)
 			if err != nil {
 				return nil, err
 			}

@@ -111,8 +111,6 @@ type AppConfig struct {
 type App struct {
 	// Fn declares the functions the app offers.
 	Fn Fn
-	// Task declares the tasks the app offers.
-	Task Tasks
 
 	mu            sync.Mutex
 	err           error
@@ -129,7 +127,6 @@ type App struct {
 func NewApp(cfg AppConfig) *App {
 	app := new(App)
 	app.Fn = Fn{app}
-	app.Task = Tasks{app}
 
 	_, callerFile, _, _ := runtime.Caller(1)
 	app.record(validateAppConfig(&cfg, callerFile))
@@ -338,7 +335,7 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		if http := req.GetExtra(); about != "" && http != nil && nameIn(http.Header) != about {
 			return nil, &jsonrpc.Error{Code: mcp.CodeHeaderMismatch, Message: "Mcp-Name header does not match the request's body"}
 		}
-		if _, isTask := req.GetParams().(*taskParams); isTask {
+		if params, isTask := req.GetParams().(*taskParams); isTask {
 			client := req.(interface {
 				ClientCapabilities() *mcp.ClientCapabilities
 			}).ClientCapabilities()
@@ -346,6 +343,7 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				required := json.RawMessage(`{"requiredCapabilities":{"extensions":{"` + tasksExtension + `":{}}}}`)
 				return nil, &jsonrpc.Error{Code: mcp.CodeMissingRequiredClientCapabilities, Message: "The client does not support MCP tasks", Data: required}
 			}
+			params.client = client
 		}
 		result, err := next(ctx, method, req)
 		if err != nil {
@@ -363,7 +361,7 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			for _, declared := range a.declared.Range {
 				if function, ok := declared.(*offered); !ok {
 					r.Capabilities.AddExtension(eventsExtension, nil)
-				} else if function.task != nil {
+				} else if function.jobs != nil {
 					r.Capabilities.AddExtension(tasksExtension, nil)
 				}
 			}
@@ -372,7 +370,9 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return task, nil
 			}
 		case *mcp.ListToolsResult:
-			if client := req.(*mcp.ListToolsRequest).ClientCapabilities(); client != nil {
+			client := req.(*mcp.ListToolsRequest).ClientCapabilities()
+			r.Tools = a.fitted(r.Tools, client)
+			if client != nil {
 				if _, declared := file.Declared(client.Extensions); declared {
 					break
 				}
@@ -517,8 +517,7 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Qu
 			return nil, ctx.Err()
 		}
 	}
-	declared := req.ClientCapabilities()
-	if declared == nil || declared.Elicitation == nil || declared.Elicitation.Form == nil && declared.Elicitation.URL != nil {
+	if !shows(req.ClientCapabilities(), "form") {
 		return nil, &ToolError{Message: tool + " asks its caller to confirm first, which this client cannot do."}
 	}
 	state, err := a.confirmSeal(ctx, now.Add(a.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments)
