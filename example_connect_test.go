@@ -14,12 +14,10 @@ import (
 func ExampleConnect() {
 	ctx := context.Background()
 
-	// Requests can share a session, so connect once, when the app starts.
 	session, err := holon.Connect(ctx, "huggingface")
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer session.Close()
 
 	type input struct {
 		Repos []string `json:"repo_ids" jsonschema:"such as google-bert/bert-base-uncased"`

@@ -47,16 +47,15 @@ func (a *App) Changed(ctx context.Context) {
 	})
 }
 
-// Watch calls another app's read, yields its answer, and yields again each time the answer changes. It is for the
-// clients that holon types generate.
+// Watch calls the function, a read, yields its answer, and yields again each time the answer changes.
 //
 // It calls again when the app says that something in it changed, and at least once a minute. An error is the last thing it
 // yields: how the function refused the call, as from a plain call, or ctx.Err() once ctx has ended. When the function
 // fails or the app can't be reached, it tries again instead, after growing waits. The calls are made as plain calls are,
 // so a watch in a function that answers a request ends with the request.
-func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(context.Context, ToolCaller, In) (Out, error), in In) iter.Seq2[Out, error] {
+func (r Remote[Out]) Watch(ctx context.Context, in any) iter.Seq2[Out, error] {
 	return func(yield func(Out, error) bool) {
-		p, session, err := peerOf(caller)
+		p, session, err := peerOf(r.Caller)
 		if err != nil {
 			yield(*new(Out), err)
 			return
@@ -80,12 +79,11 @@ func Watch[In, Out any](ctx context.Context, caller ToolCaller, call func(contex
 				return
 			}
 			attempt := withStatus(ctx)
-			var got *mcp.CallToolResult
-			out, err := call(attempt, toolCallerFunc(func(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-				var err error
-				got, err = session.CallTool(ctx, params)
-				return got, err
-			}), in)
+			var out Out
+			got, err := session.CallTool(attempt, &mcp.CallToolParams{Name: r.Name, Arguments: in})
+			if err == nil {
+				out, err = r.Decode(got)
+			}
 			switch {
 			case err == nil:
 				failures = 0

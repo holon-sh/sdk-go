@@ -48,6 +48,10 @@ func decodeCall[Out any](tool string) func(*mcp.CallToolResult) (Out, error) {
 	}
 }
 
+func remote[Out any](session holon.ToolCaller, tool string) holon.Remote[Out] {
+	return holon.Remote[Out]{Caller: session, Name: tool, Decode: decodeCall[Out](tool)}
+}
+
 func call[In, Out any](tool string) func(context.Context, holon.ToolCaller, In) (Out, error) {
 	dec := decodeCall[Out](tool)
 	return func(ctx context.Context, caller holon.ToolCaller, in In) (out Out, err error) {
@@ -377,12 +381,12 @@ func TestTaskBetweenApps(t *testing.T) {
 	if out, err := export(t.Context(), session, shopIn{"closed"}); err == nil || err.Error() != "export: The store is closed." {
 		t.Errorf("plain call that is refused: %v, %v", out, err)
 	}
-	if greeting, err := holon.StartTask(t.Context(), session, "hello", shopIn{"sf"}, hello); err != nil {
+	if greeting, err := remote[exported](session, "hello").Start(t.Context(), shopIn{"sf"}); err != nil {
 		t.Errorf("start of a function that is no task: %v", err)
 	} else if out, err := greeting.Result(t.Context()); err != nil || out.URL != "/hello" {
 		t.Errorf("result of a function that is no task: %v, %v", out, err)
 	}
-	if task, err := holon.StartTask(t.Context(), session, "export", shopIn{"closed"}, decodeCall[exported]("export")); err == nil || err.Error() != "export: The store is closed." {
+	if task, err := remote[exported](session, "export").Start(t.Context(), shopIn{"closed"}); err == nil || err.Error() != "export: The store is closed." {
 		t.Errorf("start that is refused: %v, %v", task, err)
 	}
 
@@ -412,11 +416,11 @@ func TestTaskBetweenApps(t *testing.T) {
 	}
 
 	// A function's effect bounds the tasks it may start, answer and cancel, by the tool that a task's ID or else its handle names.
-	auditStarted, err := holon.StartTask(t.Context(), session, "audit", shopIn{"sf"}, decodeCall[exported]("audit"))
+	auditStarted, err := remote[exported](session, "audit").Start(t.Context(), shopIn{"sf"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	exportStarted, err := holon.StartTask(t.Context(), session, "export", shopIn{"sf2"}, decodeCall[exported]("export"))
+	exportStarted, err := remote[exported](session, "export").Start(t.Context(), shopIn{"sf2"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +436,7 @@ func TestTaskBetweenApps(t *testing.T) {
 	adds := web.Fn.Write("adds", "Try task calls from a non-destructive write.", try).NonDestructive()
 	webClient := holontest.New(t, web)
 	cancel := func(tool, id string) func(context.Context) error {
-		return holon.TaskOf(session, tool, id, decodeCall[exported](tool)).Cancel
+		return remote[exported](session, tool).Task(id).Cancel
 	}
 	const readCallsExport = "reads is declared read and called shop.export"
 	for name, tc := range map[string]struct {
@@ -441,7 +445,7 @@ func TestTaskBetweenApps(t *testing.T) {
 		refusal string
 	}{
 		"start": {reads, func(ctx context.Context) error {
-			_, err := holon.StartTask(ctx, session, "export", shopIn{"la"}, decodeCall[exported]("export"))
+			_, err := remote[exported](session, "export").Start(ctx, shopIn{"la"})
 			return err
 		}, readCallsExport},
 		"update":                           {reads, func(ctx context.Context) error { return tasks.Update(ctx, exportStarted.ID(), nil) }, readCallsExport},
@@ -467,7 +471,7 @@ func TestTaskBetweenApps(t *testing.T) {
 	}
 
 	other := connect(t, holontest.New(t, app.App))
-	if _, err := holon.StartTask(t.Context(), other, "export", shopIn{"sf"}, decodeCall[exported]("export")); err == nil || !strings.Contains(err.Error(), "the session that holon.Connect opens") {
+	if _, err := remote[exported](other, "export").Start(t.Context(), shopIn{"sf"}); err == nil || !strings.Contains(err.Error(), "the session that holon.Connect opens") {
 		t.Errorf("start with another session: %v", err)
 	}
 }
@@ -616,7 +620,7 @@ func TestTaskAnswers(t *testing.T) {
 				}
 				return true
 			})
-			out, err := holon.TaskOf(session, "export", "1", decodeCall[exported]("export")).Result(t.Context())
+			out, err := remote[exported](session, "export").Task("1").Result(t.Context())
 			if got := fmt.Sprint(out.URL, " ", err); !strings.HasSuffix(got, tc.want) || len(tc.answers) != 0 {
 				t.Errorf("result: %s, with %d answers to come", got, len(tc.answers))
 			}

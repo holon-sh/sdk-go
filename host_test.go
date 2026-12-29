@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 	"uuid"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/holon-sh/sdk-go/holontest"
 )
 
 func receive[T any](t *testing.T, ch <-chan T) T {
@@ -45,14 +47,12 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-// open opens a session with a dependency until the test ends.
 func open(t *testing.T, name string, opts ...holon.ConnectOption) *mcp.ClientSession {
 	t.Helper()
 	session, err := holon.Connect(t.Context(), name, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { session.Close() })
 	return session
 }
 
@@ -635,6 +635,54 @@ func TestPeerCalls(t *testing.T) {
 	}
 	if routed, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "routed", Arguments: map[string]any{"tenant": "acme"}}); err != nil || !reflect.DeepEqual(routed.StructuredContent, map[string]any{"tenant": "acme"}) {
 		t.Errorf("argument sent as a header: %+v, %v", routed, err)
+	}
+}
+
+func TestSessionsNeedNoClosing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := holon.Connect(t.Context(), "shop"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestCallsOutlastABadListing(t *testing.T) {
+	var bad atomic.Bool
+	session, app := caller(t, newShop().App, func(w http.ResponseWriter, _ *http.Request, _ message) bool {
+		if bad.Load() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "id: 1\ndata:\n\n")
+		}
+		return bad.Load()
+	}), orders("")
+	list := app.Fn.Read("list", "List the shop's orders.", func(ctx context.Context, _ struct{}) (struct{ Result []row }, error) {
+		return call[struct{}, struct{ Result []row }]("list")(ctx, session, struct{}{})
+	})
+	client := holontest.New(t, app)
+	for _, down := range []bool{true, false} {
+		bad.Store(down)
+		if _, err := holontest.Call(t.Context(), client, list, struct{}{}); (err != nil) != down {
+			t.Errorf("bad listing %t: %v", down, err)
+		}
+	}
+}
+
+func TestEffectsFollowTheTransport(t *testing.T) {
+	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
+	app := orders("")
+	var session *mcp.ClientSession
+	reads := app.Fn.Read("reads", "Call the shop from a read.", func(ctx context.Context, _ struct{}) (struct{}, error) {
+		_, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "change"})
+		return struct{}{}, err
+	})
+	client, reading, writing := holontest.New(t, app), orders(""), orders("")
+	reading.Fn.Read("change", "Read the shop.", health)
+	writing.Fn.Write("change", "Change the shop.", health)
+	for _, shop := range []*holon.App{reading, writing} {
+		session = inMemory(t, shop.Handler(true))
+		if _, err := holontest.Call(t.Context(), client, reads, struct{}{}); (err != nil) != (shop == writing) {
+			t.Errorf("call from a read, to a write %t: %v", shop == writing, err)
+		}
 	}
 }
 

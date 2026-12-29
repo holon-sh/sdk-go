@@ -45,21 +45,12 @@ func peerOf(caller ToolCaller) (*peer, *mcp.ClientSession, error) {
 	return nil, nil, refusal{errors.New("holon: tasks, watches and events need the session that holon.Connect opens")}
 }
 
-type toolCallerFunc func(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error)
-
-func (f toolCallerFunc) CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	return f(ctx, params)
-}
-
 // exchange is one request and the messages that answer it. The MCP client can't send these itself: it drops the ID of a
 // task, and its subscriptions are the session's and not a caller's.
 type exchange struct{ mcp.Connection }
 
 // open sends a request to endpoint, which ends with ctx. name is what the method's Mcp-Name header holds, if it has one.
 func (p *peer) open(ctx context.Context, endpoint, method, name string, params map[string]any) (*exchange, error) {
-	if p.closed.Load() {
-		return nil, mcp.ErrConnectionClosed
-	}
 	meta := map[string]any{}
 	given, _ := params["_meta"].(mcp.Meta)
 	maps.Copy(meta, given)
@@ -73,7 +64,7 @@ func (p *peer) open(ctx context.Context, endpoint, method, name string, params m
 	}
 	raw, err := json.Marshal(params)
 	if err != nil {
-		return nil, err
+		return nil, refusal{err}
 	}
 	ctx = context.WithValue(ctx, holonKey{}, endpoint != p.endpoint)
 	ctx = context.WithValue(ctx, mcpNameKey{}, name)
@@ -231,7 +222,7 @@ func withStatus(ctx context.Context) context.Context {
 
 // final reports whether a call that ended with err, in a ctx from [withStatus], would end so again if it were repeated.
 func final(ctx context.Context, err error) bool {
-	if _, refused := errors.AsType[refusal](err); refused || errors.Is(err, mcp.ErrConnectionClosed) {
+	if _, refused := errors.AsType[refusal](err); refused {
 		return true
 	}
 	if status, ok := ctx.Value(statusKey{}).(*atomic.Int32); ok {
