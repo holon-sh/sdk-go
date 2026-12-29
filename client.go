@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"weak"
 
@@ -46,14 +45,15 @@ var ErrNotBound error = refusal{errors.New("not bound")}
 type ConnectOption func(*connecting)
 
 type connecting struct {
-	http   http.RoundTripper
-	elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	http    http.RoundTripper
+	elicit  func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	effects *sync.Map
 }
 
 // WithTransport wraps the HTTP transport a session's requests go through. The wrapper sees each request before the
 // caller's identity and the dependency's token are added to it.
 func WithTransport(wrap func(http.RoundTripper) http.RoundTripper) ConnectOption {
-	return func(c *connecting) { c.http = wrap(c.http) }
+	return func(c *connecting) { c.http, c.effects = wrap(c.http), new(sync.Map) }
 }
 
 // WithElicitation answers with handler the questions a dependency's tools ask during a call, such as a confirmation.
@@ -62,25 +62,24 @@ func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 	return func(c *connecting) { c.elicit = handler }
 }
 
-type closeConn struct {
-	mcp.Connection
-	closed *atomic.Bool
+type single struct {
+	mcp.Request
+	session *mcp.ClientSession
 }
 
-func (c closeConn) Close() error {
-	c.closed.Store(true)
-	return c.Connection.Close()
-}
+func (s single) GetSession() mcp.Session { return s.session }
 
-// Connect opens an MCP session with a dependency required in server.json as name. Its endpoint comes from
-// <NAME>_MCP_URL (upper case, "-" to "_") and any bearer token from <NAME>_MCP_TOKEN. When unset, as when Holon
-// inspects the app's functions, calls return an error wrapping [ErrNotBound]. Events go to HOLON_APPS_URL/<name>/mcp
-// when set, or to the endpoint.
+// Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
+// endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
+// "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset, as when Holon starts the app to read
+// its functions, each call returns an error that wraps [ErrNotBound].
+// Holon serves the events of an app, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at the endpoint if that
+// is unset.
 //
-// The session is safe to share across requests and must be closed by the caller. Each call runs for the request's
-// [Principal], or as this app alone, unless ctx comes from [ActAs] or [AsApp]. Calls for a request's Principal fail once
-// that request ends, so background work needs [ActAs] or [AsApp]. Calls to tools that do more than the calling function
-// declares fail. Resource subscriptions are not supported.
+// The session needs no closing. Each call is made for the [Principal] of the request its ctx belongs to, or as this app
+// alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal fails once that
+// request has ended, so work that outlives the request needs one of those. A call from a function declared on the app to a
+// tool that does more than the function declares returns an error. Resource subscriptions are not supported.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
 	endpoint, unbound := os.Getenv(variable), error(nil)
@@ -88,7 +87,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		endpoint, unbound = "http://unbound.invalid", fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, variable)
 	}
 	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
-	options := connecting{http: peerTransport{token: token, unbound: unbound}}
+	options := connecting{http: peerTransport{token: token, unbound: unbound}, effects: &effects}
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -115,7 +114,8 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	openCaps.AddExtension(tasksExtension, map[string]any{})
 	openCaps.AddExtension(eventsExtension, map[string]any{})
 	p := &peer{
-		name: name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit,
+		name: name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit, effects: options.effects,
+		client: client,
 		openMeta: map[string]any{
 			mcp.MetaKeyProtocolVersion:    protocolVersion,
 			mcp.MetaKeyClientInfo:         implementation,
@@ -126,10 +126,11 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
 	}
 	client.AddSendingMiddleware(p.middleware)
-	session, err := client.Connect(context.WithValue(ctx, connectingKey{}, true), p, nil)
+	session, err := p.connect(ctx)
 	if err != nil {
 		return nil, err
 	}
+	session.Close()
 	key := weak.Make(session)
 	peers.Store(key, p)
 	runtime.AddCleanup(session, func(k weak.Pointer[mcp.ClientSession]) { peers.Delete(k) }, key)
@@ -144,22 +145,20 @@ type peer struct {
 	holon    string // Holon's endpoint for the app, or endpoint itself if the environment names none
 	http     *http.Client
 	elicit   func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	client   *mcp.Client
 	openMeta map[string]any
-	closed   atomic.Bool
-	effects  sync.Map // effect by tool name
+	effects  *sync.Map // effect by endpoint and tool name
 }
 
-// Connect opens the connection that the peer's session uses, and records when the session closes it.
-func (p *peer) Connect(ctx context.Context) (mcp.Connection, error) {
-	conn, err := (&mcp.StreamableClientTransport{Endpoint: p.endpoint, HTTPClient: p.http, MaxRetries: -1, MaxEventSize: -1}).Connect(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return closeConn{conn, &p.closed}, nil
+var effects sync.Map
+
+func (p *peer) connect(ctx context.Context) (*mcp.ClientSession, error) {
+	transport := &mcp.StreamableClientTransport{Endpoint: p.endpoint, HTTPClient: p.http, MaxRetries: -1, MaxEventSize: -1}
+	return p.client.Connect(context.WithValue(ctx, connectingKey{}, true), transport, nil)
 }
 
 func (p *peer) effect(tool string) (does effect, listed bool) {
-	known, listed := p.effects.Load(tool)
+	known, listed := p.effects.Load([2]string{p.endpoint, tool})
 	does, _ = known.(effect)
 	return does, listed
 }
@@ -216,14 +215,17 @@ func (p *peer) outgoing(ctx context.Context, session *mcp.ClientSession, params 
 	if err := p.check(ctx, session, params.Name); err != nil {
 		return nil, err
 	}
-	arguments, err := file.Inline(ctx, params.Arguments, func() (*mcp.ServerCapabilities, error) {
-		server, err := session.Discover(ctx, nil)
-		if err != nil {
+	var server *mcp.DiscoverResult
+	arguments, err := file.Inline(ctx, params.Arguments, func() (_ *mcp.ServerCapabilities, err error) {
+		if server, err = session.Discover(ctx, nil); err != nil {
 			return nil, err
 		}
 		return server.Capabilities, nil
 	})
 	if err != nil {
+		if server != nil {
+			err = refusal{err}
+		}
 		return nil, err
 	}
 	sent := *params
@@ -264,7 +266,12 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		case "subscriptions/listen":
 			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}
-		result, err := next(ctx, method, request)
+		session, err := p.connect(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer session.Close()
+		result, err := next(ctx, method, single{request, session})
 		if err != nil {
 			return nil, err
 		}
@@ -273,7 +280,7 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			r.TTLMs = 0
 			for _, tool := range r.Tools {
 				if tool != nil {
-					p.effects.Store(tool.Name, effectOf(tool.Annotations))
+					p.effects.Store([2]string{p.endpoint, tool.Name}, effectOf(tool.Annotations))
 				}
 			}
 		case *mcp.ListPromptsResult:
@@ -313,17 +320,19 @@ func ActAs(ctx context.Context, subject Subject, opts ...ActAsOption) context.Co
 	return context.WithValue(ctx, actingKey{}, a)
 }
 
-// WithActor names app as the party acting for the subject ([RFC 8693 §2.1]) when it is not this app; its server.json
-// allows this via mayAct. An empty app omits the actor header.
+// WithActor names app, when it is not this app, as the one acting for the subject, the actor of [RFC 8693 §2.1]. Its
+// server.json lets this app act for it with mayAct.
+// An empty app omits the actor header.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
 func WithActor(app string) ActAsOption {
 	return func(a *acting) { a.actor = strings.TrimSpace(app) }
 }
 
-// AsApp makes calls to other apps as this app alone, carrying no person, for shared answers or background work. A target
-// with an oauth access rule refuses calls without a person; grant app-only access with a public rule for named callers,
-// such as "holon access set APP[/TOOL] public --callers CALLER".
+// AsApp returns a context in which calls to other apps are made as this app alone, carrying no person. Use it for an
+// answer that is the same for everyone, and to watch or subscribe in the background. A target app or tool with an oauth
+// access rule refuses app-only calls unless granted a public rule with --callers, such as
+// "holon access set APP[/TOOL] public --callers CALLER".
 func AsApp(ctx context.Context) context.Context {
 	return context.WithValue(ctx, actingKey{}, &acting{asApp: true})
 }

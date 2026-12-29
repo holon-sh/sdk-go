@@ -119,13 +119,10 @@ func TestListedFileFunctions(t *testing.T) {
 	}
 	const shape = `"properties":{"data":{"type":"string"},"digest":{"type":"object","properties":{"algorithm":{"const":"sha-256"},"value":{"type":"string"}},"required":["algorithm","value"]},` +
 		`"id":{"type":"string","minLength":1,"maxLength":128},"mimeType":{"type":"string"},"name":{"type":"string"},"size":{"type":"integer","minimum":0}},"required":["id","mimeType","size"]`
-	var want any
-	if err := json.Unmarshal([]byte(`{"type":"object","additionalProperties":false,"required":["folder","report"],"properties":{"folder":{"type":"string"},`+
-		`"report":{"type":"object","x-mcp-file":{"accept":["application/pdf",".pdf"],"maxSize":1048576},`+shape+`},`+
-		`"photos":{"type":["null","array"],"maxItems":2,"items":{"type":"object","x-mcp-file":{"accept":["image/*"],"maxSize":4},`+shape+`}}}}`), &want); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := json.Marshal(listed.Tools[1].InputSchema); !reflect.DeepEqual(listed.Tools[1].InputSchema, want) {
+	want := `{"title":"filing","type":"object","additionalProperties":false,"required":["folder","report"],"properties":{"folder":{"type":"string"},` +
+		`"report":{"type":"object","x-mcp-file":{"accept":["application/pdf",".pdf"],"maxSize":1048576},` + shape + `},` +
+		`"photos":{"type":["null","array"],"maxItems":2,"items":{"type":"object","x-mcp-file":{"accept":["image/*"],"maxSize":4},` + shape + `}}}}`
+	if got, _ := json.Marshal(listed.Tools[1].InputSchema); !sameJSON(string(got), want) {
 		t.Errorf("input schema = %s", got)
 	}
 	if exports := listed.Tools[0]; exports.OutputSchema != nil {

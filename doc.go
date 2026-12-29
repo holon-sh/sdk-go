@@ -31,7 +31,8 @@
 //
 // # Who called
 //
-// A function learns who called it from [Context], or gets a storage key for them from [Owner].
+// A function learns who called it from [Context], or from [Owner] for a name under which to keep what belongs to
+// them.
 //
 // # Tasks
 //
@@ -45,7 +46,8 @@
 //		Update("answer_run", "Answer a run that waits.", answerRun).
 //		Cancel("cancel_run", "Cancel a run.", cancelRun)
 //
-// Neither Holon nor this package persists, restarts, or stops the work, so keep the job in a database.
+// The work is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or ends
+// it, so keep the job in a database.
 //
 // MCP's tasks/get runs get_run, tasks/update runs answer_run, and tasks/cancel runs cancel_run.
 //
@@ -64,7 +66,6 @@
 //	if err != nil {
 //		return err
 //	}
-//	defer session.Close()
 //	client := shop.Client{Caller: session}
 //
 //	// Call a function, or run a task to its end.
@@ -84,11 +85,13 @@
 //	for event, err := range client.SubscribeOrderPlaced(ctx, shop.OrderPlacedInput{Store: "berlin"}, since) {
 //	}
 //
-// They return a [Task] and an [Event], and are built on [StartTask], [TaskOf], [Watch], [EventNow] and [SubscribeEvent].
+// They return a [Task] and an [Event], and are built on [Remote].
 // For a server without a generated client, [MCPTasks] has MCP's own task calls.
 //
-// A call runs for whoever made ctx's request until it ends, for at most five minutes; [ActAs] and [AsApp] pick someone
-// else or no one. Reads cannot call non-read-only tools, and [WriteFn.NonDestructive] writes cannot call destructive ones.
+// A call is made for whoever made the request that ctx belongs to, until that request ends and for at most five
+// minutes. [ActAs] and [AsApp] choose someone else, or no one. Calls from a [Fn.Read] function to a non-read-only tool
+// and from a [WriteFn.NonDestructive] function to a destructive tool are refused when the target tool's effect is
+// listed or cached; calls proceed if tools/list omits the tool or returns JSON-RPC error 1001 or 1002 while uncached.
 //
 // # Testing
 //
