@@ -281,7 +281,7 @@ func TestTaskBelongsToItsCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := app.set("sf", holon.TaskState{Status: holon.TaskWorking}).ExportID
-	for _, who := range []string{"bob", ""} {
+	for _, who := range []holon.Subject{"bob", ""} {
 		other := alice.With(holontest.As(who))
 		theirs := holontest.Task[exported](other, task.ID())
 		_, err := theirs.Status(t.Context())

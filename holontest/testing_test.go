@@ -540,7 +540,7 @@ func removal(app *holon.App) *holon.WriteFn[order, order] {
 			if err != nil {
 				return order{}, err
 			}
-			return order{ID: in.ID + " for " + principal.Subject}, ctx.Err()
+			return order{ID: in.ID + " for " + string(principal.Subject)}, ctx.Err()
 		}).
 		Confirm(func(ctx context.Context, _ order) (holon.Question, error) {
 			if principal, err := holon.SignedIn(ctx); err != nil || principal.Subject != "ada" {
@@ -656,7 +656,7 @@ func TestConfirmationIsBound(t *testing.T) {
 		return holontest.New(t, app, holontest.WithPrincipal(who), holontest.FromCaller("s1", "web"))
 	}
 	ada := serve()
-	as := func(iss, sub, cid, act string) *holontest.Client {
+	as := func(iss string, sub holon.Subject, cid, act string) *holontest.Client {
 		return ada.With(holontest.WithPrincipal(holon.Principal{
 			Issuer: cmp.Or(iss, who.Issuer), Subject: cmp.Or(sub, who.Subject), ClientID: cmp.Or(cid, who.ClientID), Actor: json.RawMessage(act),
 		}))

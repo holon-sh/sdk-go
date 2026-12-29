@@ -38,13 +38,16 @@ const (
 	txnTokenHeader  = "Txn-Token" // https://datatracker.ietf.org/doc/html/draft-ietf-oauth-transaction-tokens-11#section-12.1
 )
 
+// Subject is a principal's ID at its issuer.
+type Subject string
+
 // Principal is the signed-in person or service that made a request.
 type Principal struct {
 	// Issuer is the identity provider that vouches for the principal. Neither it nor Subject is empty in a request's
 	// Principal.
 	Issuer string `json:"issuer"`
 	// Subject is the principal's ID at Issuer. Another issuer may give the same ID to someone else, so compare both.
-	Subject string `json:"subject"`
+	Subject Subject `json:"subject"`
 	// ClientID is the OAuth client the principal signed in through.
 	ClientID string `json:"clientId"`
 	// Scopes are the OAuth scopes the request was granted.
@@ -120,7 +123,7 @@ func SignedIn(ctx context.Context) (*Principal, error) {
 func Owner(ctx context.Context) (string, error) {
 	principal, err := SignedIn(ctx)
 	if err == nil {
-		return "user:" + principal.Issuer + ":" + principal.Subject, nil
+		return "user:" + principal.Issuer + ":" + string(principal.Subject), nil
 	}
 	if caller := Context(ctx).Caller; caller != nil {
 		return caller.Identifier()
@@ -147,8 +150,8 @@ func admit(r *http.Request) (*requestScope, bool) {
 		Scope     string          `json:"scope"`
 		Actor     *jsontext.Value `json:"act"`
 		SubjectID *struct {
-			Issuer  string `json:"iss"`
-			Subject string `json:"sub"`
+			Issuer  string  `json:"iss"`
+			Subject Subject `json:"sub"`
 		} `json:"sub_id"`
 		Context struct {
 			Claims map[string]json.RawMessage `json:"claims"`

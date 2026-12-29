@@ -10,7 +10,7 @@ import (
 )
 
 // subscribers returns the [holon.Principal.Subject] of each person who asked this app for a daily report.
-func subscribers(ctx context.Context) ([]string, error) { return nil, ctx.Err() }
+func subscribers(ctx context.Context) ([]holon.Subject, error) { return nil, ctx.Err() }
 
 // Nobody's request is running when a daily report is due, so each call says whom it is for.
 func ExampleActAs() {

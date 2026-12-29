@@ -308,8 +308,8 @@ type ActAsOption func(*acting)
 // [RFC 8693 §2.1]. Never take it from an input.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
-func ActAs(ctx context.Context, subject string, opts ...ActAsOption) context.Context {
-	a := &acting{subject: strings.TrimSpace(subject)}
+func ActAs(ctx context.Context, subject Subject, opts ...ActAsOption) context.Context {
+	a := &acting{subject: strings.TrimSpace(string(subject))}
 	for _, opt := range opts {
 		opt(a)
 	}
