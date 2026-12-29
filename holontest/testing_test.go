@@ -202,7 +202,7 @@ func TestCallsCarryIdentity(t *testing.T) {
 		Claims: map[string]json.RawMessage{"name": json.RawMessage(`"Ada"`)}, Actor: json.RawMessage(`{"sub":"agent"}`),
 	}
 	ada := holontest.New(t, app, holontest.WithPrincipal(principal), holontest.FromCaller("s1", "web"))
-	if got, err := holontest.Call(t.Context(), ada, whoami, struct{}{}); err != nil || !reflect.DeepEqual(got, &principal) {
+	if got, err := holontest.Call(t.Context(), ada, whoami, struct{}{}); err != nil || !reflect.DeepEqual(got, &principal) || got.Claim("name") != "Ada" || got.Claim("email") != "" {
 		t.Errorf("principal = %+v, %v", got, err)
 	}
 	if _, err := holontest.Call(t.Context(), ada.With(holontest.As("")), whoami, struct{}{}); err == nil || err.Error() != "Sign in first." {

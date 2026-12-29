@@ -59,6 +59,12 @@ type Principal struct {
 	Actor json.RawMessage `json:"actor,omitempty"`
 }
 
+// Claim returns the string claim called name, or "" if there is none.
+func (p *Principal) Claim(name string) (value string) {
+	_ = json.Unmarshal(p.Claims[name], &value)
+	return value
+}
+
 // Caller is the app of the same session that made a request. A lifecycle hook's job calls as its app.
 type Caller struct {
 	App     string `json:"app"`
