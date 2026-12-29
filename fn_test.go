@@ -176,6 +176,10 @@ func TestInvalidFunctions(t *testing.T) {
 		{func(app *holon.App) {
 			app.Task(app.Fn.Read("f", "T.", start), app.Fn.Read("get", "T.", func(context.Context, sample) (*job, error) { return nil, nil }))
 		}, "get takes a struct whose one field is a TaskID"},
+		{func(app *holon.App) {
+			app.Task(app.Fn.Read("f", "T.", start), app.Fn.Read("get", "T.", func(context.Context, string) (*job, error) { return nil, nil })).
+				Cancel("stop", "T.", func(context.Context, job) error { return nil })
+		}, "get input must be a concrete struct type"},
 		{tasking(func(t *holon.TaskFn[job]) { t.Cancel("stop", "T.", nil) }), "nil function"},
 		{tasking(func(t *holon.TaskFn[job]) {
 			stop := func(context.Context, job) error { return nil }

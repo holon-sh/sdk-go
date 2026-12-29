@@ -719,15 +719,16 @@ func TestPersonAnswersThePlainFunction(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, each := range listed.Tools {
-			if asks, _ := each.InputSchema.(object)["properties"].(object); each.Name == tool && (len(asks) != 3 || asks["drive"] != nil) {
+			if asks, _ := each.InputSchema.(object)["properties"].(object); each.Name == tool && (len(asks) != 1 || asks["export_id"] == nil) {
 				t.Errorf("%s takes %v", tool, asks)
 			}
 		}
-		params := &mcp.CallToolParams{Name: tool, Arguments: object{"export_id": job.ExportID, "question_id": question.QuestionID, "question": question.Question, "drive": "agent"}}
+		params := &mcp.CallToolParams{Name: tool, Arguments: object{"export_id": job.ExportID, "drive": "agent"}}
+		var key string
 		answer := func(said *mcp.ElicitResult) *mcp.CallToolResult {
 			t.Helper()
 			if said != nil {
-				params.InputResponses = mcp.InputResponseMap{question.QuestionID: said}
+				params.InputResponses = mcp.InputResponseMap{key: said}
 			}
 			got, err := session.CallTool(t.Context(), params)
 			if err != nil {
@@ -735,8 +736,10 @@ func TestPersonAnswersThePlainFunction(t *testing.T) {
 			}
 			return got
 		}
-		if asked, _ := answer(nil).InputRequests[question.QuestionID].(*mcp.ElicitParams); asked == nil || asked.Message != "Which drive?" {
-			t.Errorf(tool+": the form: %+v", asked)
+		for id, asks := range answer(nil).InputRequests {
+			if asked, _ := asks.(*mcp.ElicitParams); asked != nil && asked.Message == "Which drive?" {
+				key = id
+			}
 		}
 		if got := answer(&mcp.ElicitResult{Action: "cancel"}); text(got) != "Nobody answered, so it still waits." {
 			t.Errorf(tool+": a form that was dismissed: %+v", got)

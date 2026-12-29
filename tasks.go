@@ -344,43 +344,22 @@ type cancelResult struct {
 	ResultType string `json:"resultType"`
 }
 
-type askedTask struct {
-	*jobs
-
-	id    string
-	job   any
-	state TaskState
-}
-
-func (t *askedTask) call(ctx context.Context, function *offered, said *mcp.ElicitResult) (*mcp.CallToolResult, error) {
-	arguments := map[string]any{t.jobs.id: t.id}
-	if said != nil {
-		arguments["question_id"], arguments["question"] = t.state.QuestionID, t.state.Question
-		function.answer.from(said, arguments)
-	}
-	raw, err := json.Marshal(arguments)
-	if err != nil {
-		return nil, err
-	}
-	return function.call(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: function.name, Arguments: raw}})
-}
-
 // aboutTask calls ask with a task if whoever ctx is a call for has that task, and returns the protocol error that the
 // caller gets for its error.
-func (a *App) aboutTask(ctx context.Context, taskID string, ask func(ctx context.Context, task *askedTask) error) error {
+func (a *App) aboutTask(ctx context.Context, taskID string, ask func(ctx context.Context, j *jobs, held *heldJob) error) error {
 	name, id, _ := strings.Cut(taskID, ":")
-	declared, _ := a.declared.Load(name)
-	start, ok := declared.(*offered)
-	if !ok || start.jobs == nil || start.jobs.get == start {
-		return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: noTask}
-	}
 	refusal, err := handler(name+"'s task", func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		job, state, err := start.jobs.look(ctx, id)
+		declared, _ := a.declared.Load(name)
+		start, ok := declared.(*offered)
+		if !ok || start.jobs == nil || start.jobs.get == start {
+			return nil, &ToolError{Message: noTask}
+		}
+		held, err := start.jobs.look(ctx, id)
 		if errors.Is(err, start.jobs.errNone) {
 			return nil, &ToolError{Message: noTask}
 		}
 		if err == nil {
-			err = ask(context.WithValue(ctx, foundKey{}, job), &askedTask{start.jobs, id, job, state})
+			err = ask(ctx, start.jobs, held)
 		}
 		return nil, err
 	})(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{}})
@@ -393,27 +372,31 @@ func (a *App) aboutTask(ctx context.Context, taskID string, ask func(ctx context
 // getTask answers tasks/get with what the job says of itself.
 func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*taskWire, error) {
 	var answer *taskWire
-	err := a.aboutTask(ctx, params.TaskID, func(ctx context.Context, task *askedTask) (err error) {
+	err := a.aboutTask(ctx, params.TaskID, func(ctx context.Context, j *jobs, held *heldJob) (err error) {
 		answer = taskOf(params.TaskID, "complete")
-		answer.Status = task.state.Status
-		switch task.state.Status {
+		answer.Status = held.state.Status
+		switch held.state.Status {
 		case TaskWorking:
-			answer.StatusMessage = task.state.Message
+			answer.StatusMessage = held.state.Message
 		case TaskInputRequired:
-			if asks := task.asks(task.state); shows(params.client, asks.Mode) {
-				answer.StatusMessage, answer.InputRequests = asks.Message, mcp.InputRequestMap{task.state.key(): asks}
+			if asks := j.asks(held.state); shows(params.client, asks.Mode) {
+				answer.StatusMessage, answer.InputRequests = asks.Message, mcp.InputRequestMap{held.state.key(): asks}
 			} else {
-				answer.Status, answer.StatusMessage = TaskWorking, task.waits(task.state)
+				answer.Status, answer.StatusMessage = TaskWorking, j.waits(held.state)
 			}
 		case TaskCompleted:
-			if task.result == nil {
-				answer.Result, err = task.get.output.pack(ctx, task.job)
-			} else if answer.Result, err = task.call(ctx, task.result, nil); err != nil {
-				answer.Result, err = failure(ctx, task.result.name, err)
+			gives, made := j.get, held.job
+			if j.result != nil {
+				gives = j.result
+				if made, err = gives.do(ctx, held); err != nil {
+					answer.Result, err = failure(ctx, gives.name, err)
+					return err
+				}
 			}
+			answer.Result, err = gives.output.pack(ctx, made)
 		case TaskFailed: // MCP keeps its own failed for a protocol error.
 			answer.Status = TaskCompleted
-			answer.Result, err = failure(ctx, "", &ToolError{Message: task.state.Message})
+			answer.Result, err = failure(ctx, "", &ToolError{Message: held.state.Message})
 		}
 		return err
 	})
@@ -422,23 +405,25 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 
 // cancelTask answers tasks/cancel once the function that stops the work has returned.
 func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
-	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, task *askedTask) (err error) {
-		if task.cancel != nil && (task.state.Status == TaskWorking || task.state.Status == TaskInputRequired) {
-			_, err = task.call(ctx, task.cancel, nil)
+	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, j *jobs, held *heldJob) (err error) {
+		if j.cancel != nil && !held.ended() {
+			_, err = j.cancel.do(ctx, held)
 		}
 		return err
 	})
 }
 
 func (a *App) updateTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
-	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, task *askedTask) (err error) {
-		said, _ := params.InputResponses[task.state.key()].(*mcp.ElicitResult)
+	return &cancelResult{ResultType: "complete"}, a.aboutTask(ctx, params.TaskID, func(ctx context.Context, j *jobs, held *heldJob) (err error) {
+		said, _ := params.InputResponses[held.state.key()].(*mcp.ElicitResult)
 		switch {
-		case task.state.Status != TaskInputRequired || said == nil || said.Action == "cancel":
-		case task.state.URL == "":
-			_, err = task.call(ctx, task.updates[task.updateFor(task.state)], said)
+		case held.state.Status != TaskInputRequired || said == nil || said.Action == "cancel":
+		case held.state.URL == "":
+			if err = j.answer(held, said); err == nil {
+				_, err = j.updateFor(held.state).do(ctx, held)
+			}
 		case said.Action == "decline":
-			_, err = task.call(ctx, task.cancel, nil)
+			_, err = j.cancel.do(ctx, held)
 		}
 		return err
 	})

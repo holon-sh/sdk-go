@@ -117,7 +117,16 @@ func (w *WriteFn[In, Out]) Confirm(fn func(context.Context, In) (Question, error
 		return w
 	}
 	w.fn.mutate(func() {
-		w.fn.confirm = func(ctx context.Context, in any) (Question, error) { return fn(ctx, in.(In)) }
+		w.fn.ask = func(ctx context.Context, req *mcp.CallToolRequest, in any) (*mcp.CallToolResult, error) {
+			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
+				return nil, &ToolError{Message: w.fn.name + " was not confirmed, so it did nothing."}
+			}
+			question, err := fn(context.WithValue(ctx, runningKey{}, running{w.fn.name + "'s confirm", effectRead}), in.(In))
+			if err != nil {
+				return nil, err
+			}
+			return w.fn.app.confirm(ctx, req, question)
+		}
 	})
 	return w
 }
@@ -160,7 +169,7 @@ type offered struct {
 	idempotent     bool
 	page           bool
 	pageVisibility []string
-	confirm        func(context.Context, any) (Question, error)
+	ask            func(ctx context.Context, req *mcp.CallToolRequest, in any) (*mcp.CallToolResult, error)
 	inline         int64 // the most bytes of files a call can hold
 	jobs           *jobs
 	followers      []*offered
@@ -258,7 +267,7 @@ func (a *App) add(o *offered, missing bool, err error) {
 	if err == nil {
 		err = a.claim(o.name, o)
 	}
-	if err != nil {
+	if err != nil || o.inSchema == nil {
 		a.record(err)
 		return
 	}
@@ -269,9 +278,6 @@ func (a *App) add(o *offered, missing bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	o.serve = handler(o.name, o.call)
-	if o.answer != nil {
-		o.serve = handler(o.name, o.answer.ask)
-	}
 	o.publish()
 }
 
@@ -284,23 +290,13 @@ func (o *offered) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 	o.app.mu.Lock()
 	now := *o
 	o.app.mu.Unlock()
-	if now.confirm != nil {
-		if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
-			return nil, &ToolError{Message: o.name + " was not confirmed, so it did nothing."}
-		}
-		question, err := now.confirm(context.WithValue(ctx, runningKey{}, running{o.name + "'s confirm", effectRead}), in)
-		if err != nil {
-			return nil, err
-		}
-		if asked, err := o.app.confirm(ctx, req, question); asked != nil || err != nil {
+	if now.ask != nil {
+		if asked, err := now.ask(ctx, req, in); asked != nil || err != nil {
 			return asked, err
 		}
 	}
 	readable = true
-	if now.effect != effectRead {
-		defer o.app.Changed(ctx)
-	}
-	result, err := now.run(context.WithValue(ctx, runningKey{}, running{o.name, now.effect}), in)
+	result, err := now.do(ctx, in)
 	if err != nil {
 		return nil, err
 	}
@@ -308,6 +304,13 @@ func (o *offered) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.Call
 		return now.jobs.pack(ctx, req, o, result)
 	}
 	return now.output.pack(ctx, result)
+}
+
+func (o *offered) do(ctx context.Context, in any) (any, error) {
+	if o.effect != effectRead {
+		defer o.app.Changed(ctx)
+	}
+	return o.run(context.WithValue(ctx, runningKey{}, running{o.name, o.effect}), in)
 }
 
 func decodeAndValidate[In any](ctx context.Context, validateRaw func(json.RawMessage) error, raw json.RawMessage, unmarshalers *jsonv2.Unmarshalers) (In, error) {
