@@ -16,6 +16,7 @@ import (
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/holon-sh/sdk-go/files"
 	"github.com/holon-sh/sdk-go/holontest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -192,14 +193,19 @@ func TestWatchEnds(t *testing.T) {
 		for range remote[struct{ Result []row }](session, "list").Watch(t.Context(), struct{}{}) {
 			break
 		}
-		ctx, stop = context.WithTimeout(t.Context(), time.Minute)
-		defer stop()
-		var ends []error
-		for _, err := range remote[any](session, "list").Watch(ctx, math.Inf(1)) {
-			ends = append(ends, err)
-		}
-		if len(ends) != 1 || !strings.Contains(fmt.Sprint(ends), "unsupported value") {
-			t.Errorf("input that JSON can't hold: %v", ends)
+		for want, in := range map[string]any{
+			"unsupported value":   math.Inf(1),
+			"does not take files": files.Reader("a", "", 1, strings.NewReader("a")),
+		} {
+			ctx, stop := context.WithTimeout(t.Context(), time.Minute)
+			defer stop()
+			var ends []error
+			for _, err := range remote[any](session, "list").Watch(ctx, in) {
+				ends = append(ends, err)
+			}
+			if len(ends) != 1 || !strings.Contains(fmt.Sprint(ends), want) {
+				t.Errorf("input that can't be sent: %v, want one %q", ends, want)
+			}
 		}
 		synctest.Wait()
 		closed := inMemory(t, app.Handler(true))

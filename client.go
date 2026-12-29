@@ -219,14 +219,17 @@ func (p *peer) outgoing(ctx context.Context, session *mcp.ClientSession, params 
 	if err := p.check(ctx, session, params.Name); err != nil {
 		return nil, err
 	}
-	arguments, err := file.Inline(ctx, params.Arguments, func() (*mcp.ServerCapabilities, error) {
-		server, err := session.Discover(ctx, nil)
-		if err != nil {
+	var server *mcp.DiscoverResult
+	arguments, err := file.Inline(ctx, params.Arguments, func() (_ *mcp.ServerCapabilities, err error) {
+		if server, err = session.Discover(ctx, nil); err != nil {
 			return nil, err
 		}
 		return server.Capabilities, nil
 	})
 	if err != nil {
+		if server != nil {
+			err = refusal{err}
+		}
 		return nil, err
 	}
 	sent := *params
