@@ -1,9 +1,12 @@
 package holon
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -11,7 +14,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"weak"
 
@@ -62,15 +64,13 @@ func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 	return func(c *connecting) { c.elicit = handler }
 }
 
-type closeConn struct {
-	mcp.Connection
-	closed *atomic.Bool
-}
+type ended struct{}
 
-func (c closeConn) Close() error {
-	c.closed.Store(true)
-	return c.Connection.Close()
-}
+func (ended) Connect(context.Context) (mcp.Connection, error) { return ended{}, nil }
+func (ended) Read(context.Context) (jsonrpc.Message, error)   { return nil, io.EOF }
+func (ended) Write(context.Context, jsonrpc.Message) error    { return mcp.ErrConnectionClosed }
+func (ended) Close() error                                    { return nil }
+func (ended) SessionID() string                               { return "" }
 
 // Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
 // endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
@@ -79,28 +79,18 @@ func (c closeConn) Close() error {
 // Holon serves the events of an app, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at the endpoint if that
 // is unset.
 //
-// The session can be shared across requests. Each call is made for the [Principal] of the request its ctx belongs to,
-// or as this app alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal
-// fails once that request has ended, so work that outlives the request needs one of those. A call from a function
-// declared on the app to a tool that does more than the function declares returns an error. Resource
-// subscriptions are not supported. The caller closes the session.
+// The session needs no closing. Each call is made for the [Principal] of the request its ctx belongs to, or as this app
+// alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal fails once that
+// request has ended, so work that outlives the request needs one of those. A call from a function declared on the app to a
+// tool that does more than the function declares returns an error. Resource subscriptions are not supported.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
-	return addressOf(name).connect(ctx, opts...)
-}
-
-type address struct{ name, endpoint, token, apps string }
-
-func addressOf(name string) address {
 	variable := protocol.DependencyEnvName(name)
-	return address{name, os.Getenv(variable), os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN"), os.Getenv(appsURLEnv)}
-}
-
-func (a address) connect(ctx context.Context, opts ...ConnectOption) (*mcp.ClientSession, error) {
-	endpoint, unbound := a.endpoint, error(nil)
+	endpoint, unbound := os.Getenv(variable), error(nil)
 	if endpoint == "" {
-		endpoint, unbound = "http://unbound.invalid", fmt.Errorf("dependency %q is %w: set %s", a.name, ErrNotBound, protocol.DependencyEnvName(a.name))
+		endpoint, unbound = "http://unbound.invalid", fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, variable)
 	}
-	options := connecting{http: peerTransport{token: a.token, unbound: unbound}}
+	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
+	options := connecting{http: peerTransport{token: token, unbound: unbound}}
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -127,18 +117,18 @@ func (a address) connect(ctx context.Context, opts ...ConnectOption) (*mcp.Clien
 	openCaps.AddExtension(tasksExtension, map[string]any{})
 	openCaps.AddExtension(eventsExtension, map[string]any{})
 	p := &peer{
-		name: a.name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit,
+		name: name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit,
 		openMeta: map[string]any{
 			mcp.MetaKeyProtocolVersion:    protocolVersion,
 			mcp.MetaKeyClientInfo:         implementation,
 			mcp.MetaKeyClientCapabilities: &openCaps,
 		},
 	}
-	if a.apps != "" {
-		p.holon = strings.TrimSuffix(a.apps, "/") + "/" + a.name + protocol.MCPPath
+	if apps := os.Getenv(appsURLEnv); apps != "" {
+		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
 	}
 	client.AddSendingMiddleware(p.middleware)
-	session, err := client.Connect(context.WithValue(ctx, connectingKey{}, true), p, nil)
+	session, err := client.Connect(context.WithValue(ctx, connectingKey{}, true), ended{}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -157,21 +147,12 @@ type peer struct {
 	http     *http.Client
 	elicit   func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 	openMeta map[string]any
-	closed   atomic.Bool
-	effects  sync.Map // effect by tool name
 }
 
-// Connect opens the connection that the peer's session uses, and records when the session closes it.
-func (p *peer) Connect(ctx context.Context) (mcp.Connection, error) {
-	conn, err := (&mcp.StreamableClientTransport{Endpoint: p.endpoint, HTTPClient: p.http, MaxRetries: -1, MaxEventSize: -1}).Connect(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return closeConn{conn, &p.closed}, nil
-}
+var effects sync.Map // effect by endpoint and tool name
 
 func (p *peer) effect(tool string) (does effect, listed bool) {
-	known, listed := p.effects.Load(tool)
+	known, listed := effects.Load([2]string{p.endpoint, tool})
 	does, _ = known.(effect)
 	return does, listed
 }
@@ -243,22 +224,27 @@ func (p *peer) outgoing(ctx context.Context, session *mcp.ClientSession, params 
 	return &sent, nil
 }
 
-func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
+var results = map[string]func() mcp.Result{
+	"completion/complete":      func() mcp.Result { return new(mcp.CompleteResult) },
+	"prompts/get":              func() mcp.Result { return new(mcp.GetPromptResult) },
+	"prompts/list":             func() mcp.Result { return new(mcp.ListPromptsResult) },
+	"resources/list":           func() mcp.Result { return new(mcp.ListResourcesResult) },
+	"resources/read":           func() mcp.Result { return new(mcp.ReadResourceResult) },
+	"resources/templates/list": func() mcp.Result { return new(mcp.ListResourceTemplatesResult) },
+	"server/discover":          func() mcp.Result { return new(mcp.DiscoverResult) },
+	"tools/list":               func() mcp.Result { return new(mcp.ListToolsResult) },
+}
+
+func (p *peer) middleware(mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-		next := next
+		session := request.GetSession().(*mcp.ClientSession)
 		switch method {
 		// https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
 		case "server/discover":
 			if ctx.Value(connectingKey{}) != nil {
 				return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
 			}
-			return look[mcp.DiscoverResult](ctx, p, method, request.GetParams())
-		case "tools/list":
-			next = func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-				return look[mcp.ListToolsResult](ctx, p, method, request.GetParams())
-			}
 		case "tools/call":
-			session := request.GetSession().(*mcp.ClientSession)
 			params, ok := request.GetParams().(*mcp.CallToolParams)
 			if !ok { // from [mcp.CallCustomMethod]
 				return nil, fmt.Errorf("holon: cannot check a tools/call with %T", request.GetParams())
@@ -279,11 +265,23 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return new(mcp.CallToolResult), nil
 			}
 			return p.finished(ctx, session, params.Name, task.TaskID)
-		case "subscriptions/listen":
-			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}
-		result, err := next(ctx, method, request)
+		answer, ok := results[method]
+		if !ok {
+			return nil, fmt.Errorf("holon: %s is not supported", method)
+		}
+		var sent map[string]any
+		raw, err := json.Marshal(request.GetParams())
+		if err := cmp.Or(err, json.Unmarshal(raw, &sent)); err != nil {
+			return nil, err
+		}
+		sent["_meta"] = mcp.Meta(request.GetParams().GetMeta())
+		raw, err = p.ask(ctx, session, method, sent)
 		if err != nil {
+			return nil, err
+		}
+		result := answer()
+		if err := json.Unmarshal(raw, result); err != nil {
 			return nil, err
 		}
 		switch r := result.(type) {
@@ -291,7 +289,7 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 			r.TTLMs = 0
 			for _, tool := range r.Tools {
 				if tool != nil {
-					p.effects.Store(tool.Name, effectOf(tool.Annotations))
+					effects.Store([2]string{p.endpoint, tool.Name}, effectOf(tool.Annotations))
 				}
 			}
 		case *mcp.ListPromptsResult:

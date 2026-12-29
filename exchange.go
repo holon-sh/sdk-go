@@ -57,9 +57,6 @@ type exchange struct{ mcp.Connection }
 
 // open sends a request to endpoint, which ends with ctx. name is what the method's Mcp-Name header holds, if it has one.
 func (p *peer) open(ctx context.Context, endpoint, method, name string, params map[string]any) (*exchange, error) {
-	if p.closed.Load() {
-		return nil, mcp.ErrConnectionClosed
-	}
 	meta := map[string]any{}
 	given, _ := params["_meta"].(mcp.Meta)
 	maps.Copy(meta, given)
@@ -130,19 +127,30 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 	}
 }
 
-func look[Result any](ctx context.Context, p *peer, method string, asked mcp.Params) (*Result, error) {
-	var params map[string]any
-	raw, err := json.Marshal(asked)
-	if err := cmp.Or(err, json.Unmarshal(raw, &params)); err != nil {
-		return nil, err
+// ask sends a request, and again with the answers for as long as the app asks questions that can be answered.
+func (p *peer) ask(ctx context.Context, session *mcp.ClientSession, method string, sent map[string]any) (json.RawMessage, error) {
+	for {
+		raw, err := p.request(ctx, method, "", sent)
+		if err != nil {
+			return nil, err
+		}
+		var asked struct {
+			ResultType    string
+			InputRequests mcp.InputRequestMap
+			RequestState  string
+		}
+		if err := json.Unmarshal(raw, &asked); err != nil {
+			return nil, fmt.Errorf("%s: %s: %w", p.name, method, err)
+		}
+		if asked.ResultType != "input_required" || p.elicit == nil {
+			return raw, nil
+		}
+		answers, err := p.answers(ctx, session, method, asked.InputRequests)
+		if err != nil {
+			return nil, err
+		}
+		sent["inputResponses"], sent["requestState"] = answers, asked.RequestState
 	}
-	params["_meta"] = mcp.Meta(asked.GetMeta())
-	raw, err = p.request(ctx, method, "", params)
-	if err != nil {
-		return nil, err
-	}
-	result := new(Result)
-	return result, json.Unmarshal(raw, result)
 }
 
 // start sends a call that can be answered with a task. It returns the task, or else the result that the call ended
@@ -156,36 +164,27 @@ func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mc
 	if params.InputResponses != nil {
 		sent["inputResponses"], sent["requestState"] = params.InputResponses, params.RequestState
 	}
-	for {
-		raw, err := p.request(ctx, "tools/call", "", sent)
-		if err != nil {
-			return nil, nil, err
-		}
-		var task DetailedTask
-		var result mcp.CallToolResult
-		if err := cmp.Or(json.Unmarshal(raw, &task), json.Unmarshal(raw, &result)); err != nil {
-			return nil, nil, fmt.Errorf("%s.%s: %w", p.name, params.Name, err)
-		}
-		if task.TaskID != "" {
-			return &task, nil, nil
-		}
-		if !result.NeedsInput() || p.elicit == nil {
-			return nil, &result, nil
-		}
-		answers, err := p.answers(ctx, session, params.Name, result.InputRequests)
-		if err != nil {
-			return nil, nil, err
-		}
-		sent["inputResponses"], sent["requestState"] = answers, result.RequestState
+	raw, err := p.ask(ctx, session, "tools/call", sent)
+	if err != nil {
+		return nil, nil, err
 	}
+	var task DetailedTask
+	var result mcp.CallToolResult
+	if err := cmp.Or(json.Unmarshal(raw, &task), json.Unmarshal(raw, &result)); err != nil {
+		return nil, nil, fmt.Errorf("%s.%s: %w", p.name, params.Name, err)
+	}
+	if task.TaskID != "" {
+		return &task, nil, nil
+	}
+	return nil, &result, nil
 }
 
-func (p *peer) answers(ctx context.Context, session *mcp.ClientSession, tool string, asks mcp.InputRequestMap) (mcp.InputResponseMap, error) {
+func (p *peer) answers(ctx context.Context, session *mcp.ClientSession, method string, asks mcp.InputRequestMap) (mcp.InputResponseMap, error) {
 	answers := mcp.InputResponseMap{}
 	for id, asked := range asks {
 		question, ok := asked.(*mcp.ElicitParams)
 		if !ok {
-			return nil, fmt.Errorf("%s.%s asks for something other than an answer: %T", p.name, tool, asked)
+			return nil, fmt.Errorf("%s: %s asks for something other than an answer: %T", p.name, method, asked)
 		}
 		answer, err := p.elicit(ctx, &mcp.ElicitRequest{Session: session, Params: question})
 		if err != nil {

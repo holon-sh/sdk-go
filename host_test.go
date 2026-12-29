@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -594,11 +595,19 @@ func TestPeerCalls(t *testing.T) {
 	}
 }
 
-func TestSharedOutlastsTheApp(t *testing.T) {
+func TestSessionsNeedNoClosing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := holon.Connect(t.Context(), "shop"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestCallsOutlastABadListing(t *testing.T) {
 	handler := newShop().Handler(true)
-	var away atomic.Bool
+	var bad atomic.Bool
 	served := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if away.Load() {
+		if bad.Load() {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprint(w, "id: 1\ndata:\n\n")
 			return
@@ -607,15 +616,15 @@ func TestSharedOutlastsTheApp(t *testing.T) {
 	}))
 	defer served.Close()
 	t.Setenv("SHOP_MCP_URL", served.URL+"/mcp")
-	app := orders("")
+	session, app := open(t, "shop"), orders("")
 	list := app.Fn.Read("list", "List the shop's orders.", func(ctx context.Context, _ struct{}) (struct{ Result []row }, error) {
-		return call[struct{}, struct{ Result []row }]("list")(ctx, holon.Shared("shop"), struct{}{})
+		return call[struct{}, struct{ Result []row }]("list")(ctx, session, struct{}{})
 	})
 	client := holontest.New(t, app)
 	for _, down := range []bool{true, false} {
-		away.Store(down)
+		bad.Store(down)
 		if _, err := holontest.Call(t.Context(), client, list, struct{}{}); (err != nil) != down {
-			t.Errorf("app away %t: %v", down, err)
+			t.Errorf("bad listing %t: %v", down, err)
 		}
 	}
 }

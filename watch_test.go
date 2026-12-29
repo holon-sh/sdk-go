@@ -191,15 +191,6 @@ func TestWatchEnds(t *testing.T) {
 			break
 		}
 		synctest.Wait()
-		closed := inMemory(t, app.Handler(true))
-		answers = watchList(t.Context(), closed)
-		<-answers
-		closed.Close()
-		app.add()
-		app.Changed(t.Context())
-		if got := <-answers; !errors.Is(got.err, mcp.ErrConnectionClosed) {
-			t.Errorf("watch over a closed session: %+v", got)
-		}
 		app.reads.Store(0)
 		app.Changed(t.Context())
 		time.Sleep(2 * time.Minute)
@@ -230,7 +221,7 @@ func TestWatchOutlastsTheApp(t *testing.T) {
 	}))
 	defer served.Close()
 	t.Setenv("SHOP_MCP_URL", served.URL+"/mcp")
-	session := holon.Shared("shop")
+	session := open(t, "shop")
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	answers := watchList(ctx, session)

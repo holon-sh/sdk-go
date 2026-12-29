@@ -18,7 +18,6 @@ func ExampleMCPTasks() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer session.Close()
 	tasks := holon.MCPTasks{Caller: session}
 
 	result, task, err := tasks.Start(ctx, &mcp.CallToolParams{Name: "run", Arguments: map[string]any{"prompt": "Summarize today's orders."}})
