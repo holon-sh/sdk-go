@@ -10,6 +10,7 @@ import (
 	"log"
 	"log/slog"
 	"maps"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/holon-sh/protocol/runtimecontract"
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -35,6 +37,10 @@ func show(_ context.Context, in order) (order, error) { return in, nil }
 func ping(context.Context, struct{}) (string, error)  { return "pong", nil }
 func save(_ context.Context, in order) (order, error) { return in, nil }
 func touch(context.Context, struct{}) error           { return nil }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func newApp() *holon.App {
 	return holon.NewApp(holon.AppConfig{
@@ -219,7 +225,6 @@ func TestCallsCarryIdentity(t *testing.T) {
 		t.Errorf("an app without a session called as %s", text)
 	}
 
-	// Client.URL shares the app with direct calls above and serves peer requests over loopback.
 	type seen struct {
 		Principal *holon.Principal `json:"principal"`
 		Caller    *holon.Caller    `json:"caller"`
@@ -246,27 +251,39 @@ func TestCallsCarryIdentity(t *testing.T) {
 		return res.Content[0].(*mcp.TextContent).Text, nil
 	})
 	frontClient := holontest.New(t, front, holontest.WithPrincipal(principal))
+	sendCaller := func(value string) holon.ConnectOption {
+		return holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
+			return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				r = r.Clone(r.Context())
+				r.Header.Set(runtimecontract.CallerHeader, value)
+				return next.RoundTrip(r)
+			})
+		})
+	}
 	for name, tc := range map[string]struct {
 		url  string
+		opts []holon.ConnectOption
 		wrap func(context.Context) context.Context
 		want seen
 	}{
-		"inherited": {peer.URL(), func(ctx context.Context) context.Context { return ctx }, seen{Principal: &principal, Caller: caller}},
-		"actAs default": {peer.URL(), func(ctx context.Context) context.Context {
+		"inherited": {peer.URL(), nil, func(ctx context.Context) context.Context { return ctx }, seen{Principal: &principal, Caller: caller}},
+		"actAs default": {peer.URL(), nil, func(ctx context.Context) context.Context {
 			return holon.ActAs(ctx, "bob", holon.WithActor("scheduler"))
 		}, seen{Principal: &holon.Principal{Issuer: "https://issuer.test", Subject: "bob", ClientID: "holon-testing", Scopes: []string{}, Actor: json.RawMessage(`{"sub":"scheduler"}`)}, Caller: caller}},
-		"asApp":          {peer.URL(), holon.AsApp, seen{Caller: caller}},
-		"actAs custom":   {configured.URL(), func(ctx context.Context) context.Context { return holon.ActAs(ctx, "bob") }, seen{Principal: &holon.Principal{Issuer: "https://auth.example", Subject: "bob", ClientID: "cli", Scopes: []string{}}}},
-		"default on URL": {configured.URL(), holon.AsApp, seen{Principal: &holon.Principal{Issuer: "https://auth.example", Subject: "default", ClientID: "cli", Scopes: []string{}}}},
+		"asApp":                 {peer.URL(), nil, holon.AsApp, seen{Caller: caller}},
+		"caller override":       {peer.URL(), []holon.ConnectOption{sendCaller("s1/billing")}, holon.AsApp, seen{Caller: caller}},
+		"blank caller override": {peer.URL(), []holon.ConnectOption{sendCaller("")}, holon.AsApp, seen{Caller: caller}},
+		"caller passthrough":    {configured.URL(), []holon.ConnectOption{sendCaller("s1/billing")}, holon.AsApp, seen{Principal: &holon.Principal{Issuer: "https://auth.example", Subject: "default", ClientID: "cli", Scopes: []string{}}, Caller: &holon.Caller{App: "billing", Session: "s1"}}},
+		"actAs custom":          {configured.URL(), nil, func(ctx context.Context) context.Context { return holon.ActAs(ctx, "bob") }, seen{Principal: &holon.Principal{Issuer: "https://auth.example", Subject: "bob", ClientID: "cli", Scopes: []string{}}}},
+		"default on URL":        {configured.URL(), nil, holon.AsApp, seen{Principal: &holon.Principal{Issuer: "https://auth.example", Subject: "default", ClientID: "cli", Scopes: []string{}}}},
 	} {
 		t.Setenv("TASKS_MCP_URL", tc.url)
 		var err error
-		if dep, err = holon.Connect(t.Context(), "tasks"); err != nil {
+		if dep, err = holon.Connect(t.Context(), "tasks", tc.opts...); err != nil {
 			t.Fatal(err)
 		}
 		wrap = tc.wrap
 		text, err := holontest.Call(t.Context(), frontClient, callPeer, struct{}{})
-		dep.Close()
 		var got seen
 		if err != nil || json.Unmarshal([]byte(text), &got) != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("peer %s = %s, %v; want %+v", name, text, err, tc.want)

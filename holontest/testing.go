@@ -86,7 +86,7 @@ func FromCaller(session, app string) Option {
 type Client struct {
 	t         testing.TB
 	handler   http.Handler
-	app       http.RoundTripper
+	app       func() http.RoundTripper
 	url       func() string
 	principal holon.Principal
 	caller    holon.Caller
@@ -100,7 +100,11 @@ func New(t testing.TB, app *holon.App, opts ...Option) *Client {
 		t.Fatal(err)
 	}
 	h := app.Handler(true)
-	return (&Client{t: t, handler: h, app: httptest.NewTestServer(t, h).Client().Transport}).With(opts...)
+	return (&Client{
+		t:       t,
+		handler: h,
+		app:     sync.OnceValue(func() http.RoundTripper { return httptest.NewTestServer(t, h).Client().Transport }),
+	}).With(opts...)
 }
 
 // With returns a copy of the client with opts applied.
@@ -132,7 +136,7 @@ func (c *Client) URL() string { return c.url() }
 
 func (c *Client) inject(r *http.Request) (*http.Request, error) {
 	r = r.Clone(r.Context())
-	if len(r.Header.Values(runtimecontract.CallerHeader)) == 0 && c.caller != (holon.Caller{}) {
+	if c.caller != (holon.Caller{}) {
 		r.Header.Set(runtimecontract.CallerHeader, runtimecontract.FormatCallerHeader(c.caller.Session, c.caller.App))
 	}
 	if len(r.Header.Values("Txn-Token")) > 0 {
@@ -178,7 +182,7 @@ func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	req.URL = &url.URL{Scheme: "http", Host: "app.test", Path: protocol.MCPPath}
-	return c.app.RoundTrip(req)
+	return c.app().RoundTrip(req)
 }
 
 // RawSession connects an MCP ClientSession with automatic multi-round-trip disabled for low-level wire assertions.
@@ -190,7 +194,7 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
 	})
 	return mc.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:             "http://app.test/mcp",
+		Endpoint:             "http://app.test" + protocol.MCPPath,
 		HTTPClient:           &http.Client{Transport: (*transport)(c)},
 		DisableStandaloneSSE: true,
 		MaxRetries:           -1,
