@@ -3,21 +3,30 @@ package holon_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/runtimecontract"
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
 	"github.com/holon-sh/sdk-go/testdata/beside"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -320,4 +329,385 @@ func TestServerJSONDefaults(t *testing.T) {
 			}
 		})
 	}
+}
+
+func startPageDevSocket(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "hp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "p.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: handler}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+	return socket
+}
+
+func TestAppPageDevView(t *testing.T) {
+	pageApp := func() *holon.App {
+		return holon.NewApp(holon.AppConfig{
+			Name: "com.example/orders", Version: "1.0.0", Description: "Orders",
+			Page: fstest.MapFS{
+				"dist/mcp/index.html": {Data: []byte("<h1>Dev Shell</h1>")},
+			},
+		})
+	}
+
+	t.Run("at, send, encoding, bare page, list, batch, and cancellation", func(t *testing.T) {
+		var hits atomic.Int32
+		pollStarted := make(chan struct{}, 1)
+		pollCanceled := make(chan struct{}, 1)
+
+		socket := startPageDevSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.Method != http.MethodGet || r.URL.Path != "/view" || r.Host != "page" {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			if r.URL.Query().Get("at") == "wait" {
+				select {
+				case pollStarted <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				select {
+				case pollCanceled <- struct{}{}:
+				default:
+				}
+				return
+			}
+			w.Header().Set("Content-Type", protocol.MIMEApplicationJSON)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"rawQuery": r.URL.RawQuery,
+				"at":       r.URL.Query().Get("at"),
+				"send":     r.URL.Query().Get("send"),
+				"injected": r.Header.Get("X-Injected"),
+			})
+		}))
+		t.Setenv(runtimecontract.PageDevURLEnv, "http://unix")
+		t.Setenv(runtimecontract.PageSocketEnv, socket)
+
+		app := pageApp()
+		session := connect(t, holontest.New(t, app))
+
+		// resources/list and resources/templates/list stay unchanged.
+		listed, err := session.ListResources(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(listed.Resources) != 1 || listed.Resources[0].URI != "ui://page" {
+			t.Fatalf("resources/list = %+v, want only ui://page", listed.Resources)
+		}
+		templates, err := session.ListResourceTemplates(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(templates.ResourceTemplates) != 0 {
+			t.Fatalf("resources/templates/list = %+v, want empty", templates.ResourceTemplates)
+		}
+
+		// Bare ui://page still reads mcp/index.html from disk and never hits the Unix socket.
+		if page, err := readPage(t, app); err != nil || page != "<h1>Dev Shell</h1>" {
+			t.Fatalf("bare ui://page = %q, %v", page, err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("bare ui://page hit dev socket %d times", hits.Load())
+		}
+
+		// ui://page?at=, ui://page?send=..., and spaces/CRLF query encoding.
+		for _, tc := range []struct {
+			name         string
+			uri          string
+			wantRawQuery string
+			wantAt       string
+			wantSend     string
+		}{
+			{
+				name:         "empty at",
+				uri:          "ui://page?at=",
+				wantRawQuery: "at=",
+				wantAt:       "",
+			},
+			{
+				name:         "send and at",
+				uri:          "ui://page?send=ping&at=42",
+				wantRawQuery: "at=42&send=ping",
+				wantAt:       "42",
+				wantSend:     "ping",
+			},
+			{
+				name:         "spaces in query",
+				uri:          "ui://page?send=hello world",
+				wantRawQuery: "send=hello+world",
+				wantSend:     "hello world",
+			},
+			{
+				name:         "CRLF injection neutralized",
+				uri:          "ui://page?send=a\r\nX-Injected: yes",
+				wantRawQuery: "send=a%0D%0AX-Injected%3A+yes",
+				wantSend:     "a\r\nX-Injected: yes",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				res, err := session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: tc.uri})
+				if err != nil {
+					t.Fatalf("ReadResource(%q) error = %v", tc.uri, err)
+				}
+				if res.CacheScope != "private" || res.TTLMs != 0 {
+					t.Errorf("cacheable = (%q, %d), want (private, 0)", res.CacheScope, res.TTLMs)
+				}
+				if len(res.Contents) != 1 {
+					t.Fatalf("contents = %+v, want 1 item", res.Contents)
+				}
+				c := res.Contents[0]
+				if c.URI != tc.uri || c.MIMEType != protocol.MIMEApplicationJSON {
+					t.Errorf("content header = (%q, %q), want (%q, %q)", c.URI, c.MIMEType, tc.uri, protocol.MIMEApplicationJSON)
+				}
+				var got struct {
+					RawQuery string `json:"rawQuery"`
+					At       string `json:"at"`
+					Send     string `json:"send"`
+					Injected string `json:"injected"`
+				}
+				if err := json.Unmarshal([]byte(c.Text), &got); err != nil {
+					t.Fatalf("unmarshal %q: %v", c.Text, err)
+				}
+				if got.RawQuery != tc.wantRawQuery || got.At != tc.wantAt || got.Send != tc.wantSend || got.Injected != "" {
+					t.Errorf("dev view received %+v, want rawQuery=%q at=%q send=%q injected=\"\"", got, tc.wantRawQuery, tc.wantAt, tc.wantSend)
+				}
+			})
+		}
+
+		// Malformed percent-escape fails cleanly without touching the Unix socket.
+		beforeInvalid := hits.Load()
+		_, err = session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://page?send=%ZZ"})
+		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInvalidParams {
+			t.Errorf("malformed query error = %T %v, want jsonrpc CodeInvalidParams", err, err)
+		}
+		if hits.Load() != beforeInvalid {
+			t.Errorf("malformed query reached dev socket")
+		}
+
+		// Batch JSON-RPC request and 2026-07-28 request with >64 KiB _meta and no Mcp-Method header both work.
+		srv := httptest.NewServer(app.Handler(false))
+		t.Cleanup(srv.Close)
+		batch := `[{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}},` +
+			`{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"ui://page?at=7"}}]`
+		resp, body := postMCP(t, srv.URL+"/mcp", "", batch)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("batch status = %d, body = %s", resp.StatusCode, body)
+		}
+		for _, want := range []string{`"uri":"ui://page?at=7"`, `"mimeType":"application/json"`, `"cacheScope":"private"`, `"ttlMs":0`} {
+			if !strings.Contains(body, want) {
+				t.Errorf("batch response missing %s: %s", want, body)
+			}
+		}
+
+		bigMeta := strings.Repeat("x", 70*1024)
+		v26Payload := `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"ui://page?at=8","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"pad":"` + bigMeta + `"}}}`
+		v26Req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/mcp", strings.NewReader(v26Payload))
+		v26Req.Header = http.Header{
+			"Content-Type":         {"application/json"},
+			"Accept":               {"application/json, text/event-stream"},
+			"Mcp-Protocol-Version": {"2026-07-28"},
+			"Mcp-Method":           {"resources/read"},
+			"Mcp-Name":             {"ui://page?at=8"},
+		}
+		v26Resp, err := http.DefaultClient.Do(v26Req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawV26, _ := io.ReadAll(v26Resp.Body)
+		v26Resp.Body.Close()
+		v26Body := string(rawV26)
+		if v26Resp.StatusCode != http.StatusOK {
+			t.Fatalf("2026-07-28 status = %d, body = %s", v26Resp.StatusCode, v26Body)
+		}
+		for _, want := range []string{`"uri":"ui://page?at=8"`, `"mimeType":"application/json"`, `"cacheScope":"private"`, `"ttlMs":0`, `"resultType":"complete"`} {
+			if !strings.Contains(v26Body, want) {
+				t.Errorf("2026-07-28 response missing %s: %s", want, v26Body)
+			}
+		}
+
+		// Long-poll cancels cleanly when the caller cancels ctx.
+		pollCtx, cancel := context.WithCancel(t.Context())
+		pollDone := make(chan error, 1)
+		go func() {
+			_, err := session.ReadResource(pollCtx, &mcp.ReadResourceParams{URI: "ui://page?at=wait"})
+			pollDone <- err
+		}()
+		receive(t, pollStarted)
+		cancel()
+		if err := receive(t, pollDone); err == nil {
+			t.Errorf("canceled long-poll succeeded unexpectedly")
+		}
+		receive(t, pollCanceled)
+	})
+
+	t.Run("auth middleware and platform boundary enforcement", func(t *testing.T) {
+		var hits atomic.Int32
+		socket := startPageDevSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", protocol.MIMEApplicationJSON)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		t.Setenv(runtimecontract.PageDevURLEnv, "http://unix")
+		t.Setenv(runtimecontract.PageSocketEnv, socket)
+
+		app := pageApp()
+		app.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "resources/read" && holon.Context(ctx).Principal == nil {
+					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "authentication required"}
+				}
+				return next(ctx, method, req)
+			}
+		})
+
+		anon := connect(t, holontest.New(t, app))
+		if _, err := anon.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://page?at=1"}); err == nil {
+			t.Fatal("unauthenticated ui://page?at=1 succeeded")
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("unauthenticated request reached dev socket %d times", hits.Load())
+		}
+
+		authed := connect(t, holontest.New(t, app, holontest.As("ada")))
+		res, err := authed.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://page?at=1"})
+		if err != nil || len(res.Contents) != 1 || res.Contents[0].Text != `{"ok":true}` {
+			t.Fatalf("authenticated ui://page?at=1 = %+v, %v", res, err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("authenticated request hits = %d, want 1", hits.Load())
+		}
+
+		// Malformed platform Txn-Token is rejected at the HTTP boundary before reaching dev socket.
+		srv := httptest.NewServer(app.Handler(true))
+		t.Cleanup(srv.Close)
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/mcp",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"ui://page?at=1"}}`))
+		req.Header = http.Header{
+			"Content-Type": {"application/json"},
+			"Accept":       {"application/json, text/event-stream"},
+			"Txn-Token":    {"not-a-jwt"},
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("malformed Txn-Token status = %d, want 400", resp.StatusCode)
+		}
+		if hits.Load() != 1 {
+			t.Errorf("malformed Txn-Token reached dev socket")
+		}
+	})
+
+	t.Run("dead socket, non-2xx, and abrupt EOF return sanitized -32603", func(t *testing.T) {
+		logs, prevLogger := new(bytes.Buffer), slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+		t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+		dir, err := os.MkdirTemp("/tmp", "hp-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		deadSocket := filepath.Join(dir, "dead.sock")
+
+		app := pageApp()
+		session := connect(t, holontest.New(t, app))
+
+		t.Setenv(runtimecontract.PageDevURLEnv, "http://unix")
+		t.Setenv(runtimecontract.PageSocketEnv, deadSocket)
+		_, err = session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://page?at=1"})
+		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok ||
+			rpcErr.Code != jsonrpc.CodeInternalError ||
+			rpcErr.Message != "The development page server is unavailable." ||
+			strings.Contains(rpcErr.Message, deadSocket) ||
+			strings.Contains(rpcErr.Message, "EOF") {
+			t.Errorf("dead socket error = %T %v, want sanitized -32603", err, err)
+		}
+
+		// Non-2xx status from dev server.
+		errSocket := startPageDevSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "internal /secret/path details", http.StatusServiceUnavailable)
+		}))
+		t.Setenv(runtimecontract.PageSocketEnv, errSocket)
+		_, err = session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://page?at=1"})
+		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok ||
+			rpcErr.Code != jsonrpc.CodeInternalError ||
+			rpcErr.Message != "The development page server is unavailable." ||
+			strings.Contains(rpcErr.Message, "/secret/path") {
+			t.Errorf("non-2xx error = %T %v, want sanitized -32603", err, err)
+		}
+
+		// Abrupt connection close (EOF) from dev server.
+		eofSocket := startPageDevSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+		}))
+		t.Setenv(runtimecontract.PageSocketEnv, eofSocket)
+		_, err = session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://page?at=1"})
+		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok ||
+			rpcErr.Code != jsonrpc.CodeInternalError ||
+			rpcErr.Message != "The development page server is unavailable." ||
+			strings.Contains(rpcErr.Message, "EOF") {
+			t.Errorf("EOF error = %T %v, want sanitized -32603", err, err)
+		}
+	})
+
+	t.Run("inactive when env unset or app has no page", func(t *testing.T) {
+		var hits atomic.Int32
+		socket := startPageDevSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+
+		app := pageApp()
+		session := connect(t, holontest.New(t, app))
+
+		// Unset HOLON_PAGE_DEV_URL even with HOLON_PAGE_SOCKET set.
+		t.Setenv(runtimecontract.PageDevURLEnv, "")
+		t.Setenv(runtimecontract.PageSocketEnv, socket)
+		if _, err := session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://page?at=1"}); err == nil {
+			t.Error("ui://page?at=1 succeeded with unset HOLON_PAGE_DEV_URL")
+		}
+
+		// Unset HOLON_PAGE_SOCKET even with HOLON_PAGE_DEV_URL set.
+		t.Setenv(runtimecontract.PageDevURLEnv, "http://unix")
+		t.Setenv(runtimecontract.PageSocketEnv, "")
+		if _, err := session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://page?at=1"}); err == nil {
+			t.Error("ui://page?at=1 succeeded with unset HOLON_PAGE_SOCKET")
+		}
+
+		// App without Page or PageDir configured even with both env vars set.
+		t.Setenv(runtimecontract.PageDevURLEnv, "http://unix")
+		t.Setenv(runtimecontract.PageSocketEnv, socket)
+		noPage := connect(t, holontest.New(t, orders("")))
+		if _, err := noPage.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://page?at=1"}); err == nil {
+			t.Error("ui://page?at=1 succeeded on app without a page")
+		}
+
+		if hits.Load() != 0 {
+			t.Errorf("inactive cases reached dev socket %d times", hits.Load())
+		}
+	})
 }

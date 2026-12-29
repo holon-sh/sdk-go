@@ -11,9 +11,12 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,6 +29,8 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/holon-sh/protocol"
+	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -202,6 +207,60 @@ func NewApp(cfg AppConfig) *App {
 	return app
 }
 
+func readPageView(ctx context.Context, uri, rawQuery, socket string) (*mcp.ReadResourceResult, error) {
+	vals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "Invalid page query."}
+	}
+	target := (&url.URL{Scheme: "http", Host: "page", Path: "/view", RawQuery: vals.Encode()}).String()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "Invalid page query."}
+	}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		slog.ErrorContext(ctx, pageURI+" dev view failed", "cause", fmt.Sprintf("%.4096v", err))
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "The development page server is unavailable."}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		slog.ErrorContext(ctx, pageURI+" dev view failed", "status", resp.StatusCode)
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "The development page server is unavailable."}
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		slog.ErrorContext(ctx, pageURI+" dev view failed", "cause", fmt.Sprintf("%.4096v", err))
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "The development page server is unavailable."}
+	}
+	return &mcp.ReadResourceResult{
+		Cacheable: mcp.Cacheable{TTLMs: 0, CacheScope: "private"},
+		Contents: []*mcp.ResourceContents{{
+			URI:      uri,
+			MIMEType: protocol.MIMEApplicationJSON,
+			Text:     string(body),
+		}},
+	}, nil
+}
+
 func validateAppConfig(cfg *AppConfig, callerFile string) error {
 	if err := applyServerDefaults(cfg, callerFile); err != nil {
 		return err
@@ -344,6 +403,16 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return nil, &jsonrpc.Error{Code: mcp.CodeMissingRequiredClientCapabilities, Message: "The client does not support MCP tasks", Data: required}
 			}
 			params.client = client
+		}
+		if method == "resources/read" && a.frontend.files != nil {
+			if params, ok := req.GetParams().(*mcp.ReadResourceParams); ok && params != nil {
+				if rawQuery, hasQuery := strings.CutPrefix(params.URI, pageURI+"?"); hasQuery &&
+					os.Getenv(runtimecontract.PageDevURLEnv) != "" {
+					if socket := os.Getenv(runtimecontract.PageSocketEnv); socket != "" {
+						return readPageView(ctx, params.URI, rawQuery, socket)
+					}
+				}
+			}
 		}
 		result, err := next(ctx, method, req)
 		if err != nil {
