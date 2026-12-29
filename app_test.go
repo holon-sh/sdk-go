@@ -157,11 +157,11 @@ func TestAppServe(t *testing.T) {
 			"dist/index.html":         {Data: []byte("<h1>Orders</h1>")},
 			"dist/reports/index.html": {Data: []byte("<h1>Reports</h1>")},
 		},
-		FrontendOptions: []holon.FrontendOption{holon.WithFallback(func(u url.URL) holon.Fallback {
+		FrontendOptions: []holon.FrontendOption{holon.WithFallback(func(u url.URL) (int, string) {
 			if strings.HasPrefix(u.Path, "/reports/") {
-				return holon.ServeFile("/reports/index.html")
+				return http.StatusOK, "/reports/index.html"
 			}
-			return holon.Fallback{}
+			return http.StatusNotFound, ""
 		})},
 	})
 	app.Fn.Read("health", "Health.", health)
