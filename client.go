@@ -293,7 +293,7 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 }
 
 type acting struct {
-	subject string
+	subject Subject
 	actor   string
 	asApp   bool
 }
@@ -308,8 +308,8 @@ type ActAsOption func(*acting)
 // [RFC 8693 §2.1]. Never take it from an input.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
-func ActAs(ctx context.Context, subject string, opts ...ActAsOption) context.Context {
-	a := &acting{subject: strings.TrimSpace(subject)}
+func ActAs(ctx context.Context, subject Subject, opts ...ActAsOption) context.Context {
+	a := &acting{subject: Subject(strings.TrimSpace(string(subject)))}
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -353,7 +353,7 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		if as.subject == "" {
 			return refuse(r, refusal{errors.New("ActAs needs the subject of a person")})
 		}
-		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
+		r.Header.Set(runtimecontract.SubjectHeader, string(as.subject))
 		if as.actor != "" {
 			r.Header.Set(runtimecontract.ActorHeader, as.actor)
 		}

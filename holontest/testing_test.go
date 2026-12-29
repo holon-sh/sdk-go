@@ -531,7 +531,7 @@ func TestErrors(t *testing.T) {
 func removal(app *holon.App) *holon.WriteFn[order, order] {
 	return app.Fn.Write("remove", "Remove.",
 		func(ctx context.Context, in order) (order, error) {
-			return order{ID: in.ID + " for " + holon.Context(ctx).Principal.Subject}, ctx.Err()
+			return order{ID: in.ID + " for " + string(holon.Context(ctx).Principal.Subject)}, ctx.Err()
 		}).
 		Confirm(func(ctx context.Context, _ order) (holon.Question, error) {
 			if holon.Context(ctx).Principal.Subject != "ada" {
@@ -649,7 +649,7 @@ func TestConfirmationIsBound(t *testing.T) {
 	ada := serve()
 	as := func(iss, sub, cid, act string) *holontest.Client {
 		return ada.With(holontest.WithPrincipal(holon.Principal{
-			Issuer: cmp.Or(iss, who.Issuer), Subject: cmp.Or(sub, who.Subject), ClientID: cmp.Or(cid, who.ClientID), Actor: json.RawMessage(act),
+			Issuer: cmp.Or(iss, who.Issuer), Subject: cmp.Or(holon.Subject(sub), who.Subject), ClientID: cmp.Or(cid, who.ClientID), Actor: json.RawMessage(act),
 		}))
 	}
 	const arguments = `{"id":"7","n":9007199254740993}`
