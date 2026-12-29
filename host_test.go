@@ -599,7 +599,8 @@ func TestSharedOutlastsTheApp(t *testing.T) {
 	var away atomic.Bool
 	served := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if away.Load() {
-			fmt.Fprint(w, "<h1>Back soon</h1>")
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "id: 1\ndata:\n\n")
 			return
 		}
 		handler.ServeHTTP(w, r)

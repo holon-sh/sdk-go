@@ -245,11 +245,17 @@ func (p *peer) outgoing(ctx context.Context, session *mcp.ClientSession, params 
 
 func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+		next := next
 		switch method {
 		// https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
 		case "server/discover":
 			if ctx.Value(connectingKey{}) != nil {
 				return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
+			}
+			return look[mcp.DiscoverResult](ctx, p, method, request.GetParams())
+		case "tools/list":
+			next = func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+				return look[mcp.ListToolsResult](ctx, p, method, request.GetParams())
 			}
 		case "tools/call":
 			session := request.GetSession().(*mcp.ClientSession)

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
-	"mime"
 	"net/http"
 	"strings"
 	"sync"
@@ -131,6 +130,21 @@ func (p *peer) request(ctx context.Context, method, name string, params map[stri
 	}
 }
 
+func look[Result any](ctx context.Context, p *peer, method string, asked mcp.Params) (*Result, error) {
+	var params map[string]any
+	raw, err := json.Marshal(asked)
+	if err := cmp.Or(err, json.Unmarshal(raw, &params)); err != nil {
+		return nil, err
+	}
+	params["_meta"] = mcp.Meta(asked.GetMeta())
+	raw, err = p.request(ctx, method, "", params)
+	if err != nil {
+		return nil, err
+	}
+	result := new(Result)
+	return result, json.Unmarshal(raw, result)
+}
+
 // start sends a call that can be answered with a task. It returns the task, or else the result that the call ended
 // with, such as the function's error.
 func (p *peer) start(ctx context.Context, session *mcp.ClientSession, params *mcp.CallToolParams) (*DetailedTask, *mcp.CallToolResult, error) {
@@ -219,18 +233,10 @@ func (t recording) RoundTrip(r *http.Request) (*http.Response, error) {
 		status.Store(0)
 	}
 	response, err := t.next.RoundTrip(r)
-	if err != nil {
-		return nil, err
-	}
-	if kept {
+	if kept && err == nil {
 		status.Store(int32(response.StatusCode))
 	}
-	kind, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if response.StatusCode/100 == 2 && kind != "application/json" && kind != "text/event-stream" {
-		response.Body.Close()
-		return nil, fmt.Errorf("the answer is %q, not MCP", kind)
-	}
-	return response, nil
+	return response, err
 }
 
 // withStatus returns a context for one attempt at a call, after which [final] can tell how it was answered.
