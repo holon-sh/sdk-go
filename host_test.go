@@ -469,6 +469,18 @@ func TestPeerCalls(t *testing.T) {
 	if _, err := readFrom(t.Context(), open(t, "missing")); !errors.Is(err, holon.ErrNotBound) {
 		t.Errorf("unbound dependency: %v", err)
 	}
+	apps := http.NewServeMux()
+	apps.Handle("/not-required/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return peer }, &mcp.StreamableHTTPOptions{Stateless: true}))
+	platform := httptest.NewServer(apps)
+	defer platform.Close()
+	t.Setenv("HOLON_APPS_URL", platform.URL)
+	t.Setenv("NOT_REQUIRED_MCP_TOKEN", "secret")
+	if got, err := readFrom(holon.ActAs(t.Context(), "ada"), open(t, "not-required")); err != nil || got != (credentials{Subject: "ada"}) {
+		t.Errorf("call of an app that is not required: %+v, %v", got, err)
+	}
+	if _, err := readFrom(t.Context(), open(t, "Not an app")); !errors.Is(err, holon.ErrNotBound) {
+		t.Errorf("a name that no app has: %v", err)
+	}
 	session := open(t, "peer", holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
 		return roundTrip(func(r *http.Request) (*http.Response, error) {
 			var closed atomic.Bool

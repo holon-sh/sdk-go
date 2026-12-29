@@ -71,10 +71,10 @@ func (s single) GetSession() mcp.Session { return s.session }
 
 // Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
 // endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
-// "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset, as when Holon starts the app to read
-// its functions, each call returns an error that wraps [ErrNotBound].
-// Holon serves the events of an app, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at the endpoint if that
-// is unset.
+// "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. Holon sets it for an app that server.json requires, and serves
+// every other app that this one may call at /<name>/mcp of HOLON_APPS_URL. If both are unset, as when Holon starts the app
+// to read its functions, each call returns an error that wraps [ErrNotBound].
+// Holon serves the events of an app, so those are asked for at HOLON_APPS_URL, or at the endpoint if that is unset.
 //
 // The session needs no closing. Each call is made for the [Principal] of the request its ctx belongs to, or as this app
 // alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal fails once that
@@ -83,10 +83,17 @@ func (s single) GetSession() mcp.Session { return s.session }
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
 	endpoint, unbound := os.Getenv(variable), error(nil)
+	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
+	platform := endpoint
+	if apps := os.Getenv(appsURLEnv); apps != "" && protocol.ValidAppName(name) {
+		platform = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
+	}
+	if endpoint == "" {
+		endpoint, token = platform, ""
+	}
 	if endpoint == "" {
 		endpoint, unbound = "http://unbound.invalid", fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, variable)
 	}
-	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
 	options := connecting{http: peerTransport{token: token, unbound: unbound}, effects: &effects}
 	for _, opt := range opts {
 		opt(&options)
@@ -114,16 +121,13 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	openCaps.AddExtension(tasksExtension, map[string]any{})
 	openCaps.AddExtension(eventsExtension, map[string]any{})
 	p := &peer{
-		name: name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit, effects: options.effects,
+		name: name, endpoint: endpoint, holon: platform, http: httpClient, elicit: options.elicit, effects: options.effects,
 		client: client,
 		openMeta: map[string]any{
 			mcp.MetaKeyProtocolVersion:    protocolVersion,
 			mcp.MetaKeyClientInfo:         implementation,
 			mcp.MetaKeyClientCapabilities: &openCaps,
 		},
-	}
-	if apps := os.Getenv(appsURLEnv); apps != "" {
-		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
 	}
 	client.AddSendingMiddleware(p.middleware)
 	session, err := p.connect(ctx)
@@ -141,7 +145,7 @@ type connectingKey struct{}
 
 type peer struct {
 	name     string
-	endpoint string // the app itself
+	endpoint string // the app itself, or Holon's endpoint for an app that this one does not require
 	holon    string // Holon's endpoint for the app, or endpoint itself if the environment names none
 	http     *http.Client
 	elicit   func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
