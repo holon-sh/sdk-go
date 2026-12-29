@@ -629,6 +629,25 @@ func TestCallsOutlastABadListing(t *testing.T) {
 	}
 }
 
+func TestEffectsFollowTheTransport(t *testing.T) {
+	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
+	app, change := orders(""), func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil }
+	var session *mcp.ClientSession
+	reads := app.Fn.Read("reads", "Call the shop from a read.", func(ctx context.Context, _ struct{}) (struct{}, error) {
+		_, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "change"})
+		return struct{}{}, err
+	})
+	client, reading, writing := holontest.New(t, app), orders(""), orders("")
+	reading.Fn.Read("change", "Read the shop.", change)
+	writing.Fn.Write("change", "Change the shop.", change)
+	for _, shop := range []*holon.App{reading, writing} {
+		session = inMemory(t, shop.Handler(true))
+		if _, err := holontest.Call(t.Context(), client, reads, struct{}{}); (err != nil) != (shop == writing) {
+			t.Errorf("call from a read, to a write %t: %v", shop == writing, err)
+		}
+	}
+}
+
 func TestPeerCallEndsWithItsRequest(t *testing.T) {
 	started, ended := make(chan struct{}, 1), make(chan struct{}, 1)
 	peer := orders("")

@@ -48,14 +48,15 @@ var ErrNotBound error = refusal{errors.New("not bound")}
 type ConnectOption func(*connecting)
 
 type connecting struct {
-	http   http.RoundTripper
-	elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	http    http.RoundTripper
+	elicit  func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	effects *sync.Map
 }
 
 // WithTransport wraps the HTTP transport a session's requests go through. The wrapper sees each request before the
 // caller's identity and the dependency's token are added to it.
 func WithTransport(wrap func(http.RoundTripper) http.RoundTripper) ConnectOption {
-	return func(c *connecting) { c.http = wrap(c.http) }
+	return func(c *connecting) { c.http, c.effects = wrap(c.http), new(sync.Map) }
 }
 
 // WithElicitation answers with handler the questions a dependency's tools ask during a call, such as a confirmation.
@@ -90,7 +91,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		endpoint, unbound = "http://unbound.invalid", fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, variable)
 	}
 	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
-	options := connecting{http: peerTransport{token: token, unbound: unbound}}
+	options := connecting{http: peerTransport{token: token, unbound: unbound}, effects: &effects}
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -117,7 +118,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	openCaps.AddExtension(tasksExtension, map[string]any{})
 	openCaps.AddExtension(eventsExtension, map[string]any{})
 	p := &peer{
-		name: name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit,
+		name: name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit, effects: options.effects,
 		openMeta: map[string]any{
 			mcp.MetaKeyProtocolVersion:    protocolVersion,
 			mcp.MetaKeyClientInfo:         implementation,
@@ -147,12 +148,13 @@ type peer struct {
 	http     *http.Client
 	elicit   func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 	openMeta map[string]any
+	effects  *sync.Map // effect by endpoint and tool name
 }
 
-var effects sync.Map // effect by endpoint and tool name
+var effects sync.Map
 
 func (p *peer) effect(tool string) (does effect, listed bool) {
-	known, listed := effects.Load([2]string{p.endpoint, tool})
+	known, listed := p.effects.Load([2]string{p.endpoint, tool})
 	does, _ = known.(effect)
 	return does, listed
 }
@@ -289,7 +291,7 @@ func (p *peer) middleware(mcp.MethodHandler) mcp.MethodHandler {
 			r.TTLMs = 0
 			for _, tool := range r.Tools {
 				if tool != nil {
-					effects.Store([2]string{p.endpoint, tool.Name}, effectOf(tool.Annotations))
+					p.effects.Store([2]string{p.endpoint, tool.Name}, effectOf(tool.Annotations))
 				}
 			}
 		case *mcp.ListPromptsResult:
