@@ -81,12 +81,20 @@ type Binding = protocol.Binding
 // the TCP ports to allow on it, of which there must be at least one.
 type EgressDestination = protocol.EgressDestination
 
-// RequestContext says who made a request. Principal is nil for one that is not signed in, and Caller for one that no app
+// RequestContext says who made a request. Principal fails for one that is not signed in. Caller is nil for one no app
 // made. Caller is also nil when an app whose server.json says reach: person acts for the person, with [ActAs], on an app
 // that it does not require. Then [Principal.Actor] names it.
 type RequestContext struct {
-	Principal *Principal `json:"principal"`
-	Caller    *Caller    `json:"caller"`
+	principal *Principal
+	Caller    *Caller `json:"caller"`
+}
+
+// Principal returns who is signed in, or a [ToolError] asking the caller to sign in first.
+func (c RequestContext) Principal() (*Principal, error) {
+	if c.principal == nil {
+		return nil, &ToolError{Message: "Sign in first."}
+	}
+	return c.principal, nil
 }
 
 type scopeKey struct{}
@@ -114,8 +122,8 @@ func Context(ctx context.Context) RequestContext {
 // asking the caller to sign in first.
 func Owner(ctx context.Context) (string, error) {
 	who := Context(ctx)
-	if who.Principal != nil {
-		return "user:" + who.Principal.Issuer + ":" + string(who.Principal.Subject), nil
+	if who.principal != nil {
+		return "user:" + who.principal.Issuer + ":" + string(who.principal.Subject), nil
 	}
 	if who.Caller != nil {
 		return who.Caller.Identifier()
@@ -176,12 +184,12 @@ func admit(r *http.Request) (*requestScope, bool) {
 		if id.Issuer == "" || id.Subject == "" || actor != nil && actor.Kind() != jsontext.KindBeginObject {
 			return nil, false
 		}
-		scope.identity.Principal = &Principal{
+		scope.identity.principal = &Principal{
 			Issuer: id.Issuer, Subject: id.Subject, ClientID: claims.ClientID, Claims: claims.Context.Claims,
 			Scopes: strings.FieldsFunc(claims.Scope, func(char rune) bool { return char == ' ' }),
 		}
 		if actor != nil {
-			scope.identity.Principal.Actor = *actor
+			scope.identity.principal.Actor = *actor
 		}
 	}
 	return scope, true
