@@ -3,6 +3,7 @@ package holon
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding"
 	"encoding/json"
 	"encoding/json/jsontext"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/holon-sh/sdk-go/internal/file"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	strictschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -72,20 +74,38 @@ func inputSchema[In any](toolName string) (*jsonschema.Schema, func(json.RawMess
 	return schema, validate, err
 }
 
+// outputOptions write nil values as {}, [] or "" rather than null, because output schemas declare maps as objects and
+// non-pointer slices as arrays (or strings for []byte).
+var outputOptions = jsonv2.JoinOptions(json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
+
+// output is how callers get a value that a function returns.
+type output struct {
+	schema any
+	pack   func(context.Context, any) (*mcp.CallToolResult, error)
+}
+
 func outputOf[Out any](toolName string) (output, error) {
 	switch reflect.TypeFor[Out]() {
 	case reflect.TypeFor[struct{}]():
-		return output{kind: "void", schema: json.RawMessage(`{"type":"object","properties":{"result":{"type":"null"}},"required":["result"]}`)}, nil
+		return output{
+			schema: json.RawMessage(`{"type":"object","properties":{"result":{"type":"null"}},"required":["result"]}`),
+			pack: func(context.Context, any) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{Content: []mcp.Content{}, StructuredContent: map[string]any{"result": nil}}, nil
+			},
+		}, nil
 	case reflect.TypeFor[file.File]():
-		return output{kind: "file"}, nil
+		return output{pack: func(ctx context.Context, out any) (*mcp.CallToolResult, error) {
+			return embedFile(ctx, out.(file.File))
+		}}, nil
 	}
-	where, kind := toolName+" output", "object"
+	where := toolName + " output"
 	schema, err := buildSchema[Out](where, true)
 	if err != nil {
 		return output{}, err
 	}
-	if schema.Type != "object" {
-		kind, schema = "value", &jsonschema.Schema{
+	wrap := schema.Type != "object"
+	if wrap {
+		schema = &jsonschema.Schema{
 			Type:                 "object",
 			Properties:           map[string]*jsonschema.Schema{"result": schema},
 			Required:             []string{"result"},
@@ -93,7 +113,26 @@ func outputOf[Out any](toolName string) (output, error) {
 		}
 	}
 	validate, err := compileSchema(schema, where, "holon://"+toolName+"/out.json")
-	return output{kind, schema, validate}, err
+	return output{schema: schema, pack: func(_ context.Context, out any) (*mcp.CallToolResult, error) {
+		encoded, err := jsonv2.Marshal(out, outputOptions)
+		if err != nil {
+			return nil, err
+		}
+		text := string(encoded)
+		if wrap {
+			encoded = []byte(`{"result":` + text + `}`)
+		}
+		if err := validate(encoded); err != nil {
+			return nil, fmt.Errorf("output validation error: %w", err)
+		}
+		if bare, ok := out.(string); ok {
+			text = bare
+		}
+		return &mcp.CallToolResult{
+			Content:           []mcp.Content{&mcp.TextContent{Text: text}},
+			StructuredContent: json.RawMessage(encoded),
+		}, nil
+	}}, err
 }
 
 func buildSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error) {
