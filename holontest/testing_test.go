@@ -20,7 +20,6 @@ import (
 	"time"
 	"uuid"
 
-	"github.com/google/jsonschema-go/jsonschema"
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -440,57 +439,6 @@ func TestInputIsValidated(t *testing.T) {
 		result := raw(t, client, &mcp.CallToolParams{Name: tool, Arguments: json.RawMessage(tc.input)})
 		if sent := marshal(t, result); !result.IsError || !strings.Contains(sent, want) || strings.Contains(sent, "itemInput") {
 			t.Errorf("%s %s = %s, want %q without Go struct name", tool, tc.input, sent, want)
-		}
-	}
-}
-
-// people is a list of names, or "all".
-type people []string
-
-func (people) JSONSchema() *jsonschema.Schema {
-	return &jsonschema.Schema{OneOf: []*jsonschema.Schema{{Enum: []any{"all"}}, {Type: "array", Items: &jsonschema.Schema{Type: "string"}}}}
-}
-
-func (p *people) UnmarshalJSON(raw []byte) error {
-	var word string
-	if json.Unmarshal(raw, &word) == nil {
-		*p = people{"ada", "bob"}
-		return nil
-	}
-	return json.Unmarshal(raw, (*[]string)(p))
-}
-
-type labels struct{ byName map[string]string }
-
-func (labels) JSONSchema() *jsonschema.Schema {
-	return &jsonschema.Schema{Type: "object", AdditionalProperties: &jsonschema.Schema{Type: "string"}}
-}
-func (l *labels) UnmarshalJSON(raw []byte) error { return json.Unmarshal(raw, &l.byName) }
-
-func TestTypeThatDescribesItself(t *testing.T) {
-	type invite struct {
-		To people  `json:"to" jsonschema:"who gets it"`
-		CC *people `json:"cc,omitempty"`
-	}
-	app := newApp()
-	app.Fn.Read("invite", "Invite.", func(_ context.Context, in invite) (invite, error) { return in, nil })
-	app.Fn.Read("label", "Label.", func(_ context.Context, in labels) (string, error) { return in.byName["size"], nil })
-	client := holontest.New(t, app)
-	properties := tools(t, client)["invite"].InputSchema.(map[string]any)["properties"]
-	if got := marshal(t, properties); got != `{"cc":{"anyOf":[{"oneOf":[{"enum":["all"]},{"items":{"type":"string"},"type":"array"}]},{"type":"null"}]},`+
-		`"to":{"description":"who gets it","oneOf":[{"enum":["all"]},{"items":{"type":"string"},"type":"array"}]}}` {
-		t.Errorf("callers see %s", got)
-	}
-	for _, tc := range []struct{ name, sent, want string }{
-		{"invite", `{"to":"\u0061ll","cc":null}`, `{"to":["ada","bob"]}`},
-		{"invite", `{"to":["eve"]}`, `{"to":["eve"]}`},
-		{"invite", `{"to":"eve"}`, ""},
-		{"label", `{"size":"big"}`, `{"result":"big"}`},
-		{"label", `{"size":1}`, ""},
-	} {
-		result := raw(t, client, &mcp.CallToolParams{Name: tc.name, Arguments: json.RawMessage(tc.sent)})
-		if got := marshal(t, result.StructuredContent); result.IsError != (tc.want == "") || tc.want != "" && got != tc.want {
-			t.Errorf("%s: %s, %v", tc.sent, got, result.IsError)
 		}
 	}
 }

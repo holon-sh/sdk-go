@@ -301,30 +301,23 @@ func TestTaskBelongsToItsCaller(t *testing.T) {
 }
 
 func TestTaskThatNobodyCalled(t *testing.T) {
-	app := newReports()
-	started, own := time.Now().Add(-time.Hour), uuid.New()
-	nightly := app.Fn.Read("nightly", "Look at last night's export.", func(ctx context.Context, _ struct{}) (exporting, error) {
+	app, started, own := newReports(), time.Now().Add(-time.Hour), uuid.New()
+	nightly := app.Fn.Read("nightly", "Name last night's export.", func(ctx context.Context, _ struct{}) (exportRef, error) {
 		id, err := holon.TaskIDOf(ctx, started, own)
-		return exporting{ExportID: id, State: holon.TaskState{Status: holon.TaskCompleted}}, err
+		return exportRef{id}, err
 	})
-	get := app.Fn.Read("get_nightly", "Look at a nightly export.", func(_ context.Context, in exportRef) (*exporting, error) {
-		if in.ExportID.UUID() != own {
-			return nil, nil
-		}
-		return &exporting{ExportID: in.ExportID, State: holon.TaskState{Status: holon.TaskCompleted}}, nil
-	})
-	app.Task(nightly, get)
+	named := app.Fn.Read("named", "Get the export an ID names.", func(_ context.Context, in exportRef) (uuid.UUID, error) { return in.ExportID.UUID(), nil })
 	alice := holontest.New(t, app.App, holontest.As("alice"))
 	first, err := holontest.Call(t.Context(), alice, nightly, struct{}{})
 	again, _ := holontest.Call(t.Context(), alice, nightly, struct{}{})
-	if err != nil || first.ExportID == "" || again.ExportID != first.ExportID {
-		t.Fatalf("alice gets the IDs %q and %q, %v", first.ExportID, again.ExportID, err)
+	if err != nil || again != first {
+		t.Fatalf("alice gets %+v and %+v, %v", first, again, err)
 	}
-	if found, err := holontest.Call(t.Context(), alice, get, exportRef{first.ExportID}); err != nil || found.ExportID != first.ExportID {
-		t.Errorf("alice finds %+v, %v", found, err)
+	if id, err := holontest.Call(t.Context(), alice, named, first); err != nil || id != own {
+		t.Errorf("the ID names %v, %v", id, err)
 	}
-	if _, err := holontest.Call(t.Context(), alice.With(holontest.As("bob")), get, exportRef{first.ExportID}); err == nil {
-		t.Error("bob finds it by alice's ID")
+	if id, err := holontest.Call(t.Context(), alice.With(holontest.As("bob")), named, first); err == nil {
+		t.Errorf("bob uses alice's ID for %v", id)
 	}
 }
 
