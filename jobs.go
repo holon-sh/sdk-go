@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -402,6 +403,9 @@ func (j *jobs) answered(o *offered, takes reflect.Type, input *jsonschema.Schema
 		return refuse("is not a struct with one field, the answer")
 	}
 	a := &answer{field: jsonName(takes.Field(0)), yesOrNo: takes.Field(0).Type.Kind() == reflect.Bool}
+	if slices.ContainsFunc([]string{j.id, "question_id", "question"}, func(name string) bool { return strings.EqualFold(name, a.field) }) {
+		return refuse("needs another name than " + a.field)
+	}
 	given := input.Properties[a.field]
 	a.flat = given.Properties != nil
 	if !a.yesOrNo && takes.Field(0).Type.Kind() != reflect.Pointer {

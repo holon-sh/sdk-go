@@ -188,9 +188,7 @@ func TestInvalidFunctions(t *testing.T) {
 		{answering[struct{ Size string }](), "holds neither a bool nor a pointer"},
 		{answering[struct{ Yes, No bool }](), "is not a struct with one field"},
 		{answering[struct{ *sample }](), "is not a struct with one field"},
-		{answering[struct {
-			Question *string `json:"question"`
-		}](), `duplicate "question"`},
+		{answering[struct{ Question *string }](), "needs another name than Question"},
 		{answering[struct{ Sizes *[]string }](), "asks for Sizes, which a form can't"},
 		{answering[struct {
 			Code *string `pattern:"[A-Z]+"`
