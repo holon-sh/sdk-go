@@ -426,10 +426,13 @@ func TestRequestContext(t *testing.T) {
 		const trace = "0af7651916cd43dd8448eb211c80319c"
 		traced := http.Header{"Traceparent": {"00-" + trace + "-b7ad6b7169203331-01"}}
 		toolErr = errors.New("no such table")
-		if _, err := tryTool(t.Context(), platformOrigin+"/mcp", traced, "fail"); err == nil || !strings.Contains(err.Error(), "under "+trace+".") || !strings.Contains(logs.String(), "reference="+trace) {
-			t.Errorf("traced failure = %v, logs = %q", err, logs)
+		for _, good := range []string{traced.Get("Traceparent"), "01-" + trace + "-b7ad6b7169203331-01", "01-" + trace + "-b7ad6b7169203331-01-extra"} {
+			logs.Reset()
+			if _, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {good}}, "fail"); err == nil || !strings.Contains(err.Error(), "under "+trace+".") || !strings.Contains(logs.String(), "reference="+trace) {
+				t.Errorf("trace %q: err=%v logs=%q", good, err, logs)
+			}
 		}
-		for _, bad := range []string{"", "00-00000000000000000000000000000000-b7ad6b7169203331-01", "00-" + trace + "-0000000000000000-01", "ff-" + trace + "-b7ad6b7169203331-01", "00-" + strings.ToUpper(trace) + "-b7ad6b7169203331-01", "00-invalid"} {
+		for _, bad := range []string{"", "00-00000000000000000000000000000000-b7ad6b7169203331-01", "00-" + trace + "-0000000000000000-01", "ff-" + trace + "-b7ad6b7169203331-01", "00-" + trace + "-b7ad6b7169203331-01-extra", "01-" + trace + "-b7ad6b7169203331-01extra", "00-" + strings.ToUpper(trace) + "-b7ad6b7169203331-01", "00-invalid"} {
 			logs.Reset()
 			_, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {bad}}, "fail")
 			_, after, ok := strings.Cut(fmt.Sprint(err), "under ")

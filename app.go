@@ -434,7 +434,8 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 }
 
 // traceparentRe matches a W3C Trace Context traceparent header (https://www.w3.org/TR/trace-context/#traceparent-header-field-values).
-var traceparentRe = regexp.MustCompile(`^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$`)
+// Versions after 00 may add fields at the end.
+var traceparentRe = regexp.MustCompile(`^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}(-.*)?$`)
 
 func traceID(ctx context.Context) string {
 	scope, _ := ctx.Value(scopeKey{}).(*requestScope)
@@ -442,7 +443,7 @@ func traceID(ctx context.Context) string {
 		return ""
 	}
 	m := traceparentRe.FindStringSubmatch(strings.TrimSpace(scope.trace.Get("Traceparent")))
-	if m == nil || m[1] == "ff" || strings.Trim(m[2], "0") == "" || strings.Trim(m[3], "0") == "" {
+	if m == nil || m[1] == "ff" || m[1] == "00" && m[4] != "" || strings.Trim(m[2], "0") == "" || strings.Trim(m[3], "0") == "" {
 		return ""
 	}
 	return m[2]
