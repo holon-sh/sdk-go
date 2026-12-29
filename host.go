@@ -208,7 +208,7 @@ type FrontendOption func(*frontendConfig)
 
 type frontendConfig struct {
 	files    fs.FS
-	fallback func(url.URL) Fallback
+	fallback func(url.URL) (status int, target string)
 }
 
 type directory string
@@ -242,34 +242,18 @@ func openWebRoot(files fs.FS) (fs.FS, func()) {
 	return files, func() {}
 }
 
-// Fallback is how a frontend answers a GET or HEAD request that matches no file on disk. The zero value answers 404.
-type Fallback struct {
-	target   string // A file or location. Empty answers 404.
-	redirect int    // The status to redirect with, or 0 to serve target as a file.
-}
-
-// ServeFile answers a missing request with path inside the frontend directory.
-func ServeFile(path string) Fallback { return Fallback{target: path} }
-
-// Redirect answers a missing request with a 302 redirect to location.
-func Redirect(location string) Fallback { return Fallback{location, http.StatusFound} }
-
-// PermanentRedirect answers a missing request with a 301 redirect to location.
-func PermanentRedirect(location string) Fallback {
-	return Fallback{location, http.StatusMovedPermanently}
-}
-
-func (f Fallback) open(root fs.FS, urlPath string) (pageFile, bool) {
-	if f.target == "" || f.redirect != 0 {
+func substitute(root fs.FS, urlPath string, status int, target string) (pageFile, bool) {
+	if target == "" || status != http.StatusOK {
 		return pageFile{}, false
 	}
-	file, found := page(root, f.target)
+	file, found := page(root, target)
 	file.index = file.index || strings.HasSuffix(urlPath, "/")
 	return file, found
 }
 
-// WithFallback resolves GET and HEAD requests that match no file in the frontend directory.
-func WithFallback(resolve func(url.URL) Fallback) FrontendOption {
+// WithFallback answers GET and HEAD requests that match no file. Status 200 serves the file target, a 3xx status
+// redirects to target, and any other answers 404.
+func WithFallback(resolve func(url.URL) (status int, target string)) FrontendOption {
 	return func(c *frontendConfig) { c.fallback = resolve }
 }
 
@@ -406,7 +390,7 @@ func markdownTwin(root fs.FS, file pageFile) (pageFile, bool) {
 //
 // [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
 // [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
-func frontend(w http.ResponseWriter, r *http.Request, root fs.FS, fallback func(url.URL) Fallback) {
+func frontend(w http.ResponseWriter, r *http.Request, root fs.FS, fallback func(url.URL) (int, string)) {
 	escaped := r.URL.EscapedPath()
 	file, found := page(root, r.URL.Path)
 	switch {
@@ -414,12 +398,12 @@ func frontend(w http.ResponseWriter, r *http.Request, root fs.FS, fallback func(
 	case strings.HasSuffix(escaped, ".md"):
 		file, found = twinned(root, r.URL, fallback)
 	case fallback != nil && !hiddenPath(r.URL.Path):
-		fb := fallback(*r.URL)
-		if fb.target != "" && fb.redirect != 0 {
-			http.Redirect(w, r, fb.target, fb.redirect)
+		status, target := fallback(*r.URL)
+		if target != "" && status/100 == 3 {
+			http.Redirect(w, r, target, status)
 			return
 		}
-		file, found = fb.open(root, r.URL.Path)
+		file, found = substitute(root, r.URL.Path, status, target)
 	}
 	if !found {
 		missing(w, r, root)
@@ -496,7 +480,7 @@ func hypertext(contentType string) bool {
 	return strings.TrimSpace(mediaType) == "text/html"
 }
 
-func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (pageFile, bool) {
+func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) (int, string)) (pageFile, bool) {
 	if hiddenPath(reqURL.Path) {
 		return pageFile{}, false
 	}
@@ -509,7 +493,8 @@ func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (page
 	if !found && fallback != nil {
 		candidate := *reqURL
 		candidate.Path = base
-		source, found = fallback(candidate).open(root, base)
+		status, target := fallback(candidate)
+		source, found = substitute(root, base, status, target)
 	}
 	if !found {
 		return pageFile{}, false

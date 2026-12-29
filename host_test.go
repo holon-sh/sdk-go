@@ -738,25 +738,29 @@ func TestFrontendFallback(t *testing.T) {
 		"web/.private":                    "Hidden",
 		"secret":                          "Outside",
 	})
-	routes := map[string]holon.Fallback{
-		"/reports/printful/":    holon.ServeFile("/reports/index.html"),
-		"/reports/acme.com/":    holon.ServeFile("/reports/index.html"),
-		"/reports/handwritten/": holon.ServeFile("/handwritten/"),
-		"/guide/":               holon.ServeFile("/handwritten/index.html"),
-		"/nowhere":              holon.Redirect(""),
-		"/reports/acme.com":     holon.PermanentRedirect("/reports/acme.com/"),
-		"/escape":               holon.ServeFile("../secret"),
-		"/hidden-target":        holon.ServeFile("/.private"),
-		"/missing-target":       holon.ServeFile("/reports/missing.html"),
+	type answer struct {
+		status int
+		target string
 	}
-	origin := serveFrontend(t, "web", holon.WithFallback(func(u url.URL) holon.Fallback {
+	routes := map[string]answer{
+		"/reports/printful/":    {http.StatusOK, "/reports/index.html"},
+		"/reports/acme.com/":    {http.StatusOK, "/reports/index.html"},
+		"/reports/handwritten/": {http.StatusOK, "/handwritten/"},
+		"/guide/":               {http.StatusOK, "/handwritten/index.html"},
+		"/nowhere":              {http.StatusFound, ""},
+		"/reports/acme.com":     {http.StatusMovedPermanently, "/reports/acme.com/"},
+		"/escape":               {http.StatusOK, "../secret"},
+		"/hidden-target":        {http.StatusOK, "/.private"},
+		"/missing-target":       {http.StatusOK, "/reports/missing.html"},
+	}
+	origin := serveFrontend(t, "web", holon.WithFallback(func(u url.URL) (int, string) {
 		if strings.Contains(u.Path, "/.") {
 			t.Errorf("fallback resolver was called for hidden path %q", u.Path)
 		}
 		if u.Path == "/old" {
-			return holon.Redirect("/reports/?domain=" + u.Query().Get("domain"))
+			return http.StatusFound, "/reports/?domain=" + u.Query().Get("domain")
 		}
-		return routes[u.Path]
+		return routes[u.Path].status, routes[u.Path].target
 	}))
 
 	const html, md = "text/html; charset=utf-8", "text/markdown; charset=utf-8"
