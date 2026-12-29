@@ -66,6 +66,11 @@ func (p *peer) open(ctx context.Context, endpoint, method, name string, params m
 	maps.Copy(meta, p.openMeta)
 	params = maps.Clone(params)
 	params["_meta"] = meta
+	// "If the InputRequiredResult does not contain a requestState field, the client MUST NOT include one in the retry."
+	// https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr
+	if params["requestState"] == "" {
+		delete(params, "requestState")
+	}
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return nil, err
