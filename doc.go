@@ -66,7 +66,6 @@
 //	if err != nil {
 //		return err
 //	}
-//	defer session.Close()
 //	client := shop.Client{Caller: session}
 //
 //	// Call a function, or run a task to its end.
