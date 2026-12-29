@@ -153,6 +153,15 @@ func buildSchema[T any](where string, isOutput bool) (*jsonschema.Schema, error)
 func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutput bool) error {
 	pointer := rt.Kind() == reflect.Pointer
 	rt = deref(rt)
+	if own, ok := reflect.New(rt).Interface().(interface{ JSONSchema() *jsonschema.Schema }); ok {
+		described := own.JSONSchema().CloneSchemas()
+		if pointer {
+			described = &jsonschema.Schema{AnyOf: []*jsonschema.Schema{described, {Type: "null"}}}
+		}
+		described.Description = cmp.Or(schema.Description, described.Description)
+		*schema = *described
+		return nil
+	}
 	switch {
 	case defaultForOptions.TypeSchemas[rt] != nil:
 		if slices.Equal(schema.Types, []string{"null"}) {
@@ -175,7 +184,7 @@ func enrichType(rt reflect.Type, schema *jsonschema.Schema, where string, isOutp
 		schema.Description = description
 		return nil
 	case reflect.PointerTo(rt).Implements(reflect.TypeFor[json.Marshaler]()), rt == reflect.TypeFor[json.Number]():
-		return fmt.Errorf("holon: %s: %v writes its own JSON, which its schema can't describe; use a plain type or json.RawMessage", where, rt)
+		return fmt.Errorf("holon: %s: %v writes its own JSON, which its schema can't describe; give it a JSONSchema method, or use a plain type or json.RawMessage", where, rt)
 	}
 	switch rt.Kind() {
 	case reflect.Int, reflect.Int64:

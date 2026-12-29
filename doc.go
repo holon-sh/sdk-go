@@ -23,6 +23,9 @@
 //		Size  string `json:"size" enum:"small,large"`
 //	}
 //
+// A type whose values Go's types can't describe, such as one that is either text or a list, has a method JSONSchema()
+// [*jsonschema.Schema], and an UnmarshalJSON method that reads them.
+//
 // If the type has a Validate() error method, it runs after those checks and before the function, and callers see its
 // error. Of the errors that the function itself returns, they see only a [ToolError]. Any other is written to the app's
 // logs, and callers get an ID to find it by.

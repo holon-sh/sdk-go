@@ -16,24 +16,37 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// TaskID is the ID of a task, from [NewTaskID]. Nobody can guess it, and it is of use only to the caller that it was made
-// for: a declared function that takes one refuses it from anyone else.
+// TaskID is the ID of a task, from [NewTaskID] or [TaskIDOf]. Nobody can guess it, and it is of use only to the caller
+// that it was made for: a declared function that takes one refuses it from anyone else.
 type TaskID string
 
 // NewTaskID makes the ID of a new task for the caller.
-func NewTaskID(ctx context.Context) (TaskID, error) {
+func NewTaskID(ctx context.Context) (TaskID, error) { return TaskIDOf(ctx, time.Now(), uuid.New()) }
+
+// TaskIDOf returns the ID, for the caller, of a job that the app keeps under a random UUID, such as one that a schedule
+// started. It is the same each time, so the app need not keep it: [TaskID.UUID] finds the job. Call it only for a job that
+// the caller may see.
+func TaskIDOf(ctx context.Context, started time.Time, id uuid.UUID) (TaskID, error) {
 	owner, err := Owner(ctx)
 	if err != nil {
 		return "", err
 	}
-	made := fmt.Sprintf("%d:%s", time.Now().UnixMilli(), rand.Text())
+	made := fmt.Sprintf("%d:%s", started.UnixMilli(), id)
 	return TaskID(made + ownerMark(made, owner)), nil
+}
+
+// UUID returns the UUID that [TaskIDOf] was given.
+func (id TaskID) UUID() uuid.UUID {
+	_, made, _ := strings.Cut(string(id), ":")
+	parsed, _ := uuid.Parse(made[:max(0, len(made)-16)])
+	return parsed
 }
 
 func ownerMark(made, owner string) string {

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"uuid"
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
@@ -296,6 +297,34 @@ func TestTaskBelongsToItsCaller(t *testing.T) {
 	}
 	if job, err := holontest.Call(t.Context(), alice, app.get, exportRef{id}); err != nil || job.State.Status != holon.TaskWorking {
 		t.Errorf("alice's job: %+v, %v", job, err)
+	}
+}
+
+func TestTaskThatNobodyCalled(t *testing.T) {
+	app := newReports()
+	started, own := time.Now().Add(-time.Hour), uuid.New()
+	nightly := app.Fn.Read("nightly", "Look at last night's export.", func(ctx context.Context, _ struct{}) (exporting, error) {
+		id, err := holon.TaskIDOf(ctx, started, own)
+		return exporting{ExportID: id, State: holon.TaskState{Status: holon.TaskCompleted}}, err
+	})
+	get := app.Fn.Read("get_nightly", "Look at a nightly export.", func(_ context.Context, in exportRef) (*exporting, error) {
+		if in.ExportID.UUID() != own {
+			return nil, nil
+		}
+		return &exporting{ExportID: in.ExportID, State: holon.TaskState{Status: holon.TaskCompleted}}, nil
+	})
+	app.Task(nightly, get)
+	alice := holontest.New(t, app.App, holontest.As("alice"))
+	first, err := holontest.Call(t.Context(), alice, nightly, struct{}{})
+	again, _ := holontest.Call(t.Context(), alice, nightly, struct{}{})
+	if err != nil || first.ExportID == "" || again.ExportID != first.ExportID {
+		t.Fatalf("alice gets the IDs %q and %q, %v", first.ExportID, again.ExportID, err)
+	}
+	if found, err := holontest.Call(t.Context(), alice, get, exportRef{first.ExportID}); err != nil || found.ExportID != first.ExportID {
+		t.Errorf("alice finds %+v, %v", found, err)
+	}
+	if _, err := holontest.Call(t.Context(), alice.With(holontest.As("bob")), get, exportRef{first.ExportID}); err == nil {
+		t.Error("bob finds it by alice's ID")
 	}
 }
 

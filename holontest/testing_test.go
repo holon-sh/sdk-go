@@ -20,6 +20,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -439,6 +440,46 @@ func TestInputIsValidated(t *testing.T) {
 		result := raw(t, client, &mcp.CallToolParams{Name: tool, Arguments: json.RawMessage(tc.input)})
 		if sent := marshal(t, result); !result.IsError || !strings.Contains(sent, want) || strings.Contains(sent, "itemInput") {
 			t.Errorf("%s %s = %s, want %q without Go struct name", tool, tc.input, sent, want)
+		}
+	}
+}
+
+// people is a list of names, or "all".
+type people []string
+
+func (people) JSONSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{OneOf: []*jsonschema.Schema{{Enum: []any{"all"}}, {Type: "array", Items: &jsonschema.Schema{Type: "string"}}}}
+}
+
+func (p *people) UnmarshalJSON(raw []byte) error {
+	if string(raw) == `"all"` {
+		*p = people{"ada", "bob"}
+		return nil
+	}
+	return json.Unmarshal(raw, (*[]string)(p))
+}
+
+func TestTypeThatDescribesItself(t *testing.T) {
+	type invite struct {
+		To people  `json:"to" jsonschema:"who gets it"`
+		CC *people `json:"cc,omitempty"`
+	}
+	app := newApp()
+	app.Fn.Read("invite", "Invite.", func(_ context.Context, in invite) (invite, error) { return in, nil })
+	client := holontest.New(t, app)
+	properties := tools(t, client)["invite"].InputSchema.(map[string]any)["properties"]
+	if got := marshal(t, properties); got != `{"cc":{"anyOf":[{"oneOf":[{"enum":["all"]},{"items":{"type":"string"},"type":"array"}]},{"type":"null"}]},`+
+		`"to":{"description":"who gets it","oneOf":[{"enum":["all"]},{"items":{"type":"string"},"type":"array"}]}}` {
+		t.Errorf("callers see %s", got)
+	}
+	for sent, want := range map[string]string{
+		`{"to":"all","cc":null}`: `{"to":["ada","bob"]}`,
+		`{"to":["eve"]}`:         `{"to":["eve"]}`,
+		`{"to":"eve"}`:           "",
+	} {
+		result := raw(t, client, &mcp.CallToolParams{Name: "invite", Arguments: json.RawMessage(sent)})
+		if got := marshal(t, result.StructuredContent); result.IsError != (want == "") || want != "" && got != want {
+			t.Errorf("%s: %s, %v", sent, got, result.IsError)
 		}
 	}
 }
