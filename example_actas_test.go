@@ -19,7 +19,6 @@ func ExampleActAs() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer reports.Close()
 
 	for range time.Tick(24 * time.Hour) {
 		subjects, err := subscribers(ctx)
