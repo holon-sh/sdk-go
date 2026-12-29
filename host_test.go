@@ -452,7 +452,7 @@ func TestRequestContext(t *testing.T) {
 		} {
 			logs.Reset()
 			toolErr = tc.err
-			if res, err := tryTool(t.Context(), platformOrigin+"/mcp", tc.hdr, "fail"); err != nil || !res.IsError || !strings.Contains(logs.String(), tc.want) || tc.no != "" && strings.Contains(logs.String(), tc.no) {
+			if res, err := tryTool(t.Context(), platformOrigin+"/mcp", tc.hdr, "fail"); err != nil || !res.IsError || strings.Count(logs.String(), `level=WARN msg="fail refused"`) != 1 || !strings.Contains(logs.String(), tc.want) || tc.no != "" && strings.Contains(logs.String(), tc.no) {
 				t.Errorf("refusal %v: res=%+v err=%v logs=%q", tc.err, res, err, logs)
 			}
 		}
