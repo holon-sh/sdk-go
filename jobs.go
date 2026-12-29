@@ -23,15 +23,13 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// TaskID is the ID of a task, from [NewTaskID] or [TaskIDOf]. Nobody can guess it, and it is of use only to the caller
-// that it was made for: a declared function that takes one refuses it from anyone else.
+// TaskID is the ID of a task. Only the caller that it was made for can use it.
 type TaskID string
 
 // NewTaskID makes the ID of a new task for the caller.
 func NewTaskID(ctx context.Context) (TaskID, error) { return TaskIDOf(ctx, time.Now(), uuid.New()) }
 
-// TaskIDOf is the caller's ID of a job that the app keeps under a random UUID, such as one that a schedule started.
-// [TaskID.UUID] gives the UUID back. Call it only for a job that the caller may see.
+// TaskIDOf makes the caller's ID of a job that the app keeps under a random UUID.
 func TaskIDOf(ctx context.Context, started time.Time, id uuid.UUID) (TaskID, error) {
 	owner, err := Owner(ctx)
 	if err != nil {
@@ -41,7 +39,7 @@ func TaskIDOf(ctx context.Context, started time.Time, id uuid.UUID) (TaskID, err
 	return TaskID(made + ownerMark(made, owner)), nil
 }
 
-// UUID returns the UUID that [TaskIDOf] was given.
+// UUID returns the UUID of the job.
 func (id TaskID) UUID() uuid.UUID {
 	_, rest, _ := strings.Cut(string(id), ":")
 	parsed, _ := uuid.Parse(rest[:max(0, len(rest)-16)])

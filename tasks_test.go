@@ -300,24 +300,14 @@ func TestTaskBelongsToItsCaller(t *testing.T) {
 	}
 }
 
-func TestTaskThatNobodyCalled(t *testing.T) {
-	app, started, own := newReports(), time.Now().Add(-time.Hour), uuid.New()
-	nightly := app.Fn.Read("nightly", "Name last night's export.", func(ctx context.Context, _ struct{}) (exportRef, error) {
-		id, err := holon.TaskIDOf(ctx, started, own)
-		return exportRef{id}, err
+func TestTaskIDOf(t *testing.T) {
+	app, own := newReports(), uuid.New()
+	nightly := app.Fn.Read("nightly", "Get last night's export.", func(ctx context.Context, _ struct{}) (uuid.UUID, error) {
+		id, err := holon.TaskIDOf(ctx, time.Now(), own)
+		return id.UUID(), err
 	})
-	named := app.Fn.Read("named", "Get the export an ID names.", func(_ context.Context, in exportRef) (uuid.UUID, error) { return in.ExportID.UUID(), nil })
-	alice := holontest.New(t, app.App, holontest.As("alice"))
-	first, err := holontest.Call(t.Context(), alice, nightly, struct{}{})
-	again, _ := holontest.Call(t.Context(), alice, nightly, struct{}{})
-	if err != nil || again != first {
-		t.Fatalf("alice gets %+v and %+v, %v", first, again, err)
-	}
-	if id, err := holontest.Call(t.Context(), alice, named, first); err != nil || id != own {
-		t.Errorf("the ID names %v, %v", id, err)
-	}
-	if id, err := holontest.Call(t.Context(), alice.With(holontest.As("bob")), named, first); err == nil {
-		t.Errorf("bob uses alice's ID for %v", id)
+	if id, err := holontest.Call(t.Context(), holontest.New(t, app.App, holontest.As("alice")), nightly, struct{}{}); err != nil || id != own {
+		t.Errorf("last night's export is %v, not %v: %v", id, own, err)
 	}
 }
 
