@@ -1,12 +1,9 @@
 package holon
 
 import (
-	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -65,13 +62,12 @@ func WithElicitation(handler func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 	return func(c *connecting) { c.elicit = handler }
 }
 
-type ended struct{}
+type single struct {
+	mcp.Request
+	session *mcp.ClientSession
+}
 
-func (ended) Connect(context.Context) (mcp.Connection, error) { return ended{}, nil }
-func (ended) Read(context.Context) (jsonrpc.Message, error)   { return nil, io.EOF }
-func (ended) Write(context.Context, jsonrpc.Message) error    { return mcp.ErrConnectionClosed }
-func (ended) Close() error                                    { return nil }
-func (ended) SessionID() string                               { return "" }
+func (s single) GetSession() mcp.Session { return s.session }
 
 // Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
 // endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
@@ -119,6 +115,7 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	openCaps.AddExtension(eventsExtension, map[string]any{})
 	p := &peer{
 		name: name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit, effects: options.effects,
+		client: client,
 		openMeta: map[string]any{
 			mcp.MetaKeyProtocolVersion:    protocolVersion,
 			mcp.MetaKeyClientInfo:         implementation,
@@ -129,10 +126,11 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
 	}
 	client.AddSendingMiddleware(p.middleware)
-	session, err := client.Connect(context.WithValue(ctx, connectingKey{}, true), ended{}, nil)
+	session, err := p.connect(ctx)
 	if err != nil {
 		return nil, err
 	}
+	session.Close()
 	key := weak.Make(session)
 	peers.Store(key, p)
 	runtime.AddCleanup(session, func(k weak.Pointer[mcp.ClientSession]) { peers.Delete(k) }, key)
@@ -147,11 +145,17 @@ type peer struct {
 	holon    string // Holon's endpoint for the app, or endpoint itself if the environment names none
 	http     *http.Client
 	elicit   func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	client   *mcp.Client
 	openMeta map[string]any
 	effects  *sync.Map // effect by endpoint and tool name
 }
 
 var effects sync.Map
+
+func (p *peer) connect(ctx context.Context) (*mcp.ClientSession, error) {
+	transport := &mcp.StreamableClientTransport{Endpoint: p.endpoint, HTTPClient: p.http, MaxRetries: -1, MaxEventSize: -1}
+	return p.client.Connect(context.WithValue(ctx, connectingKey{}, true), transport, nil)
+}
 
 func (p *peer) effect(tool string) (does effect, listed bool) {
 	known, listed := p.effects.Load([2]string{p.endpoint, tool})
@@ -226,20 +230,8 @@ func (p *peer) outgoing(ctx context.Context, session *mcp.ClientSession, params 
 	return &sent, nil
 }
 
-var results = map[string]func() mcp.Result{
-	"completion/complete":      func() mcp.Result { return new(mcp.CompleteResult) },
-	"prompts/get":              func() mcp.Result { return new(mcp.GetPromptResult) },
-	"prompts/list":             func() mcp.Result { return new(mcp.ListPromptsResult) },
-	"resources/list":           func() mcp.Result { return new(mcp.ListResourcesResult) },
-	"resources/read":           func() mcp.Result { return new(mcp.ReadResourceResult) },
-	"resources/templates/list": func() mcp.Result { return new(mcp.ListResourceTemplatesResult) },
-	"server/discover":          func() mcp.Result { return new(mcp.DiscoverResult) },
-	"tools/list":               func() mcp.Result { return new(mcp.ListToolsResult) },
-}
-
-func (p *peer) middleware(mcp.MethodHandler) mcp.MethodHandler {
+func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-		session := request.GetSession().(*mcp.ClientSession)
 		switch method {
 		// https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning#protocol-version-negotiation
 		case "server/discover":
@@ -247,6 +239,7 @@ func (p *peer) middleware(mcp.MethodHandler) mcp.MethodHandler {
 				return &mcp.DiscoverResult{SupportedVersions: []string{protocolVersion}}, nil
 			}
 		case "tools/call":
+			session := request.GetSession().(*mcp.ClientSession)
 			params, ok := request.GetParams().(*mcp.CallToolParams)
 			if !ok { // from [mcp.CallCustomMethod]
 				return nil, fmt.Errorf("holon: cannot check a tools/call with %T", request.GetParams())
@@ -267,23 +260,16 @@ func (p *peer) middleware(mcp.MethodHandler) mcp.MethodHandler {
 				return new(mcp.CallToolResult), nil
 			}
 			return p.finished(ctx, session, params.Name, task.TaskID)
+		case "subscriptions/listen":
+			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}
-		answer, ok := results[method]
-		if !ok {
-			return nil, fmt.Errorf("holon: %s is not supported", method)
-		}
-		var sent map[string]any
-		raw, err := json.Marshal(request.GetParams())
-		if err := cmp.Or(err, json.Unmarshal(raw, &sent)); err != nil {
-			return nil, err
-		}
-		sent["_meta"] = mcp.Meta(request.GetParams().GetMeta())
-		raw, err = p.ask(ctx, session, method, sent)
+		session, err := p.connect(ctx)
 		if err != nil {
 			return nil, err
 		}
-		result := answer()
-		if err := json.Unmarshal(raw, result); err != nil {
+		defer session.Close()
+		result, err := next(ctx, method, single{request, session})
+		if err != nil {
 			return nil, err
 		}
 		switch r := result.(type) {

@@ -44,14 +44,12 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-// open opens a session with a dependency until the test ends.
 func open(t *testing.T, name string, opts ...holon.ConnectOption) *mcp.ClientSession {
 	t.Helper()
 	session, err := holon.Connect(t.Context(), name, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { session.Close() })
 	return session
 }
 
@@ -604,19 +602,14 @@ func TestSessionsNeedNoClosing(t *testing.T) {
 }
 
 func TestCallsOutlastABadListing(t *testing.T) {
-	handler := newShop().Handler(true)
 	var bad atomic.Bool
-	served := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	session, app := caller(t, newShop().App, func(w http.ResponseWriter, _ *http.Request, _ message) bool {
 		if bad.Load() {
 			w.Header().Set("Content-Type", "text/event-stream")
 			fmt.Fprint(w, "id: 1\ndata:\n\n")
-			return
 		}
-		handler.ServeHTTP(w, r)
-	}))
-	defer served.Close()
-	t.Setenv("SHOP_MCP_URL", served.URL+"/mcp")
-	session, app := open(t, "shop"), orders("")
+		return bad.Load()
+	}), orders("")
 	list := app.Fn.Read("list", "List the shop's orders.", func(ctx context.Context, _ struct{}) (struct{ Result []row }, error) {
 		return call[struct{}, struct{ Result []row }]("list")(ctx, session, struct{}{})
 	})
@@ -631,15 +624,15 @@ func TestCallsOutlastABadListing(t *testing.T) {
 
 func TestEffectsFollowTheTransport(t *testing.T) {
 	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
-	app, change := orders(""), func(context.Context, struct{}) (struct{}, error) { return struct{}{}, nil }
+	app := orders("")
 	var session *mcp.ClientSession
 	reads := app.Fn.Read("reads", "Call the shop from a read.", func(ctx context.Context, _ struct{}) (struct{}, error) {
 		_, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "change"})
 		return struct{}{}, err
 	})
 	client, reading, writing := holontest.New(t, app), orders(""), orders("")
-	reading.Fn.Read("change", "Read the shop.", change)
-	writing.Fn.Write("change", "Change the shop.", change)
+	reading.Fn.Read("change", "Read the shop.", health)
+	writing.Fn.Write("change", "Change the shop.", health)
 	for _, shop := range []*holon.App{reading, writing} {
 		session = inMemory(t, shop.Handler(true))
 		if _, err := holontest.Call(t.Context(), client, reads, struct{}{}); (err != nil) != (shop == writing) {
