@@ -10,7 +10,6 @@ import (
 	"log"
 	"log/slog"
 	"maps"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -210,6 +209,60 @@ func TestCallsCarryIdentity(t *testing.T) {
 	}
 	if text, err := holontest.Call(t.Context(), ada.With(holontest.FromCaller("", "web")), whoami, struct{}{}); err == nil {
 		t.Errorf("an app without a session called as %s", text)
+	}
+
+	// Client.URL shares the app with direct calls above and serves peer requests over loopback.
+	type seen struct {
+		Principal *holon.Principal `json:"principal"`
+		Caller    *holon.Caller    `json:"caller"`
+	}
+	app.Fn.Read("peer_who", "Report peer caller.", func(ctx context.Context, _ struct{}) (string, error) {
+		p, _ := holon.Context(ctx).Principal()
+		raw, err := json.Marshal(seen{Principal: p, Caller: holon.Context(ctx).Caller})
+		return string(raw), err
+	})
+	caller := &holon.Caller{App: "web", Session: "s1"}
+	peer := ada.With(holontest.WithPrincipal(holon.Principal{}))
+	if first, second := peer.URL(), peer.URL(); first != second || !strings.HasSuffix(first, "/mcp") {
+		t.Fatalf("peer.URL() = %q then %q", first, second)
+	}
+	configured := peer.With(holontest.FromCaller("", ""), holontest.WithPrincipal(holon.Principal{Issuer: "https://auth.example", Subject: "default", ClientID: "cli"}))
+	var dep *mcp.ClientSession
+	var wrap func(context.Context) context.Context
+	front := newApp()
+	callPeer := front.Fn.Read("call", "Call peer.", func(ctx context.Context, _ struct{}) (string, error) {
+		res, err := dep.CallTool(wrap(ctx), &mcp.CallToolParams{Name: "peer_who", Arguments: map[string]any{}})
+		if err != nil {
+			return "", err
+		}
+		return res.Content[0].(*mcp.TextContent).Text, nil
+	})
+	frontClient := holontest.New(t, front, holontest.WithPrincipal(principal))
+	for name, tc := range map[string]struct {
+		url  string
+		wrap func(context.Context) context.Context
+		want seen
+	}{
+		"inherited": {peer.URL(), func(ctx context.Context) context.Context { return ctx }, seen{Principal: &principal, Caller: caller}},
+		"actAs default": {peer.URL(), func(ctx context.Context) context.Context {
+			return holon.ActAs(ctx, "bob", holon.WithActor("scheduler"))
+		}, seen{Principal: &holon.Principal{Issuer: "https://issuer.test", Subject: "bob", ClientID: "holon-testing", Scopes: []string{}, Actor: json.RawMessage(`{"sub":"scheduler"}`)}, Caller: caller}},
+		"asApp":          {peer.URL(), holon.AsApp, seen{Caller: caller}},
+		"actAs custom":   {configured.URL(), func(ctx context.Context) context.Context { return holon.ActAs(ctx, "bob") }, seen{Principal: &holon.Principal{Issuer: "https://auth.example", Subject: "bob", ClientID: "cli", Scopes: []string{}}}},
+		"default on URL": {configured.URL(), holon.AsApp, seen{Principal: &holon.Principal{Issuer: "https://auth.example", Subject: "default", ClientID: "cli", Scopes: []string{}}}},
+	} {
+		t.Setenv("TASKS_MCP_URL", tc.url)
+		var err error
+		if dep, err = holon.Connect(t.Context(), "tasks"); err != nil {
+			t.Fatal(err)
+		}
+		wrap = tc.wrap
+		text, err := holontest.Call(t.Context(), frontClient, callPeer, struct{}{})
+		dep.Close()
+		var got seen
+		if err != nil || json.Unmarshal([]byte(text), &got) != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("peer %s = %s, %v; want %+v", name, text, err, tc.want)
+		}
 	}
 }
 
@@ -724,9 +777,7 @@ func TestCallsToOtherApps(t *testing.T) {
 			return next(ctx, method, request)
 		}
 	})
-	server := httptest.NewServer(peer.Handler(true))
-	defer server.Close()
-	t.Setenv("STOCK_MCP_URL", server.URL+"/mcp")
+	t.Setenv("STOCK_MCP_URL", holontest.New(t, peer).URL())
 	stock, err := holon.Connect(t.Context(), "stock")
 	if err != nil {
 		t.Fatal(err)
