@@ -647,9 +647,9 @@ func TestConfirmationIsBound(t *testing.T) {
 		return holontest.New(t, app, holontest.WithPrincipal(who), holontest.FromCaller("s1", "web"))
 	}
 	ada := serve()
-	as := func(iss, sub, cid, act string) *holontest.Client {
+	as := func(iss string, sub holon.Subject, cid, act string) *holontest.Client {
 		return ada.With(holontest.WithPrincipal(holon.Principal{
-			Issuer: cmp.Or(iss, who.Issuer), Subject: cmp.Or(holon.Subject(sub), who.Subject), ClientID: cmp.Or(cid, who.ClientID), Actor: json.RawMessage(act),
+			Issuer: cmp.Or(iss, who.Issuer), Subject: cmp.Or(sub, who.Subject), ClientID: cmp.Or(cid, who.ClientID), Actor: json.RawMessage(act),
 		}))
 	}
 	const arguments = `{"id":"7","n":9007199254740993}`
