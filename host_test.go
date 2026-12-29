@@ -28,6 +28,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/holon-sh/sdk-go/holontest"
 )
 
 func receive[T any](t *testing.T, ch <-chan T) T {
@@ -590,6 +591,31 @@ func TestPeerCalls(t *testing.T) {
 	}
 	if routed, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "routed", Arguments: map[string]any{"tenant": "acme"}}); err != nil || !reflect.DeepEqual(routed.StructuredContent, map[string]any{"tenant": "acme"}) {
 		t.Errorf("argument sent as a header: %+v, %v", routed, err)
+	}
+}
+
+func TestSharedOutlastsTheApp(t *testing.T) {
+	handler := newShop().Handler(true)
+	var away atomic.Bool
+	served := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if away.Load() {
+			fmt.Fprint(w, "<h1>Back soon</h1>")
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer served.Close()
+	t.Setenv("SHOP_MCP_URL", served.URL+"/mcp")
+	app := orders("")
+	list := app.Fn.Read("list", "List the shop's orders.", func(ctx context.Context, _ struct{}) (struct{ Result []row }, error) {
+		return call[struct{}, struct{ Result []row }]("list")(ctx, holon.Shared("shop"), struct{}{})
+	})
+	client := holontest.New(t, app)
+	for _, down := range []bool{true, false} {
+		away.Store(down)
+		if _, err := holontest.Call(t.Context(), client, list, struct{}{}); (err != nil) != down {
+			t.Errorf("app away %t: %v", down, err)
+		}
 	}
 }
 

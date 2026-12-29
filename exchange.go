@@ -37,6 +37,13 @@ var (
 )
 
 func peerOf(caller ToolCaller) (*peer, *mcp.ClientSession, error) {
+	if dependency, ok := caller.(Shared); ok {
+		session, err := dependency.session()
+		if err != nil {
+			return nil, nil, err
+		}
+		caller = session
+	}
 	if session, ok := caller.(*mcp.ClientSession); ok && session != nil {
 		if p, ok := peers.Load(weak.Make(session)); ok {
 			return p.(*peer), session, nil

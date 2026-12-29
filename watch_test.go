@@ -230,7 +230,7 @@ func TestWatchOutlastsTheApp(t *testing.T) {
 	}))
 	defer served.Close()
 	t.Setenv("SHOP_MCP_URL", served.URL+"/mcp")
-	session := open(t, "shop")
+	session := holon.Shared("shop")
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	answers := watchList(ctx, session)
