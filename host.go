@@ -38,13 +38,16 @@ const (
 	txnTokenHeader  = "Txn-Token" // https://datatracker.ietf.org/doc/html/draft-ietf-oauth-transaction-tokens-11#section-12.1
 )
 
+// Subject is a principal's ID at its issuer.
+type Subject string
+
 // Principal is the signed-in person or service that made a request.
 type Principal struct {
 	// Issuer is the identity provider that vouches for the principal. Neither it nor Subject is empty in a request's
 	// Principal.
 	Issuer string `json:"issuer"`
 	// Subject is the principal's ID at Issuer. Another issuer may give the same ID to someone else, so compare both.
-	Subject string `json:"subject"`
+	Subject Subject `json:"subject"`
 	// ClientID is the OAuth client the principal signed in through.
 	ClientID string `json:"clientId"`
 	// Scopes are the OAuth scopes the request was granted.
@@ -112,7 +115,7 @@ func Context(ctx context.Context) RequestContext {
 func Owner(ctx context.Context) (string, error) {
 	who := Context(ctx)
 	if who.Principal != nil {
-		return "user:" + who.Principal.Issuer + ":" + who.Principal.Subject, nil
+		return "user:" + who.Principal.Issuer + ":" + string(who.Principal.Subject), nil
 	}
 	if who.Caller != nil {
 		return who.Caller.Identifier()
@@ -139,8 +142,8 @@ func admit(r *http.Request) (*requestScope, bool) {
 		Scope     string          `json:"scope"`
 		Actor     *jsontext.Value `json:"act"`
 		SubjectID *struct {
-			Issuer  string `json:"iss"`
-			Subject string `json:"sub"`
+			Issuer  string  `json:"iss"`
+			Subject Subject `json:"sub"`
 		} `json:"sub_id"`
 		Context struct {
 			Claims map[string]json.RawMessage `json:"claims"`
@@ -279,9 +282,8 @@ func WithFrontend(dir string, opts ...FrontendOption) Option {
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
 // the process receives SIGTERM, after which subscriptions end and other requests in flight finish.
 //
-// Those requests have 50 seconds to finish. Then their ctx ends, and they have 3 more to clean up. After SIGTERM, Serve
-// returns nil if they finish in time and [context.DeadlineExceeded] if they do not. When ctx ends, it returns ctx.Err()
-// either way. It returns a failure to listen or serve as it is.
+// Those requests have 50 seconds to finish. Then their ctx ends, and they have 3 more to clean up. Serve returns nil if
+// they finish in time and [context.DeadlineExceeded] if they do not. It returns a failure to listen or serve as it is.
 func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	var o options
 	for _, opt := range opts {
@@ -326,7 +328,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 		_ = app.Close() // ends the ctx of the calls that are left
 		time.Sleep(3 * time.Second)
 	}
-	return cmp.Or(ctx.Err(), err)
+	return err
 }
 
 func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr func() error) http.Handler {

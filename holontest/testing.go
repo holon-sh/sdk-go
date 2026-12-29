@@ -63,7 +63,7 @@ const unsignedJWTHeader = "eyJhbGciOiJub25lIn0" // {"alg":"none"}
 type Option func(*Client)
 
 // As makes calls as subject, or anonymously when it is empty.
-func As(subject string) Option {
+func As(subject holon.Subject) Option {
 	return WithPrincipal(holon.Principal{Subject: subject})
 }
 
@@ -113,7 +113,7 @@ func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r.URL = &url.URL{Scheme: "http", Host: "app.test", Path: "/mcp"}
 	if p := c.principal; p.Subject != "" {
 		claims := map[string]any{
-			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": p.Subject},
+			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": string(p.Subject)},
 			"client_id": cmp.Or(p.ClientID, "holon-testing"),
 			"scope":     strings.Join(p.Scopes, " "),
 		}

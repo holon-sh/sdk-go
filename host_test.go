@@ -549,7 +549,7 @@ func TestPeerCalls(t *testing.T) {
 		}, nil
 	})
 	for _, tc := range []struct{ sub, want string }{{"alice", "alice#1"}, {"bob", "bob#2"}} {
-		if r, err := session.ReadResource(holon.ActAs(t.Context(), tc.sub), &mcp.ReadResourceParams{URI: "secret://item"}); err != nil || r.Contents[0].Text != tc.want {
+		if r, err := session.ReadResource(holon.ActAs(t.Context(), holon.Subject(tc.sub)), &mcp.ReadResourceParams{URI: "secret://item"}); err != nil || r.Contents[0].Text != tc.want {
 			t.Errorf("private read %s: %+v, %v", tc.sub, r, err)
 		}
 	}
@@ -833,7 +833,6 @@ func TestShutdown(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		trigger func(*testing.T, context.CancelFunc)
-		wantErr error
 	}{
 		{
 			name: "SIGTERM",
@@ -847,7 +846,6 @@ func TestShutdown(t *testing.T) {
 		{
 			name:    "context cancel",
 			trigger: func(_ *testing.T, cancel context.CancelFunc) { cancel() },
-			wantErr: context.Canceled,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -875,8 +873,8 @@ func TestShutdown(t *testing.T) {
 			callTool(t, origin+"/mcp", nil, "stop")
 			// Without this, a connection that has carried no request can keep Shutdown waiting until it times out.
 			http.DefaultClient.CloseIdleConnections()
-			if err := receive(t, done); !errors.Is(err, tc.wantErr) {
-				t.Errorf("%s: got %v, want %v", tc.name, err, tc.wantErr)
+			if err := receive(t, done); err != nil {
+				t.Error(err)
 			}
 		})
 	}
