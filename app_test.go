@@ -7,6 +7,7 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
@@ -44,6 +45,7 @@ func TestAppConfig(t *testing.T) {
 		{"100 runes", func(c *holon.AppConfig) { c.Description += "é" }},
 		{"not both", func(c *holon.AppConfig) { c.Page, c.PageDir = fstest.MapFS{}, "web" }},
 		{"at least 1s", func(c *holon.AppConfig) { c.ConfirmWithin = 500 * time.Millisecond }},
+		{"non-negative", func(c *holon.AppConfig) { c.MaxRequestBodyBytes = -1 }},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			cfg := valid()
@@ -319,5 +321,44 @@ func TestServerJSONDefaults(t *testing.T) {
 				t.Error("NewApp accepted invalid server.json")
 			}
 		})
+	}
+}
+
+func TestMaxRequestBodyBytes(t *testing.T) {
+	echo := func(limit int64) *holon.App {
+		app := holon.NewApp(holon.AppConfig{Name: "com.example/orders", Version: "0.1.0", Description: "Orders", MaxRequestBodyBytes: limit})
+		app.Fn.Read("echo", "Echo.", func(_ context.Context, in sample) (int, error) { return len(in.Value), nil })
+		return app
+	}
+	body := func(n int) string {
+		return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"value":"` + strings.Repeat("a", n) + `"}}}`
+	}
+	post := func(h http.Handler, n int) (int, string) {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(body(n)))
+		req.Header = http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+
+	small := echo(512)
+	served, _ := serving(t.Context(), t, small.Serve)
+	for _, tc := range []struct{ n, want int }{{64, http.StatusOK}, {1024, http.StatusRequestEntityTooLarge}} {
+		if resp, _ := postMCP(t, served+"/mcp", "", body(tc.n)); resp.StatusCode != tc.want {
+			t.Errorf("Serve %d = %d, want %d", tc.n, resp.StatusCode, tc.want)
+		}
+		if code, _ := post(small.Handler(false), tc.n); code != tc.want {
+			t.Errorf("Handler %d = %d, want %d", tc.n, code, tc.want)
+		}
+	}
+	if code, out := post(echo(5<<20).Handler(false), 4<<20+1024); code != http.StatusOK || !strings.Contains(out, "4195328") {
+		t.Errorf("above 4 MiB = %d %.200s", code, out)
+	}
+	// Inline file budgets add on top of MaxRequestBodyBytes without reverting to the 4 MiB default.
+	small.Fn.Read("file", "File.", fileReport)
+	for _, tc := range []struct{ n, want int }{{1024, http.StatusOK}, {1_500_000, http.StatusRequestEntityTooLarge}} {
+		if code, _ := post(small.Handler(false), tc.n); code != tc.want {
+			t.Errorf("with inline file budget %d = %d, want %d", tc.n, code, tc.want)
+		}
 	}
 }
