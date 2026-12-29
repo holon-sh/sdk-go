@@ -396,7 +396,7 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 			answer.Result, err = gives.output.pack(ctx, made)
 		case TaskFailed: // MCP keeps its own failed for a protocol error.
 			answer.Status = TaskCompleted
-			answer.Result, err = failure(ctx, "", &ToolError{Message: held.state.Message})
+			answer.Result = &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: held.state.Message}}}
 		}
 		return err
 	})

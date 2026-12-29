@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -23,6 +25,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -412,6 +415,44 @@ func TestRequestContext(t *testing.T) {
 			})
 		}
 		wg.Wait()
+	})
+	t.Run("errors log under trace ID", func(t *testing.T) {
+		var toolErr error
+		hosted.Fn.Read("fail", "Fail.", func(context.Context, struct{}) (string, error) { return "", toolErr })
+		logs, prev, out, flags := new(bytes.Buffer), slog.Default(), log.Writer(), log.Flags()
+		slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+		t.Cleanup(func() { slog.SetDefault(prev); log.SetOutput(out); log.SetFlags(flags) })
+
+		const trace = "0af7651916cd43dd8448eb211c80319c"
+		traced := http.Header{"Traceparent": {"00-" + trace + "-b7ad6b7169203331-01"}}
+		toolErr = errors.New("no such table")
+		if _, err := tryTool(t.Context(), platformOrigin+"/mcp", traced, "fail"); err == nil || !strings.Contains(err.Error(), "under "+trace+".") || !strings.Contains(logs.String(), "reference="+trace) {
+			t.Errorf("traced failure = %v, logs = %q", err, logs)
+		}
+		for _, bad := range []string{"", "00-00000000000000000000000000000000-b7ad6b7169203331-01", "00-" + trace + "-0000000000000000-01", "ff-" + trace + "-b7ad6b7169203331-01", "00-" + strings.ToUpper(trace) + "-b7ad6b7169203331-01", "00-invalid"} {
+			logs.Reset()
+			_, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {bad}}, "fail")
+			_, after, ok := strings.Cut(fmt.Sprint(err), "under ")
+			ref := strings.TrimSuffix(after, ".")
+			if _, parseErr := uuid.Parse(ref); !ok || parseErr != nil || !strings.Contains(logs.String(), "reference="+ref) {
+				t.Errorf("bad trace %q: err=%v logs=%q", bad, err, logs)
+			}
+		}
+		for _, tc := range []struct {
+			err      error
+			hdr      http.Header
+			want, no string
+		}{
+			{&holon.ToolError{Message: "Sign in first."}, traced, "trace_id=" + trace, "cause="},
+			{&holon.ToolError{Message: "Sign in first."}, nil, `message="Sign in first."`, "trace_id="},
+			{&holon.ToolError{Message: "Unavailable.", Cause: errors.New("db down")}, traced, `cause="db down"`, ""},
+		} {
+			logs.Reset()
+			toolErr = tc.err
+			if res, err := tryTool(t.Context(), platformOrigin+"/mcp", tc.hdr, "fail"); err != nil || !res.IsError || !strings.Contains(logs.String(), tc.want) || tc.no != "" && strings.Contains(logs.String(), tc.no) {
+				t.Errorf("refusal %v: res=%+v err=%v logs=%q", tc.err, res, err, logs)
+			}
+		}
 	})
 	t.Run("expired context fails locally", func(t *testing.T) {
 		hosted.Fn.Read("call", "Call another app.", func(ctx context.Context, _ struct{}) (credentials, error) {
