@@ -26,7 +26,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const orderSchema = `{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}`
+const orderSchema = `{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"title":"order","type":"object"}`
 
 type order struct {
 	ID string `json:"id"`
@@ -126,12 +126,16 @@ func look(_ context.Context, in jobRef) (*job, error) {
 }
 
 func TestListedTools(t *testing.T) {
+	type page[T any] struct {
+		Items []T `json:"items"`
+	}
 	ask := func(context.Context, order) (holon.Question, error) { return holon.Ask("Sure?"), nil }
 	app := newApp()
 	visibility := []string{"app"}
 	app.Fn.Read("show", "Show.", show).PageVisibility(visibility...)
 	visibility[0] = "model"
 	app.Fn.Read("ping", "Ping.", ping).Page()
+	app.Fn.Read("page", "Page.", func(context.Context, struct{}) (page[order], error) { return page[order]{}, nil })
 	app.Fn.Write("save", "Save.", save).Idempotent().NonDestructive()
 	app.Fn.Write("touch", "Touch.", holon.Void(touch)).NonDestructive()
 	app.Fn.Write("send", "Send.", save).Confirm(ask).NonDestructive()
@@ -171,12 +175,16 @@ func TestListedTools(t *testing.T) {
 	if schema := marshal(t, listed["show"].OutputSchema); schema != orderSchema {
 		t.Errorf("output schema = %s", schema)
 	}
+	if schema := marshal(t, listed["page"].OutputSchema); schema != `{"additionalProperties":false,"properties":{"items":{"items":`+orderSchema+`,"type":"array"}},"required":["items"],"type":"object"}` {
+		t.Errorf("generic output schema = %s", schema)
+	}
 	if schema := marshal(t, listed["touch"].OutputSchema); schema != `{"properties":{"result":{"type":"null"}},"required":["result"],"type":"object"}` {
 		t.Errorf("output schema of a function that returns nothing = %s", schema)
 	}
 	want := map[string]described{
 		"show":   {"reads, idempotent, output schema", `{"ui":{"resourceUri":"ui://page","visibility":["app"]}}`},
 		"ping":   {"reads, idempotent, output schema", `{"ui":{"resourceUri":"ui://page"}}`},
+		"page":   {"reads, idempotent, output schema", "null"},
 		"save":   {"idempotent, output schema", "null"},
 		"touch":  {"output schema", "null"},
 		"send":   {"output schema", "null"},
@@ -194,28 +202,19 @@ func TestListedTools(t *testing.T) {
 
 func TestCallsCarryIdentity(t *testing.T) {
 	app := newApp()
-	whoami := app.Fn.Read("whoami", "Who is calling?", func(ctx context.Context, _ struct{}) (string, error) {
-		who, err := json.Marshal(holon.Context(ctx))
-		return string(who), err
+	whoami := app.Fn.Read("whoami", "Who is calling?", func(ctx context.Context, _ struct{}) (*holon.Principal, error) {
+		return holon.Context(ctx).Principal()
 	})
 	principal := holon.Principal{
 		Issuer: "https://auth.example", Subject: "ada", ClientID: "cli", Scopes: []string{"read", "write"},
 		Claims: map[string]json.RawMessage{"name": json.RawMessage(`"Ada"`)}, Actor: json.RawMessage(`{"sub":"agent"}`),
 	}
-	caller := &holon.Caller{App: "web", Session: "s1"}
 	ada := holontest.New(t, app, holontest.WithPrincipal(principal), holontest.FromCaller("s1", "web"))
-	for name, tc := range map[string]struct {
-		client *holontest.Client
-		want   holon.RequestContext
-	}{
-		"principal": {ada, holon.RequestContext{Principal: &principal, Caller: caller}},
-		"anonymous": {ada.With(holontest.As("")), holon.RequestContext{Caller: caller}},
-	} {
-		text, err := holontest.Call(t.Context(), tc.client, whoami, struct{}{})
-		var got holon.RequestContext
-		if err := errors.Join(err, json.Unmarshal([]byte(text), &got)); err != nil || !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("%s = %s, %v", name, text, err)
-		}
+	if got, err := holontest.Call(t.Context(), ada, whoami, struct{}{}); err != nil || !reflect.DeepEqual(got, &principal) || got.Claim("name") != "Ada" || got.Claim("email") != "" {
+		t.Errorf("principal = %+v, %v", got, err)
+	}
+	if _, err := holontest.Call(t.Context(), ada.With(holontest.As("")), whoami, struct{}{}); err == nil || err.Error() != "Sign in first." {
+		t.Errorf("anonymous: %v", err)
 	}
 	if text, err := holontest.Call(t.Context(), ada.With(holontest.FromCaller("", "web")), whoami, struct{}{}); err == nil {
 		t.Errorf("an app without a session called as %s", text)
@@ -311,7 +310,7 @@ func TestNilSlicesInResults(t *testing.T) {
 			t.Errorf("structuredContent = %s, want %s", got, tc.want)
 		}
 	}
-	const wantSchema = `{"additionalProperties":false,"properties":{"byKey":{"additionalProperties":{"items":{"type":"string"},"type":"array"},"type":"object"},"items":{"items":{"type":"string"},"type":"array"},"nested":{"items":{"items":{"type":"string"},"type":"array"},"type":"array"},"omit":{"items":{"type":"string"},"type":"array"},"optItems":{"items":{"type":"string"},"type":["null","array"]},"optPhoto":{"type":["null","string"]},"photo":{"type":"string"},"raw":true},"required":["items","optItems","nested","byKey","photo","optPhoto","raw"],"type":"object"}`
+	const wantSchema = `{"additionalProperties":false,"properties":{"byKey":{"additionalProperties":{"items":{"type":"string"},"type":"array"},"type":"object"},"items":{"items":{"type":"string"},"type":"array"},"nested":{"items":{"items":{"type":"string"},"type":"array"},"type":"array"},"omit":{"items":{"type":"string"},"type":"array"},"optItems":{"items":{"type":"string"},"type":["null","array"]},"optPhoto":{"type":["null","string"]},"photo":{"type":"string"},"raw":true},"required":["items","optItems","nested","byKey","photo","optPhoto","raw"],"title":"bundle","type":"object"}`
 	if schema := marshal(t, tools(t, client)["accept"].OutputSchema); schema != wantSchema {
 		t.Errorf("output schema = %s, want %s", schema, wantSchema)
 	}
@@ -345,7 +344,7 @@ func TestNonStructOutputs(t *testing.T) {
 		{"list", wrap(`{"items":` + orderSchema + `,"type":"array"}`), `{"content":[{"type":"text","text":"[{\"id\":\"1\"}]"}],"structuredContent":{"result":[{"id":"1"}]}}`, nil},
 		{"byID", `{"additionalProperties":` + orderSchema + `,"type":"object"}`, `{"content":[{"type":"text","text":"{\"a\":{\"id\":\"1\"}}"}],"structuredContent":{"a":{"id":"1"}}}`, nil},
 		{"count", wrap(`{"maximum":9223372036854776000,"minimum":-9223372036854776000,"type":"integer"}`), `{"content":[{"type":"text","text":"9007199254740993"}],"structuredContent":{"result":9007199254740993}}`, nil},
-		{"maybe", wrap(`{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":["null","object"]}`), `{"content":[{"type":"text","text":"{\"id\":\"7\"}"}],"structuredContent":{"result":{"id":"7"}}}`, order{ID: "7"}},
+		{"maybe", wrap(`{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"title":"order","type":["null","object"]}`), `{"content":[{"type":"text","text":"{\"id\":\"7\"}"}],"structuredContent":{"result":{"id":"7"}}}`, order{ID: "7"}},
 		{"maybe", "", `{"content":[{"type":"text","text":"null"}],"structuredContent":{"result":null}}`, order{}},
 		{"when", wrap(`{"format":"date-time","type":"string"}`), `{"content":[{"type":"text","text":"\"2026-12-24T15:00:00Z\""}],"structuredContent":{"result":"2026-12-24T15:00:00Z"}}`, nil},
 	} {
@@ -531,10 +530,11 @@ func TestErrors(t *testing.T) {
 func removal(app *holon.App) *holon.WriteFn[order, order] {
 	return app.Fn.Write("remove", "Remove.",
 		func(ctx context.Context, in order) (order, error) {
-			return order{ID: in.ID + " for " + string(holon.Context(ctx).Principal.Subject)}, ctx.Err()
+			principal, _ := holon.Context(ctx).Principal()
+			return order{ID: in.ID + " for " + string(principal.Subject)}, ctx.Err()
 		}).
 		Confirm(func(ctx context.Context, _ order) (holon.Question, error) {
-			if holon.Context(ctx).Principal.Subject != "ada" {
+			if principal, _ := holon.Context(ctx).Principal(); principal.Subject != "ada" {
 				return holon.Question{}, &holon.ToolError{Message: "You have no such order."}
 			}
 			return holon.Ask("Remove it?"), nil

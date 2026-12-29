@@ -463,7 +463,7 @@ func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, 
 
 func (a *App) confirmSeal(ctx context.Context, until int64, tool string, question Question, args json.RawMessage) (string, error) {
 	who := Context(ctx)
-	principal, caller := cmp.Or(who.Principal, &Principal{}), cmp.Or(who.Caller, &Caller{})
+	principal, caller := cmp.Or(who.principal, &Principal{}), cmp.Or(who.Caller, &Caller{})
 	bound, err := json.Marshal([]any{
 		until, tool, question.text, question.typing, question.typed, args,
 		principal.Issuer, principal.Subject, principal.ClientID, principal.Actor, caller.App, caller.Session,
