@@ -1,70 +1,89 @@
 package holon_test
 
 import (
+	"cmp"
 	"context"
-	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 
 	holon "github.com/holon-sh/sdk-go"
 )
 
-// exports is opened before the app serves. A worker makes the CSV of each row that has none.
-var exports *sql.DB
+// runs is opened before the app serves.
+var runs *sql.DB
 
-type Export struct {
-	CSV string `json:"csv"`
+type Workflow struct {
+	Name string `json:"name"`
 }
 
-func startExport(ctx context.Context, _ struct{}) (string, error) {
-	owner, err := holon.Owner(ctx)
-	if err != nil {
-		return "", err
-	}
-	id := rand.Text()
-	_, err = exports.ExecContext(ctx, "INSERT INTO exports (id, owner) VALUES ($1, $2)", id, owner)
-	return id, err
+type RunRef struct {
+	RunID holon.TaskID `json:"run_id"`
 }
 
-func exportStatus(ctx context.Context, id string) (*holon.TaskState[Export], error) {
-	owner, err := holon.Owner(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var done int
-	var csv sql.NullString
-	err = exports.QueryRowContext(ctx,
-		"SELECT done, csv FROM exports WHERE id = $1 AND owner = $2", id, owner).Scan(&done, &csv)
+type Run struct {
+	RunID    holon.TaskID    `json:"run_id"`
+	Workflow string          `json:"workflow"`
+	State    holon.TaskState `json:"state"`
+}
+
+type Decision struct {
+	Ship bool `json:"ship"`
+}
+
+func getRun(ctx context.Context, in RunRef) (*Run, error) {
+	run := Run{RunID: in.RunID}
+	var state []byte
+	err := runs.QueryRowContext(ctx, "SELECT workflow, state FROM runs WHERE id = $1", in.RunID).Scan(&run.Workflow, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if !csv.Valid {
-		return &holon.TaskState[Export]{Status: holon.TaskWorking, Message: fmt.Sprintf("%d orders", done)}, nil
-	}
-	return &holon.TaskState[Export]{Status: holon.TaskCompleted, Value: Export{CSV: csv.String}}, nil
+	return &run, cmp.Or(err, json.Unmarshal(state, &run.State))
 }
 
-// stopExport runs only for a task that exportStatus says the caller has.
-func stopExport(ctx context.Context, id string) error {
-	_, err := exports.ExecContext(ctx, "DELETE FROM exports WHERE id = $1", id)
+func runWorkflow(ctx context.Context, in Workflow) (Run, error) {
+	id, err := holon.NewTaskID(ctx)
+	if err != nil {
+		return Run{}, err
+	}
+	run := Run{RunID: id, Workflow: in.Name, State: holon.NewTaskQuestion(ctx, "Ship it?")}
+	state, _ := json.Marshal(run.State)
+	_, err = runs.ExecContext(ctx, "INSERT INTO runs (id, workflow, state) VALUES ($1, $2, $3)", id, in.Name, state)
+	return run, err
+}
+
+// moveRun changes nothing if another call has changed the run since get read it.
+func moveRun(ctx context.Context, run Run, status holon.TaskStatus) error {
+	was, _ := json.Marshal(run.State)
+	now, _ := json.Marshal(holon.TaskState{Status: status})
+	_, err := runs.ExecContext(ctx, "UPDATE runs SET state = $1 WHERE id = $2 AND state = $3", now, run.RunID, was)
 	return err
 }
 
+func answerRun(ctx context.Context, run Run, in Decision) error {
+	if !in.Ship {
+		return moveRun(ctx, run, holon.TaskCancelled)
+	}
+	return moveRun(ctx, run, holon.TaskCompleted)
+}
+
+func cancelRun(ctx context.Context, run Run) error {
+	return moveRun(ctx, run, holon.TaskCancelled)
+}
+
 // The app keeps the work in its own database, so it survives a deploy.
-func ExampleTasks_Write() {
+func ExampleApp_Task() {
 	app := holon.NewApp(holon.AppConfig{
-		Name:        "com.example/shop",
+		Name:        "com.example/workflow",
 		Version:     "0.1.0",
-		Description: "A shop",
+		Description: "Runs workflows",
 	})
-	app.Task.Write("export_orders", "Export the caller's orders as CSV.", startExport, exportStatus).
-		Cancel(stopExport).
-		NonDestructive()
+	get := app.Fn.Read("get_run", "Look at a run.", getRun)
+	run := app.Fn.Write("run_workflow", "Run a workflow once a person approves it.", runWorkflow)
+	app.Task(run, get).
+		Update("answer_run", "Answer a run that waits.", answerRun).
+		Cancel("cancel_run", "Cancel a run.", cancelRun)
 
 	if err := app.Serve(context.Background()); err != nil {
 		log.Fatal(err)

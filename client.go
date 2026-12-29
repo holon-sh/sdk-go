@@ -82,7 +82,7 @@ func (c closeConn) Close() error {
 // The session can be shared across requests. Each call is made for the [Principal] of the request its ctx belongs to,
 // or as this app alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal
 // fails once that request has ended, so work that outlives the request needs one of those. A call from a function
-// declared through [Fn] or [Tasks] to a tool that does more than the function declares returns an error. Resource
+// declared on the app to a tool that does more than the function declares returns an error. Resource
 // subscriptions are not supported. The caller closes the session.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
@@ -263,7 +263,7 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				*started = task
 				return new(mcp.CallToolResult), nil
 			}
-			return p.finished(ctx, task.TaskID)
+			return p.finished(ctx, session, params.Name, task.TaskID)
 		case "subscriptions/listen":
 			return nil, errors.New("holon: resource subscriptions are not supported on shared sessions")
 		}

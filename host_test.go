@@ -1,6 +1,7 @@
 package holon_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -494,15 +495,25 @@ func TestPeerCalls(t *testing.T) {
 			return nil, nil, errors.New("the client cannot be asked")
 		}
 		if req.Params.RequestState == "" {
-			return &mcp.CallToolResult{
-				InputRequests: mcp.InputRequestMap{"size": &mcp.ElicitParams{Message: "Size?"}},
-				RequestState:  "s1",
-			}, nil, nil
+			asks := &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{"size": &mcp.ElicitParams{Message: "Size?"}}}
+			if req.Params.InputResponses != nil {
+				asks.RequestState = "s1"
+			}
+			return asks, nil, nil
 		}
 		return nil, map[string]any{"answered": len(req.Params.InputResponses)}, nil
 	})
 	eliciting := open(t, "peer", holon.WithElicitation(func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"size": "M"}}, nil
+	}), holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
+		return roundTrip(func(r *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil || bytes.Contains(body, []byte(`"requestState":""`)) {
+				t.Errorf("sent a state that the app never gave: %s, %v", body, err)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			return next.RoundTrip(r)
+		})
 	}))
 	if res, err := eliciting.CallTool(t.Context(), &mcp.CallToolParams{Name: "ask", Arguments: map[string]any{}}); err != nil || res.NeedsInput() {
 		t.Errorf("elicitation handler did not complete: %+v, %v", res, err)

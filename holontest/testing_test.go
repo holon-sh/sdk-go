@@ -106,6 +106,25 @@ func expectCall[In, Out any](t *testing.T, client *holontest.Client, fn holon.Ca
 	}
 }
 
+type (
+	jobRef struct {
+		JobID holon.TaskID `json:"job_id"`
+	}
+	job struct {
+		JobID holon.TaskID    `json:"job_id"`
+		State holon.TaskState `json:"state"`
+	}
+)
+
+func begin(ctx context.Context, _ order) (job, error) {
+	id, err := holon.NewTaskID(ctx)
+	return job{id, holon.TaskState{Status: holon.TaskWorking}}, err
+}
+
+func look(_ context.Context, in jobRef) (*job, error) {
+	return &job{in.JobID, holon.TaskState{Status: holon.TaskWorking}}, nil
+}
+
 func TestListedTools(t *testing.T) {
 	ask := func(context.Context, order) (holon.Question, error) { return holon.Ask("Sure?"), nil }
 	app := newApp()
@@ -118,11 +137,10 @@ func TestListedTools(t *testing.T) {
 	app.Fn.Write("send", "Send.", save).Confirm(ask).NonDestructive()
 	app.Fn.Write("remove", "Remove.", save).Confirm(ask)
 	app.Fn.Write("purge", "Purge.", save).Idempotent()
-	start := func(context.Context, order) (string, error) { return "1", nil }
-	status := func(context.Context, string) (*holon.TaskState[order], error) { return nil, nil }
-	app.Task.Read("audit", "Audit.", start, status).Page()
-	app.Task.Write("export", "Export.", start, status).NonDestructive().Idempotent().PageVisibility("model")
-	app.Task.Write("wipe", "Wipe.", start, status).Confirm(ask)
+	export := app.Fn.Write("export", "Export.", begin)
+	app.Task(export, app.Fn.Read("get_export", "Look at an export.", look)).
+		Cancel("stop_export", "Stop an export.", func(context.Context, job) error { return nil })
+	export.NonDestructive()
 	app.Event("unlisted", "An event is not a tool.",
 		func(context.Context, order, string) ([]order, error) { return nil, nil },
 		func(context.Context, order) (string, error) { return "", nil },
@@ -164,9 +182,10 @@ func TestListedTools(t *testing.T) {
 		"send":   {"output schema", "null"},
 		"remove": {"destroys, output schema", "null"},
 		"purge":  {"destroys, idempotent, output schema", "null"},
-		"audit":  {"reads, idempotent, output schema", `{"ui":{"resourceUri":"ui://page"}}`},
-		"export": {"idempotent, output schema", `{"ui":{"resourceUri":"ui://page","visibility":["model"]}}`},
-		"wipe":   {"destroys, output schema", "null"},
+		// What a caller does to a task has the effect of the function that starts it.
+		"export":      {"output schema", "null"},
+		"get_export":  {"reads, idempotent, output schema", "null"},
+		"stop_export": {"output schema", "null"},
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("listed tools =\n%v, want\n%v", got, want)
@@ -735,14 +754,11 @@ func TestCallsToOtherApps(t *testing.T) {
 	app.Fn.Read("read", "Read.", func(ctx context.Context, in order) (order, error) { return in, call(ctx, in) })
 	app.Fn.Write("write", "Write.", writeCall).NonDestructive()
 	app.Fn.Write("destroy", "Destroy.", writeCall)
-	scan := app.Task.Read("scan", "Scan.",
-		func(context.Context, order) (string, error) { return "1", nil },
-		func(context.Context, string) (*holon.TaskState[order], error) {
-			return &holon.TaskState[order]{Status: holon.TaskWorking}, nil
-		},
-	).Cancel(func(ctx context.Context, _ string) error { return call(ctx, order{"wipe"}) })
+	scan := app.Fn.Read("scan", "Scan.", begin)
+	app.Task(scan, app.Fn.Read("get_scan", "Look at a scan.", look)).
+		Cancel("stop_scan", "Stop a scan.", func(ctx context.Context, _ job) error { return call(ctx, order{"wipe"}) })
 
-	client, logs := holontest.New(t, app), capture(t)
+	client, logs := holontest.New(t, app, holontest.As("alice")), capture(t)
 	session, err := client.RawSession(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -779,7 +795,7 @@ func TestCallsToOtherApps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := scanning.Cancel(t.Context()); err == nil || !strings.Contains(logs.String(), "scan is declared read and called stock.wipe") {
+	if err := scanning.Cancel(t.Context()); err == nil || !strings.Contains(logs.String(), "stop_scan is declared read and called stock.wipe") {
 		t.Errorf("a read task's cancel calls wipe: %v, logs: %s", err, logs)
 	}
 	add("save", &mcp.ToolAnnotations{ReadOnlyHint: true})
