@@ -370,14 +370,7 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return task, nil
 			}
 		case *mcp.ListToolsResult:
-			client := req.(*mcp.ListToolsRequest).ClientCapabilities()
-			r.Tools = a.fitted(r.Tools, client)
-			if client != nil {
-				if _, declared := file.Declared(client.Extensions); declared {
-					break
-				}
-			}
-			r.Tools = withoutFiles(r.Tools)
+			r.Tools = a.fitted(r.Tools, req.(*mcp.ListToolsRequest).ClientCapabilities())
 		}
 		return result, nil
 	}
