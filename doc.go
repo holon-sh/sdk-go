@@ -86,7 +86,7 @@
 //	for event, err := range client.SubscribeOrderPlaced(ctx, shop.OrderPlacedInput{Store: "berlin"}, since) {
 //	}
 //
-// They return a [Task] and an [Event], and are built on [StartTask], [TaskOf], [Watch], [EventNow] and [SubscribeEvent].
+// They return a [Task] and an [Event], and are built on [Remote].
 // For a server without a generated client, [MCPTasks] has MCP's own task calls.
 //
 // A call is made for whoever made the request that ctx belongs to, until that request ends and for at most five

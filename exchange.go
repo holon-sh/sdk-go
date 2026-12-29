@@ -45,12 +45,6 @@ func peerOf(caller ToolCaller) (*peer, *mcp.ClientSession, error) {
 	return nil, nil, refusal{errors.New("holon: tasks, watches and events need the session that holon.Connect opens")}
 }
 
-type toolCallerFunc func(context.Context, *mcp.CallToolParams) (*mcp.CallToolResult, error)
-
-func (f toolCallerFunc) CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	return f(ctx, params)
-}
-
 // exchange is one request and the messages that answer it. The MCP client can't send these itself: it drops the ID of a
 // task, and its subscriptions are the session's and not a caller's.
 type exchange struct{ mcp.Connection }
@@ -73,7 +67,7 @@ func (p *peer) open(ctx context.Context, endpoint, method, name string, params m
 	}
 	raw, err := json.Marshal(params)
 	if err != nil {
-		return nil, err
+		return nil, refusal{err}
 	}
 	ctx = context.WithValue(ctx, holonKey{}, endpoint != p.endpoint)
 	ctx = context.WithValue(ctx, mcpNameKey{}, name)

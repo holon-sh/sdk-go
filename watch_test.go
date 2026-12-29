@@ -3,6 +3,7 @@ package holon_test
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -99,7 +100,7 @@ func watchList(ctx context.Context, session holon.ToolCaller) <-chan answered {
 	answers, start := make(chan answered, 100), time.Now()
 	go func() {
 		defer close(answers)
-		for out, err := range holon.Watch(ctx, session, call[struct{}, struct{ Result []row }]("list"), struct{}{}) {
+		for out, err := range remote[struct{ Result []row }](session, "list").Watch(ctx, struct{}{}) {
 			answers <- answered{len(out.Result), err, time.Since(start)}
 		}
 	}()
@@ -187,8 +188,13 @@ func TestWatchEnds(t *testing.T) {
 		if got := <-answers; !errors.Is(got.err, context.DeadlineExceeded) || got.at != 10*time.Second {
 			t.Errorf("end of the context: %+v", got)
 		}
-		for range holon.Watch(t.Context(), session, call[struct{}, struct{ Result []row }]("list"), struct{}{}) {
+		for range remote[struct{ Result []row }](session, "list").Watch(t.Context(), struct{}{}) {
 			break
+		}
+		for _, err := range remote[any](session, "list").Watch(t.Context(), math.Inf(1)) {
+			if !strings.Contains(err.Error(), "unsupported value") {
+				t.Errorf("input that JSON can't hold: %v", err)
+			}
 		}
 		synctest.Wait()
 		closed := inMemory(t, app.Handler(true))
