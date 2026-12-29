@@ -114,42 +114,38 @@ func sendToTask(ctx context.Context, caller ToolCaller, method, id, tool string,
 	return err
 }
 
-// StartTask calls a peer's task tool and returns its handle without waiting for completion. The work goes on when ctx
-// ends. It is for the clients that holon types generate.
-func StartTask[In, Out any](
-	ctx context.Context,
-	caller ToolCaller,
-	tool string,
-	in In,
-	decode func(*mcp.CallToolResult) (Out, error),
-) (*Task[Out], error) {
-	result, task, err := MCPTasks{Caller: caller}.Start(ctx, &mcp.CallToolParams{Name: tool, Arguments: in})
+// Remote is a function or an event source of another app. The clients that holon types generate use it.
+type Remote[Out any] struct {
+	Caller ToolCaller
+	Name   string
+	// Decode reads a function's result.
+	Decode func(*mcp.CallToolResult) (Out, error)
+}
+
+// Start starts the function's task and returns without waiting for its end. The work goes on when ctx ends.
+func (r Remote[Out]) Start(ctx context.Context, in any) (*Task[Out], error) {
+	result, task, err := MCPTasks{Caller: r.Caller}.Start(ctx, &mcp.CallToolParams{Name: r.Name, Arguments: in})
 	if err != nil {
 		return nil, err
 	}
 	if task == nil {
-		value, err := decode(result)
+		value, err := r.Decode(result)
 		if err != nil {
 			return nil, err
 		}
 		return &Task[Out]{ended: &TaskProgress[Out]{Status: TaskCompleted, Value: value}}, nil
 	}
-	return TaskOf(caller, tool, task.TaskID, decode), nil
+	return r.Task(task.TaskID), nil
 }
 
-// TaskOf returns the task handle for an existing task ID without making a network call. It is for the clients that
-// holon types generate.
-func TaskOf[Out any](caller ToolCaller, tool, id string, decode func(*mcp.CallToolResult) (Out, error)) *Task[Out] {
-	return &Task[Out]{id: id, tool: tool, caller: caller, decode: decode}
-}
+// Task returns the function's task with an ID, without making a call.
+func (r Remote[Out]) Task(id string) *Task[Out] { return &Task[Out]{id: id, remote: r} }
 
-// Task is a task that another app's function started. Its ID can be saved, and [TaskOf] returns a handle for it later,
-// in another request or process.
+// Task is a task that another app's function started. Its ID can be saved, and [Remote.Task] returns a handle for it
+// later, in another request or process.
 type Task[Out any] struct {
 	id     string
-	tool   string
-	caller ToolCaller
-	decode func(*mcp.CallToolResult) (Out, error)
+	remote Remote[Out]
 	ended  *TaskProgress[Out]
 }
 
@@ -161,7 +157,7 @@ func (t *Task[Out]) Status(ctx context.Context) (*TaskProgress[Out], error) {
 	if t.ended != nil {
 		return t.ended, nil
 	}
-	p, _, err := peerOf(t.caller)
+	p, _, err := peerOf(t.remote.Caller)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +178,7 @@ func (t *Task[Out]) Status(ctx context.Context) (*TaskProgress[Out], error) {
 	if res.IsError {
 		return &TaskProgress[Out]{Status: TaskFailed, Message: textContent(res)}, nil
 	}
-	val, err := t.decode(res)
+	val, err := t.remote.Decode(res)
 	if err != nil {
 		return nil, err
 	}
@@ -196,15 +192,15 @@ func (t *Task[Out]) Result(ctx context.Context) (out Out, err error) {
 	if t.ended != nil {
 		return t.ended.Value, nil
 	}
-	p, session, err := peerOf(t.caller)
+	p, session, err := peerOf(t.remote.Caller)
 	if err != nil {
 		return out, err
 	}
-	result, err := p.finished(ctx, session, t.tool, t.id)
+	result, err := p.finished(ctx, session, t.remote.Name, t.id)
 	if err != nil {
 		return out, err
 	}
-	return t.decode(result)
+	return t.remote.Decode(result)
 }
 
 // Cancel asks the app to stop the work, which may end otherwise all the same.
@@ -212,7 +208,7 @@ func (t *Task[Out]) Cancel(ctx context.Context) error {
 	if t.ended != nil {
 		return nil
 	}
-	return sendToTask(ctx, t.caller, "tasks/cancel", t.id, t.tool, map[string]any{"taskId": t.id})
+	return sendToTask(ctx, t.remote.Caller, "tasks/cancel", t.id, t.remote.Name, map[string]any{"taskId": t.id})
 }
 
 // DetailedTask is a task as [MCP] writes it, from [MCPTasks.Start] and [MCPTasks.Get].
