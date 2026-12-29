@@ -208,15 +208,6 @@ func TestWatchEnds(t *testing.T) {
 			}
 		}
 		synctest.Wait()
-		closed := inMemory(t, app.Handler(true))
-		answers = watchList(t.Context(), closed)
-		<-answers
-		closed.Close()
-		app.add()
-		app.Changed(t.Context())
-		if got := <-answers; !errors.Is(got.err, mcp.ErrConnectionClosed) {
-			t.Errorf("watch over a closed session: %+v", got)
-		}
 		app.reads.Store(0)
 		app.Changed(t.Context())
 		time.Sleep(2 * time.Minute)

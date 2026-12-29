@@ -201,7 +201,6 @@ func (c *Client) peer(elicit func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	c.t.Cleanup(func() { session.Close() })
 	return session
 }
 

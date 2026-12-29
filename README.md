@@ -91,7 +91,6 @@ session, err := holon.Connect(ctx, "shop")
 if err != nil {
 	return err
 }
-defer session.Close()
 
 client := shop.Client{Caller: session}
 cents, err := client.PriceOf(ctx, shop.PriceOfInput{Item: "tea"})
