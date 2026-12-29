@@ -85,13 +85,22 @@ func (c closeConn) Close() error {
 // declared on the app to a tool that does more than the function declares returns an error. Resource
 // subscriptions are not supported. The caller closes the session.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
+	return addressOf(name).connect(ctx, opts...)
+}
+
+type address struct{ name, endpoint, token, apps string }
+
+func addressOf(name string) address {
 	variable := protocol.DependencyEnvName(name)
-	endpoint, unbound := os.Getenv(variable), error(nil)
+	return address{name, os.Getenv(variable), os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN"), os.Getenv(appsURLEnv)}
+}
+
+func (a address) connect(ctx context.Context, opts ...ConnectOption) (*mcp.ClientSession, error) {
+	endpoint, unbound := a.endpoint, error(nil)
 	if endpoint == "" {
-		endpoint, unbound = "http://unbound.invalid", fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, variable)
+		endpoint, unbound = "http://unbound.invalid", fmt.Errorf("dependency %q is %w: set %s", a.name, ErrNotBound, protocol.DependencyEnvName(a.name))
 	}
-	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
-	options := connecting{http: peerTransport{token: token, unbound: unbound}}
+	options := connecting{http: peerTransport{token: a.token, unbound: unbound}}
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -118,15 +127,15 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 	openCaps.AddExtension(tasksExtension, map[string]any{})
 	openCaps.AddExtension(eventsExtension, map[string]any{})
 	p := &peer{
-		name: name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit,
+		name: a.name, endpoint: endpoint, holon: endpoint, http: httpClient, elicit: options.elicit,
 		openMeta: map[string]any{
 			mcp.MetaKeyProtocolVersion:    protocolVersion,
 			mcp.MetaKeyClientInfo:         implementation,
 			mcp.MetaKeyClientCapabilities: &openCaps,
 		},
 	}
-	if apps := os.Getenv(appsURLEnv); apps != "" {
-		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
+	if a.apps != "" {
+		p.holon = strings.TrimSuffix(a.apps, "/") + "/" + a.name + protocol.MCPPath
 	}
 	client.AddSendingMiddleware(p.middleware)
 	session, err := client.Connect(context.WithValue(ctx, connectingKey{}, true), p, nil)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"mime"
 	"net/http"
 	"strings"
 	"sync"
@@ -37,13 +38,6 @@ var (
 )
 
 func peerOf(caller ToolCaller) (*peer, *mcp.ClientSession, error) {
-	if dependency, ok := caller.(Shared); ok {
-		session, err := dependency.session()
-		if err != nil {
-			return nil, nil, err
-		}
-		caller = session
-	}
 	if session, ok := caller.(*mcp.ClientSession); ok && session != nil {
 		if p, ok := peers.Load(weak.Make(session)); ok {
 			return p.(*peer), session, nil
@@ -225,10 +219,18 @@ func (t recording) RoundTrip(r *http.Request) (*http.Response, error) {
 		status.Store(0)
 	}
 	response, err := t.next.RoundTrip(r)
-	if kept && err == nil {
+	if err != nil {
+		return nil, err
+	}
+	if kept {
 		status.Store(int32(response.StatusCode))
 	}
-	return response, err
+	kind, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if response.StatusCode/100 == 2 && kind != "application/json" && kind != "text/event-stream" {
+		response.Body.Close()
+		return nil, fmt.Errorf("the answer is %q, not MCP", kind)
+	}
+	return response, nil
 }
 
 // withStatus returns a context for one attempt at a call, after which [final] can tell how it was answered.
