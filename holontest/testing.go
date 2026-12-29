@@ -185,7 +185,7 @@ func StartConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Call
 // Task returns the task handle for id as c sees it. Out is the type of its completed value.
 func Task[Out any](c *Client, id string) *holon.Task[Out] {
 	c.t.Helper()
-	return holon.TaskOf(c.peer(nil), "", id, decodeResult[Out])
+	return holon.Remote[Out]{Caller: c.peer(nil), Decode: decodeResult[Out]}.Task(id)
 }
 
 // Tasks returns MCP's own task calls as c makes them, with which a test answers what a task asks.
@@ -220,7 +220,7 @@ func run[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Ou
 		}
 		return &mcp.ElicitResult{Action: "accept", Content: content}, nil
 	})
-	task, err = holon.StartTask(ctx, session, tool.Name(), in, decodeResult[Out])
+	task, err = holon.Remote[Out]{Caller: session, Name: tool.Name(), Decode: decodeResult[Out]}.Start(ctx, in)
 	if err == nil && wait {
 		out, err = task.Result(ctx)
 	}

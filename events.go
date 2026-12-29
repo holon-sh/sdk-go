@@ -235,31 +235,29 @@ type Event[Row any] struct {
 	Data Row
 }
 
-// EventNow returns the current cursor for another app's event source so a new subscriber starts from now. It is for
-// the clients that holon types generate.
-func EventNow[In any](ctx context.Context, caller ToolCaller, event string, in In) (string, error) {
-	p, _, err := peerOf(caller)
+// Now returns the current cursor of the event source, for a new subscriber to start from.
+func (r Remote[Out]) Now(ctx context.Context, in any) (string, error) {
+	p, _, err := peerOf(r.Caller)
 	if err != nil {
 		return "", err
 	}
-	now := subscription[struct{}]{peer: p, event: event, in: in, tell: func(*Event[struct{}]) bool { return false }}
+	now := subscription[struct{}]{peer: p, event: r.Name, in: in, tell: func(*Event[struct{}]) bool { return false }}
 	if err := now.follow(ctx); err != nil {
 		return "", err
 	}
 	return cmp.Or(now.cursor, beginning), nil
 }
 
-// SubscribeEvent yields occurrences from another app's event source starting after since (a cursor from [EventNow] or a
-// previous [Event.Cursor]). It reconnects after transient errors and stops on refusal, context cancellation, or loop
-// exit. It is for the clients that holon types generate.
-func SubscribeEvent[In, Row any](ctx context.Context, caller ToolCaller, event string, in In, since string) iter.Seq2[Event[Row], error] {
+// Subscribe yields the events after since (a cursor from [Remote.Now] or an earlier [Event.Cursor]). It reconnects after
+// transient errors and stops on refusal, context cancellation, or loop exit.
+func (r Remote[Row]) Subscribe(ctx context.Context, in any, since string) iter.Seq2[Event[Row], error] {
 	return func(yield func(Event[Row], error) bool) {
-		p, _, err := peerOf(caller)
+		p, _, err := peerOf(r.Caller)
 		if err != nil {
 			yield(Event[Row]{}, err)
 			return
 		}
-		events := subscription[Row]{peer: p, event: event, in: in, cursor: since, tell: func(ev *Event[Row]) bool {
+		events := subscription[Row]{peer: p, event: r.Name, in: in, cursor: since, tell: func(ev *Event[Row]) bool {
 			return ev == nil || yield(*ev, nil)
 		}}
 		if err := events.follow(ctx); err != nil {
