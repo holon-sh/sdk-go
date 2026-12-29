@@ -200,10 +200,8 @@ type FrontendOption func(*frontendConfig)
 
 type frontendConfig struct {
 	files    fs.FS
-	fallback resolver
+	fallback func(url.URL) (status int, target string)
 }
-
-type resolver func(url.URL) (status int, target string)
 
 type directory string
 
@@ -234,6 +232,15 @@ func openWebRoot(files fs.FS) (fs.FS, func()) {
 		}
 	}
 	return files, func() {}
+}
+
+func substitute(root fs.FS, urlPath string, status int, target string) (pageFile, bool) {
+	if target == "" || status != http.StatusOK {
+		return pageFile{}, false
+	}
+	file, found := page(root, target)
+	file.index = file.index || strings.HasSuffix(urlPath, "/")
+	return file, found
 }
 
 // WithFallback answers GET and HEAD requests that match no file. Status 200 serves the file target, a 3xx status
@@ -375,15 +382,15 @@ func markdownTwin(root fs.FS, file pageFile) (pageFile, bool) {
 //
 // [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
 // [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
-func frontend(w http.ResponseWriter, r *http.Request, root fs.FS, resolve resolver) {
+func frontend(w http.ResponseWriter, r *http.Request, root fs.FS, fallback func(url.URL) (int, string)) {
 	escaped := r.URL.EscapedPath()
 	file, found := page(root, r.URL.Path)
 	switch {
 	case found:
 	case strings.HasSuffix(escaped, ".md"):
-		file, found = twinned(root, r.URL, resolve)
-	case resolve != nil && !hiddenPath(r.URL.Path):
-		status, target := resolve(*r.URL)
+		file, found = twinned(root, r.URL, fallback)
+	case fallback != nil && !hiddenPath(r.URL.Path):
+		status, target := fallback(*r.URL)
 		if target != "" && status/100 == 3 {
 			http.Redirect(w, r, target, status)
 			return
@@ -465,16 +472,7 @@ func hypertext(contentType string) bool {
 	return strings.TrimSpace(mediaType) == "text/html"
 }
 
-func substitute(root fs.FS, urlPath string, status int, target string) (pageFile, bool) {
-	if target == "" || status != http.StatusOK {
-		return pageFile{}, false
-	}
-	file, found := page(root, target)
-	file.index = file.index || strings.HasSuffix(urlPath, "/")
-	return file, found
-}
-
-func twinned(root fs.FS, reqURL *url.URL, resolve resolver) (pageFile, bool) {
+func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) (int, string)) (pageFile, bool) {
 	if hiddenPath(reqURL.Path) {
 		return pageFile{}, false
 	}
@@ -484,10 +482,10 @@ func twinned(root fs.FS, reqURL *url.URL, resolve resolver) (pageFile, bool) {
 		base = strings.TrimSuffix(base, "index")
 	}
 	source, found := page(root, base)
-	if !found && resolve != nil {
+	if !found && fallback != nil {
 		candidate := *reqURL
 		candidate.Path = base
-		status, target := resolve(candidate)
+		status, target := fallback(candidate)
 		source, found = substitute(root, base, status, target)
 	}
 	if !found {
