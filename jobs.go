@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -472,21 +473,39 @@ func shows(client *mcp.ClientCapabilities, mode string) bool {
 }
 
 func (a *App) fitted(tools []*mcp.Tool, client *mcp.ClientCapabilities) []*mcp.Tool {
-	listed := slices.Clone(tools)
-	for i, tool := range listed {
-		declared, _ := a.declared.Load(tool.Name)
-		function, ok := declared.(*offered)
-		if !ok {
-			continue
-		}
+	var hasFiles, hasTasks bool
+	if client != nil {
+		_, hasFiles = file.Declared(client.Extensions)
+		hasTasks = client.Extensions[tasksExtension] != nil
+	}
+	hasForm := shows(client, "form")
+	listed := make([]*mcp.Tool, 0, len(tools))
+	for _, tool := range tools {
 		variant := *tool
-		if function.answer != nil && shows(client, "form") {
-			variant.InputSchema = function.answer.unfilled
+		declared, _ := a.declared.Load(tool.Name)
+		function, _ := declared.(*offered)
+		if function != nil {
+			if function.answer != nil && hasForm {
+				variant.InputSchema = function.answer.unfilled
+			}
+			if j := function.jobs; j != nil && j.get != function && j.result != nil && hasTasks {
+				variant.OutputSchema = j.result.output.schema
+			}
 		}
-		if j := function.jobs; j != nil && j.get != function && j.result != nil && client != nil && client.Extensions[tasksExtension] != nil {
-			variant.OutputSchema = j.result.output.schema
+		if input, ok := variant.InputSchema.(*jsonschema.Schema); !hasFiles && ok && (function == nil || function.inline > 0) {
+			takesFile := func(name string) bool {
+				inline, _ := inlineBytes(input.Properties[name], name)
+				return inline > 0
+			}
+			if slices.ContainsFunc(input.Required, takesFile) {
+				continue
+			}
+			rest := *input
+			rest.Properties = maps.Clone(input.Properties)
+			maps.DeleteFunc(rest.Properties, func(name string, _ *jsonschema.Schema) bool { return takesFile(name) })
+			variant.InputSchema = &rest
 		}
-		listed[i] = &variant
+		listed = append(listed, &variant)
 	}
 	return listed
 }
