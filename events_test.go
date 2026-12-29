@@ -219,8 +219,8 @@ func TestEvents(t *testing.T) {
 	}
 	listed, _ := json.Marshal(ask("events/list", "", object{}).Result["events"])
 	if want := `[{"name": "placed", "description": "Orders placed in a store, oldest first.", "delivery": ["poll"],
-		"inputSchema": {"type": "object", "properties": {"store": {"type": "string"}}, "additionalProperties": false},
-		"payloadSchema": {"type": "object", "properties": {"id": {"type": "integer", "minimum": -9223372036854776000, "maximum": 9223372036854776000}}, "required": ["id"], "additionalProperties": false}}]`; !sameJSON(string(listed), want) {
+		"inputSchema": {"title": "storeFilter", "type": "object", "properties": {"store": {"type": "string"}}, "additionalProperties": false},
+		"payloadSchema": {"title": "row", "type": "object", "properties": {"id": {"type": "integer", "minimum": -9223372036854776000, "maximum": 9223372036854776000}}, "required": ["id"], "additionalProperties": false}}]`; !sameJSON(string(listed), want) {
 		t.Errorf("events = %s, want %s", listed, want)
 	}
 
