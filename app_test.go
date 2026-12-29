@@ -354,7 +354,6 @@ func TestMaxRequestBodyBytes(t *testing.T) {
 	if code, out := post(echo(5<<20).Handler(false), 4<<20+1024); code != http.StatusOK || !strings.Contains(out, "4195328") {
 		t.Errorf("above 4 MiB = %d %.200s", code, out)
 	}
-	// Inline file budgets add on top of MaxRequestBodyBytes without reverting to the 4 MiB default.
 	small.Fn.Read("file", "File.", fileReport)
 	for _, tc := range []struct{ n, want int }{{1024, http.StatusOK}, {1_500_000, http.StatusRequestEntityTooLarge}} {
 		if code, _ := post(small.Handler(false), tc.n); code != tc.want {

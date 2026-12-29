@@ -9,6 +9,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"io"
 	"io/fs"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -359,13 +360,9 @@ func newHandler(server *mcp.Server, platform bool, o options) http.Handler {
 					delete(r.Header, name)
 				}
 			}
-			limit := cmp.Or(o.maxBody, int64(mcp.DefaultMaxRequestBodyBytes))
-			if app, ok := fileApps.Load(server); ok {
-				limit += (app.(*App).maxInlineBytes() + 2) / 3 * 4
-			}
 			mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 				// On the platform, an app run from source listens on loopback behind a proxy that keeps its cluster Host.
-				&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: limit, DisableLocalhostProtection: platform}).ServeHTTP(w, r)
+				&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: requestBodyLimit(server, o.maxBody), DisableLocalhostProtection: platform}).ServeHTTP(w, r)
 		case o.frontend.files == nil:
 			missing(w, r, nil)
 		default:
@@ -378,6 +375,14 @@ func newHandler(server *mcp.Server, platform bool, o options) http.Handler {
 			}
 		}
 	})
+}
+
+func requestBodyLimit(server *mcp.Server, maxBody int64) int64 {
+	limit := cmp.Or(maxBody, int64(mcp.DefaultMaxRequestBodyBytes))
+	if app, ok := fileApps.Load(server); ok {
+		limit += min((app.(*App).maxInlineBytes()+2)/3*4, math.MaxInt64-limit)
+	}
+	return limit
 }
 
 func hiddenPath(urlPath string) bool {

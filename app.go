@@ -272,9 +272,10 @@ func findServerJSON(cwd, callerFile string) string {
 			if candidate := filepath.Join(dir, "server.json"); isRegularFile(candidate) {
 				return candidate
 			}
-			_, hasMod := os.Lstat(filepath.Join(dir, "go.mod"))
-			_, hasGit := os.Lstat(filepath.Join(dir, ".git"))
-			if hasMod == nil || hasGit == nil || filepath.Dir(dir) == dir {
+			if _, err := os.Lstat(filepath.Join(dir, "go.mod")); err == nil {
+				break
+			}
+			if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil || filepath.Dir(dir) == dir {
 				break
 			}
 		}
