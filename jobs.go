@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -227,9 +226,9 @@ func (t *TaskFn[Job]) Result[Out any](name, description string, fn func(context.
 		case TaskCompleted:
 			return fn(ctx, held.job.(Job))
 		case TaskCancelled:
-			state.Message = ""
+			state.Message = "It was cancelled."
 		}
-		return nil, &ToolError{Message: cmp.Or(j.waits(state), strings.TrimSuffix(fmt.Sprintf("It is %s: %s", state.Status, state.Message), ": "))}
+		return nil, &ToolError{Message: cmp.Or(j.waits(state), state.Message)}
 	}
 	t.start.app.add(j.result, fn == nil, err)
 	return t
@@ -350,6 +349,10 @@ func (j *jobs) updateFor(state TaskState) *offered {
 
 func (j *jobs) waits(state TaskState) string {
 	switch {
+	case state.Status == TaskWorking:
+		return "It is still working, so don't start it again. Look at it later with " + j.get.name + "."
+	case state.Status == TaskCompleted && j.result != nil:
+		return "It is done. Get what it made with " + j.result.name + "."
 	case state.URL != "":
 		return "It waits for a person: " + state.Question + " They do that at " + state.URL
 	case state.Status == TaskInputRequired:

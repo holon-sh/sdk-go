@@ -498,9 +498,13 @@ func TestTaskWithoutTasksCapability(t *testing.T) {
 		}
 	}
 
-	_, started := call("export", object{"store": "sf"})
+	const goesOn = "It is still working, so don't start it again. Look at it later with get_export."
+	said, started := call("export", object{"store": "sf"})
+	if !strings.HasSuffix(said, goesOn) {
+		t.Errorf("export said %q", said)
+	}
 	job := object{"export_id": started["export_id"]}
-	expect("find_export", job, "It is working: Half done")
+	expect("find_export", job, goesOn)
 	kept, _ := app.jobs.Load(holon.TaskID(started["export_id"].(string)))
 	waiting := kept.(exporting)
 	waiting.State = holon.NewTaskQuestion(t.Context(), "Which drive?")
@@ -519,12 +523,13 @@ func TestTaskWithoutTasksCapability(t *testing.T) {
 	expect("pick_drive", asked(object{"drive": "too long"}), "Input validation error")
 	expect("pick_drive", asked(nil), "Taken. Look at how it goes on with get_export.")
 	expect("pick_drive", asked(object{"drive": nil}), "It waits for no answer.")
+	expect("get_export", job, "It is done. Get what it made with find_export.")
 	expect("find_export", job, `{"url":"/sf"}`)
 	expect("stop_export", job, "It has already ended.")
 	waiting.State = holon.TaskState{Status: holon.TaskWorking}
 	app.jobs.Store(waiting.ExportID, waiting)
 	expect("stop_export", job, "Taken.")
-	expect("find_export", job, "It is cancelled")
+	expect("find_export", job, "It was cancelled.")
 	app.jobs.Clear()
 	expect("get_export", job, "You have no such export_id.")
 }
