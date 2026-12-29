@@ -199,9 +199,10 @@ func TestCallsCarryIdentity(t *testing.T) {
 	}
 	app := newApp()
 	whoami := app.Fn.Read("whoami", "Who is calling?", func(ctx context.Context, _ struct{}) (string, error) {
-		principal, _ := holon.SignedIn(ctx)
-		who, err := json.Marshal(identity{principal, holon.Context(ctx).Caller})
-		return string(who), err
+		who := holon.Context(ctx)
+		principal, _ := who.Principal()
+		text, err := json.Marshal(identity{principal, who.Caller})
+		return string(text), err
 	})
 	principal := holon.Principal{
 		Issuer: "https://auth.example", Subject: "ada", ClientID: "cli", Scopes: []string{"read", "write"},
@@ -536,14 +537,14 @@ func TestErrors(t *testing.T) {
 func removal(app *holon.App) *holon.WriteFn[order, order] {
 	return app.Fn.Write("remove", "Remove.",
 		func(ctx context.Context, in order) (order, error) {
-			principal, err := holon.SignedIn(ctx)
+			principal, err := holon.Context(ctx).Principal()
 			if err != nil {
 				return order{}, err
 			}
 			return order{ID: in.ID + " for " + string(principal.Subject)}, ctx.Err()
 		}).
 		Confirm(func(ctx context.Context, _ order) (holon.Question, error) {
-			if principal, err := holon.SignedIn(ctx); err != nil || principal.Subject != "ada" {
+			if principal, err := holon.Context(ctx).Principal(); err != nil || principal.Subject != "ada" {
 				return holon.Question{}, &holon.ToolError{Message: "You have no such order."}
 			}
 			return holon.Ask("Remove it?"), nil

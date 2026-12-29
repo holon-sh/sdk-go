@@ -359,7 +359,7 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	case scope != nil && scope.token != "":
 		if scope.ended.Load() {
-			if scope.principal != nil {
+			if scope.identity.principal != nil {
 				return refuse(r, refusal{errors.New("the request this call began in has ended; pass holon.ActAs or holon.AsApp")})
 			}
 			break

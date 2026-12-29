@@ -94,18 +94,6 @@ func TestOwner(t *testing.T) {
 	}
 }
 
-func TestSignedIn(t *testing.T) {
-	app := orders("")
-	me := app.Fn.Read("me", "Return who is signed in.", func(ctx context.Context, _ struct{}) (*holon.Principal, error) {
-		return holon.SignedIn(ctx)
-	})
-
-	digest := holontest.New(t, app, holontest.FromCaller("production", "digest"))
-	if _, err := holontest.Call(t.Context(), digest, me, struct{}{}); err == nil || err.Error() != "Sign in first." {
-		t.Errorf("app without a person: %v", err)
-	}
-}
-
 func TestServeChecksLateDeclarationErrors(t *testing.T) {
 	app := orders("")
 	app.Fn.Read("health", "Health.", health)
