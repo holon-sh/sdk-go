@@ -250,18 +250,18 @@ func (r Remote[Out]) Now(ctx context.Context, in any) (string, error) {
 
 // Subscribe yields the events after since (a cursor from [Remote.Now] or an earlier [Event.Cursor]). It reconnects after
 // transient errors and stops on refusal, context cancellation, or loop exit.
-func (r Remote[Out]) Subscribe(ctx context.Context, in any, since string) iter.Seq2[Event[Out], error] {
-	return func(yield func(Event[Out], error) bool) {
+func (r Remote[Row]) Subscribe(ctx context.Context, in any, since string) iter.Seq2[Event[Row], error] {
+	return func(yield func(Event[Row], error) bool) {
 		p, _, err := peerOf(r.Caller)
 		if err != nil {
-			yield(Event[Out]{}, err)
+			yield(Event[Row]{}, err)
 			return
 		}
-		events := subscription[Out]{peer: p, event: r.Name, in: in, cursor: since, tell: func(ev *Event[Out]) bool {
+		events := subscription[Row]{peer: p, event: r.Name, in: in, cursor: since, tell: func(ev *Event[Row]) bool {
 			return ev == nil || yield(*ev, nil)
 		}}
 		if err := events.follow(ctx); err != nil {
-			yield(Event[Out]{}, err)
+			yield(Event[Row]{}, err)
 		}
 	}
 }
