@@ -3,6 +3,7 @@ package holon_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -191,10 +192,14 @@ func TestWatchEnds(t *testing.T) {
 		for range remote[struct{ Result []row }](session, "list").Watch(t.Context(), struct{}{}) {
 			break
 		}
-		for _, err := range remote[any](session, "list").Watch(t.Context(), math.Inf(1)) {
-			if !strings.Contains(err.Error(), "unsupported value") {
-				t.Errorf("input that JSON can't hold: %v", err)
-			}
+		ctx, stop = context.WithTimeout(t.Context(), time.Minute)
+		defer stop()
+		var ends []error
+		for _, err := range remote[any](session, "list").Watch(ctx, math.Inf(1)) {
+			ends = append(ends, err)
+		}
+		if len(ends) != 1 || !strings.Contains(fmt.Sprint(ends), "unsupported value") {
+			t.Errorf("input that JSON can't hold: %v", ends)
 		}
 		synctest.Wait()
 		closed := inMemory(t, app.Handler(true))
