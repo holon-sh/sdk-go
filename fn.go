@@ -315,10 +315,7 @@ func (o *offered) do(ctx context.Context, in any) (any, error) {
 
 func decodeAndValidate[In any](ctx context.Context, validateRaw func(json.RawMessage) error, raw json.RawMessage, unmarshalers *jsonv2.Unmarshalers) (In, error) {
 	var in In
-	var err error
-	if validateRaw != nil {
-		err = validateRaw(raw)
-	}
+	err := validateRaw(raw)
 	if err == nil {
 		err = unmarshalInput(raw, &in, jsonv2.JoinUnmarshalers(callersTaskID(ctx), unmarshalers))
 	}
