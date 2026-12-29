@@ -10,7 +10,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -468,19 +467,10 @@ func TestTaskBetweenApps(t *testing.T) {
 func TestTaskWithoutTasksCapability(t *testing.T) {
 	app := newReports()
 	// No form can be shown either, so the agent asks the person.
-	client := mcp.NewClient(&mcp.Implementation{Name: "plain", Version: "1"}, &mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}})
-	served := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Header.Set("Txn-Token", token(`{"sub_id":{"iss":"https://issuer.test","sub":"alice"}}`))
-		app.Handler(true).ServeHTTP(w, r)
-	}))
-	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: served.URL + "/mcp", HTTPClient: served.Client(), DisableStandaloneSSE: true}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	session := connect(t, holontest.New(t, app.App, holontest.As("alice")))
 	call := func(tool string, arguments object) (string, object) {
 		t.Helper()
-		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: tool, Arguments: arguments})
+		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Meta: undeclared, Name: tool, Arguments: arguments})
 		if err != nil {
 			t.Fatal(tool, err)
 		}
