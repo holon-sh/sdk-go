@@ -72,18 +72,15 @@ func (c closeConn) Close() error {
 	return c.Connection.Close()
 }
 
-// Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
-// endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
-// "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset, as when Holon starts the app to read
-// its functions, each call returns an error that wraps [ErrNotBound].
-// Holon serves the events of an app, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at the endpoint if that
-// is unset.
+// Connect opens an MCP session with a dependency required in server.json as name. Its endpoint comes from
+// <NAME>_MCP_URL (upper case, "-" to "_") and any bearer token from <NAME>_MCP_TOKEN. When unset, as when Holon
+// inspects the app's functions, calls return an error wrapping [ErrNotBound]. Events go to HOLON_APPS_URL/<name>/mcp
+// when set, or to the endpoint.
 //
-// The session can be shared across requests. Each call is made for the [Principal] of the request its ctx belongs to,
-// or as this app alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal
-// fails once that request has ended, so work that outlives the request needs one of those. A call from a function
-// declared on the app to a tool that does more than the function declares returns an error. Resource
-// subscriptions are not supported. The caller closes the session.
+// The session is safe to share across requests and must be closed by the caller. Each call runs for the request's
+// [Principal], or as this app alone, unless ctx comes from [ActAs] or [AsApp]. Calls for a request's Principal fail once
+// that request ends, so background work needs [ActAs] or [AsApp]. Calls to tools that do more than the calling function
+// declares fail. Resource subscriptions are not supported.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
 	endpoint, unbound := os.Getenv(variable), error(nil)
@@ -316,17 +313,17 @@ func ActAs(ctx context.Context, subject Subject, opts ...ActAsOption) context.Co
 	return context.WithValue(ctx, actingKey{}, a)
 }
 
-// WithActor names app, when it is not this app, as the one acting for the subject, the actor of [RFC 8693 §2.1]. Its
-// server.json lets this app act for it with mayAct.
-// An empty app omits the actor header.
+// WithActor names app as the party acting for the subject ([RFC 8693 §2.1]) when it is not this app; its server.json
+// allows this via mayAct. An empty app omits the actor header.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
 func WithActor(app string) ActAsOption {
 	return func(a *acting) { a.actor = strings.TrimSpace(app) }
 }
 
-// AsApp returns a context in which calls to other apps are made as this app alone, carrying no person. Use it for an
-// answer that is the same for everyone, and to watch or subscribe in the background.
+// AsApp makes calls to other apps as this app alone, carrying no person, for shared answers or background work. A target
+// with an oauth access rule refuses calls without a person; grant app-only access with a public rule for named callers,
+// such as "holon access set APP[/TOOL] public --callers CALLER".
 func AsApp(ctx context.Context) context.Context {
 	return context.WithValue(ctx, actingKey{}, &acting{asApp: true})
 }

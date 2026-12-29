@@ -53,22 +53,17 @@ type Callable[In, Out any] interface {
 	callable(In, Out) *offered
 }
 
-// Fn declares the functions an app offers: Read one that changes nothing and Write one that changes something. Callers
-// see which as MCP's readOnlyHint and destructiveHint: a write may destroy something unless it is marked
-// [WriteFn.NonDestructive].
-//
-// A function cannot call another app's tool that does more than it declares, and a confirmation callback can call only
-// what a Read function can. Any declaration error is accumulated on the [App] (see [App.Err]).
+// Fn declares an app's functions: Read changes nothing, Write may destroy unless marked [WriteFn.NonDestructive]
+// (exposed as MCP readOnlyHint and destructiveHint). A function cannot call another app's tool that does more than it
+// declares, and a confirmation callback can call only reads. Declaration errors accumulate on [App] (see [App.Err]).
 type Fn struct{ app *App }
 
-// Read declares a function that changes nothing. name is what callers call it by, and description tells them, and the
-// models that choose between functions, what it does.
+// Read declares a function that changes nothing; calls to another app's non-read-only tool are refused.
 func (f Fn) Read[In, Out any](name, description string, fn func(context.Context, In) (Out, error)) *ReadFn[In, Out] {
 	return &ReadFn[In, Out]{decl[In, Out]{offer(f.app, name, description, effectRead, fn)}}
 }
 
-// Write declares a function that changes something. name is what callers call it by, and description tells them, and the
-// models that choose between functions, what it does.
+// Write declares a function that changes something.
 func (f Fn) Write[In, Out any](name, description string, fn func(context.Context, In) (Out, error)) *WriteFn[In, Out] {
 	return &WriteFn[In, Out]{decl[In, Out]{offer(f.app, name, description, effectDestructive, fn)}}
 }
@@ -95,8 +90,7 @@ func (r *ReadFn[In, Out]) PageVisibility(visibility ...string) *ReadFn[In, Out] 
 // WriteFn is a declared write function.
 type WriteFn[In, Out any] struct{ decl[In, Out] }
 
-// NonDestructive says that the function only adds something, such as an order. Clients often ask the person before each
-// call of one that is not marked.
+// NonDestructive marks a write that only adds state, such as an order; calls to another app's destructive tool are refused.
 func (w *WriteFn[In, Out]) NonDestructive() *WriteFn[In, Out] {
 	w.fn.mutate(func() { w.fn.effect = effectWrite })
 	return w

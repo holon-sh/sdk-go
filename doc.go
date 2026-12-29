@@ -31,8 +31,7 @@
 //
 // # Who called
 //
-// A function learns who called it from [Context], or from [Owner] for a name under which to keep what belongs to
-// them.
+// A function learns who called it from [Context], or gets a storage key for them from [Owner].
 //
 // # Tasks
 //
@@ -46,8 +45,7 @@
 //		Update("answer_run", "Answer a run that waits.", answerRun).
 //		Cancel("cancel_run", "Cancel a run.", cancelRun)
 //
-// The work is the app's own. Neither Holon nor this package keeps a record of it, starts it again after a deploy, or ends
-// it, so keep the job in a database.
+// Neither Holon nor this package persists, restarts, or stops the work, so keep the job in a database.
 //
 // MCP's tasks/get runs get_run, tasks/update runs answer_run, and tasks/cancel runs cancel_run.
 //
@@ -89,8 +87,8 @@
 // They return a [Task] and an [Event], and are built on [StartTask], [TaskOf], [Watch], [EventNow] and [SubscribeEvent].
 // For a server without a generated client, [MCPTasks] has MCP's own task calls.
 //
-// A call is made for whoever made the request that ctx belongs to, until that request ends and for at most five
-// minutes. [ActAs] and [AsApp] choose someone else, or no one.
+// A call runs for whoever made ctx's request until it ends, for at most five minutes; [ActAs] and [AsApp] pick someone
+// else or no one. Reads cannot call non-read-only tools, and [WriteFn.NonDestructive] writes cannot call destructive ones.
 //
 // # Testing
 //
