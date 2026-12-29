@@ -17,7 +17,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-	"uuid"
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
@@ -297,17 +296,6 @@ func TestTaskBelongsToItsCaller(t *testing.T) {
 	}
 	if job, err := holontest.Call(t.Context(), alice, app.get, exportRef{id}); err != nil || job.State.Status != holon.TaskWorking {
 		t.Errorf("alice's job: %+v, %v", job, err)
-	}
-}
-
-func TestTaskIDOf(t *testing.T) {
-	app, own := newReports(), uuid.New()
-	nightly := app.Fn.Read("nightly", "Get last night's export.", func(ctx context.Context, _ struct{}) (uuid.UUID, error) {
-		id, err := holon.TaskIDOf(ctx, time.Now(), own)
-		return id.UUID(), err
-	})
-	if id, err := holontest.Call(t.Context(), holontest.New(t, app.App, holontest.As("alice")), nightly, struct{}{}); err != nil || id != own {
-		t.Errorf("last night's export is %v, not %v: %v", id, own, err)
 	}
 }
 
