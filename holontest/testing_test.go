@@ -193,9 +193,14 @@ func TestListedTools(t *testing.T) {
 }
 
 func TestCallsCarryIdentity(t *testing.T) {
+	type identity struct {
+		Principal *holon.Principal
+		Caller    *holon.Caller
+	}
 	app := newApp()
 	whoami := app.Fn.Read("whoami", "Who is calling?", func(ctx context.Context, _ struct{}) (string, error) {
-		who, err := json.Marshal(holon.Context(ctx))
+		principal, _ := holon.SignedIn(ctx)
+		who, err := json.Marshal(identity{principal, holon.Context(ctx).Caller})
 		return string(who), err
 	})
 	principal := holon.Principal{
@@ -206,13 +211,13 @@ func TestCallsCarryIdentity(t *testing.T) {
 	ada := holontest.New(t, app, holontest.WithPrincipal(principal), holontest.FromCaller("s1", "web"))
 	for name, tc := range map[string]struct {
 		client *holontest.Client
-		want   holon.RequestContext
+		want   identity
 	}{
-		"principal": {ada, holon.RequestContext{Principal: &principal, Caller: caller}},
-		"anonymous": {ada.With(holontest.As("")), holon.RequestContext{Caller: caller}},
+		"principal": {ada, identity{&principal, caller}},
+		"anonymous": {ada.With(holontest.As("")), identity{nil, caller}},
 	} {
 		text, err := holontest.Call(t.Context(), tc.client, whoami, struct{}{})
-		var got holon.RequestContext
+		var got identity
 		if err := errors.Join(err, json.Unmarshal([]byte(text), &got)); err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s = %s, %v", name, text, err)
 		}
@@ -531,10 +536,14 @@ func TestErrors(t *testing.T) {
 func removal(app *holon.App) *holon.WriteFn[order, order] {
 	return app.Fn.Write("remove", "Remove.",
 		func(ctx context.Context, in order) (order, error) {
-			return order{ID: in.ID + " for " + holon.Context(ctx).Principal.Subject}, ctx.Err()
+			principal, err := holon.SignedIn(ctx)
+			if err != nil {
+				return order{}, err
+			}
+			return order{ID: in.ID + " for " + principal.Subject}, ctx.Err()
 		}).
 		Confirm(func(ctx context.Context, _ order) (holon.Question, error) {
-			if holon.Context(ctx).Principal.Subject != "ada" {
+			if principal, err := holon.SignedIn(ctx); err != nil || principal.Subject != "ada" {
 				return holon.Question{}, &holon.ToolError{Message: "You have no such order."}
 			}
 			return holon.Ask("Remove it?"), nil

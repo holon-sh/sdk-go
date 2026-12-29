@@ -78,12 +78,11 @@ type Binding = protocol.Binding
 // the TCP ports to allow on it, of which there must be at least one.
 type EgressDestination = protocol.EgressDestination
 
-// RequestContext says who made a request. Principal is nil for one that is not signed in, and Caller for one that no app
-// made. Caller is also nil when an app whose server.json says reach: person acts for the person, with [ActAs], on an app
-// that it does not require. Then [Principal.Actor] names it.
+// RequestContext says which app made a request. Caller is nil for one that no app made, and when an app whose server.json
+// says reach: person acts for the person, with [ActAs], on an app that it does not require. Then [Principal.Actor] names
+// it.
 type RequestContext struct {
-	Principal *Principal `json:"principal"`
-	Caller    *Caller    `json:"caller"`
+	Caller *Caller `json:"caller"`
 }
 
 type scopeKey struct{}
@@ -91,13 +90,14 @@ type scopeKey struct{}
 type requestScope struct {
 	token     string
 	identity  RequestContext
+	principal *Principal
 	trace     http.Header
 	expiresAt time.Time
 	ended     atomic.Bool
 }
 
-// Context returns who made the request a function is running for. It returns the zero [RequestContext] if ctx does not
-// belong to a request, or if the app does not run on the platform (see [App.Handler]). The result shares memory with
+// Context returns which app made the request a function is running for. It returns the zero [RequestContext] if ctx does
+// not belong to a request, or if the app does not run on the platform (see [App.Handler]). The result shares memory with
 // the request, so it must not be modified.
 func Context(ctx context.Context) RequestContext {
 	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok {
@@ -108,8 +108,8 @@ func Context(ctx context.Context) RequestContext {
 
 // SignedIn returns the principal of ctx's request, or a [ToolError] asking the caller to sign in first.
 func SignedIn(ctx context.Context) (*Principal, error) {
-	if who := Context(ctx); who.Principal != nil {
-		return who.Principal, nil
+	if scope, ok := ctx.Value(scopeKey{}).(*requestScope); ok && scope.principal != nil {
+		return scope.principal, nil
 	}
 	return nil, &ToolError{Message: "Sign in first."}
 }
@@ -118,14 +118,14 @@ func SignedIn(ctx context.Context) (*Principal, error) {
 // principal, or [Caller.Identifier] when an app called without one. If neither is present, it returns a [ToolError]
 // asking the caller to sign in first.
 func Owner(ctx context.Context) (string, error) {
-	who := Context(ctx)
-	if who.Principal != nil {
-		return "user:" + who.Principal.Issuer + ":" + who.Principal.Subject, nil
+	principal, err := SignedIn(ctx)
+	if err == nil {
+		return "user:" + principal.Issuer + ":" + principal.Subject, nil
 	}
-	if who.Caller != nil {
-		return who.Caller.Identifier()
+	if caller := Context(ctx).Caller; caller != nil {
+		return caller.Identifier()
 	}
-	return "", &ToolError{Message: "Sign in first."}
+	return "", err
 }
 
 var (
@@ -181,12 +181,12 @@ func admit(r *http.Request) (*requestScope, bool) {
 		if id.Issuer == "" || id.Subject == "" || actor != nil && actor.Kind() != jsontext.KindBeginObject {
 			return nil, false
 		}
-		scope.identity.Principal = &Principal{
+		scope.principal = &Principal{
 			Issuer: id.Issuer, Subject: id.Subject, ClientID: claims.ClientID, Claims: claims.Context.Claims,
 			Scopes: strings.FieldsFunc(claims.Scope, func(char rune) bool { return char == ' ' }),
 		}
 		if actor != nil {
-			scope.identity.Principal.Actor = *actor
+			scope.principal.Actor = *actor
 		}
 	}
 	return scope, true

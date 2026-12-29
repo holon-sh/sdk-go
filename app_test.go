@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"log/slog"
 	"net/http"
@@ -97,20 +96,13 @@ func TestOwner(t *testing.T) {
 
 func TestSignedIn(t *testing.T) {
 	app := orders("")
-	greet := app.Fn.Read("greet", "Greet the caller.", func(ctx context.Context, _ struct{}) (string, error) {
-		principal, err := holon.SignedIn(ctx)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("Hello, %s.", principal.Subject), nil
+	me := app.Fn.Read("me", "Return who is signed in.", func(ctx context.Context, _ struct{}) (*holon.Principal, error) {
+		return holon.SignedIn(ctx)
 	})
 
-	client := holontest.New(t, app, holontest.FromCaller("production", "digest"))
-	if got, err := holontest.Call(t.Context(), client, greet, struct{}{}); err == nil || err.Error() != "Sign in first." {
-		t.Errorf("app without a person = %q, %v", got, err)
-	}
-	if got, err := holontest.Call(t.Context(), client.With(holontest.As("ada")), greet, struct{}{}); err != nil || got != "Hello, ada." {
-		t.Errorf("signed in = %q, %v", got, err)
+	digest := holontest.New(t, app, holontest.FromCaller("production", "digest"))
+	if _, err := holontest.Call(t.Context(), digest, me, struct{}{}); err == nil || err.Error() != "Sign in first." {
+		t.Errorf("app without a person: %v", err)
 	}
 }
 

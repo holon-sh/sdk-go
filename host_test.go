@@ -288,7 +288,8 @@ func TestRequestContext(t *testing.T) {
 				leaked = append(leaked, name)
 			}
 		}
-		identity, _ := json.Marshal(holon.Context(ctx))
+		principal, _ := holon.SignedIn(ctx)
+		identity, _ := json.Marshal(map[string]any{"principal": principal, "caller": holon.Context(ctx).Caller})
 		peer, err := readFrom(ctx, shared)
 		acting, actingErr := readFrom(holon.ActAs(ctx, "bob", holon.WithActor("onboarding")), shared)
 		appOnly, appErr := readFrom(holon.AsApp(ctx), shared)

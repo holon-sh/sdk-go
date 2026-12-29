@@ -31,8 +31,8 @@
 //
 // # Who called
 //
-// A function learns who called it from [Context], from [SignedIn] if they must be signed in, or from [Owner] for a name
-// under which to keep what belongs to them.
+// A function learns who is signed in from [SignedIn], which app called it from [Context], and a name under which to keep
+// what belongs to them from [Owner].
 //
 // # Tasks
 //
