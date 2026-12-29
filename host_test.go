@@ -256,7 +256,6 @@ func startPeer(t *testing.T) *mcp.Server {
 
 type inspection struct {
 	Context string      `json:"context"`
-	Claims  string      `json:"claims"`
 	Leaked  []string    `json:"leaked"`
 	Peer    credentials `json:"peer"`
 	Acting  credentials `json:"acting"`
@@ -289,12 +288,8 @@ func TestRequestContext(t *testing.T) {
 				leaked = append(leaked, name)
 			}
 		}
-		p, _ := holon.Context(ctx).Principal()
-		identity, _ := json.Marshal(map[string]any{"principal": p, "caller": holon.Context(ctx).Caller})
-		parsed := ""
-		if p != nil {
-			parsed = p.Name + "|" + p.Email + "|" + p.PreferredUsername
-		}
+		principal, _ := holon.Context(ctx).Principal()
+		identity, _ := json.Marshal(map[string]any{"principal": principal, "caller": holon.Context(ctx).Caller})
 		peer, err := readFrom(ctx, shared)
 		acting, actingErr := readFrom(holon.ActAs(ctx, "bob", holon.WithActor("onboarding")), shared)
 		appOnly, appErr := readFrom(holon.AsApp(ctx), shared)
@@ -302,13 +297,13 @@ func TestRequestContext(t *testing.T) {
 		case retained <- context.WithoutCancel(ctx):
 		default:
 		}
-		return nil, inspection{Context: string(identity), Claims: parsed, Leaked: leaked, Peer: peer, Acting: acting, AppOnly: appOnly}, errors.Join(err, actingErr, appErr)
+		return nil, inspection{Context: string(identity), Leaked: leaked, Peer: peer, Acting: acting, AppOnly: appOnly}, errors.Join(err, actingErr, appErr)
 	})
 	const reporter = "session/reporter"
 	person := `{"iss":"urn:holon:identity","exp":4102444800,"sub_id":{"format":"iss_sub","iss":"issuer","sub":"user"},"client_id":"client",` +
-		`"scope":"read write","act":{"sub":"agent"},"tctx":{"session":"uid","claims":{"name":"Ada","email":"ada@example.com","preferred_username":"ada","custom":{"values":[1,null]}}}}`
+		`"scope":"read write","act":{"sub":"agent"},"tctx":{"session":"uid","claims":{"email":"ada@example.com","custom":{"values":[1,null]}}}}`
 	user := `{"issuer":"issuer","subject":"user","clientId":"client","scopes":["read","write"],` +
-		`"claims":{"custom":{"values":[1,null]},"email":"ada@example.com","name":"Ada","preferred_username":"ada"},"actor":{"sub":"agent"}}`
+		`"claims":{"custom":{"values":[1,null]},"email":"ada@example.com"},"actor":{"sub":"agent"}}`
 	reporting := `{"app":"reporter","session":"session"}`
 	anonymous := `{"principal":null,"caller":null}`
 	subject := strings.Repeat("u", 9000)
@@ -323,18 +318,16 @@ func TestRequestContext(t *testing.T) {
 		hosted.Handler(false).ServeHTTP(w, r)
 	}))
 	defer wrapped.Close()
-	const adaClaims = "Ada|ada@example.com|ada"
 	for _, tc := range []struct {
-		name, origin, path, context, caller, identity, claims string
+		name, origin, path, context, caller, identity string
 	}{
-		{"app for a signed-in person", platformOrigin, "/mcp/app", token(person), reporter, `{"principal":` + user + `,"caller":` + reporting + `}`, adaClaims},
-		{"production caller", platformOrigin, "/mcp", "", "production/reporter", `{"principal":null,"caller":{"app":"reporter","session":"production"}}`, ""},
-		{"signed-out person", platformOrigin, "/mcp", token(`{"iss":"urn:holon:identity","exp":4102444800,"sub":"workload","scope":"","tctx":{"session":"uid"}}`), "", anonymous, ""},
-		{"16 KiB context", platformOrigin, "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`, adaClaims},
-		{"actor that is null", platformOrigin, "/mcp", token(strings.Replace(person, `{"sub":"agent"}`, "null", 1)), "", `{"principal":` + strings.Replace(user, `,"actor":{"sub":"agent"}`, "", 1) + `,"caller":null}`, adaClaims},
-		{"outside Holon", localOrigin, "/mcp", token(person), reporter, anonymous, ""},
-		{"behind middleware that sets lowercase keys", wrapped.URL, "/mcp", token(person), reporter, anonymous, ""},
-		{"non-string and absent claims", platformOrigin, "/mcp", token(`{"sub_id":{"iss":"issuer","sub":"user"},"tctx":{"claims":{"name":123,"email":null}}}`), "", `{"principal":{"issuer":"issuer","subject":"user","clientId":"","scopes":[],"claims":{"email":null,"name":123}},"caller":null}`, "||"},
+		{"app for a signed-in person", platformOrigin, "/mcp/app", token(person), reporter, `{"principal":` + user + `,"caller":` + reporting + `}`},
+		{"production caller", platformOrigin, "/mcp", "", "production/reporter", `{"principal":null,"caller":{"app":"reporter","session":"production"}}`},
+		{"signed-out person", platformOrigin, "/mcp", token(`{"iss":"urn:holon:identity","exp":4102444800,"sub":"workload","scope":"","tctx":{"session":"uid"}}`), "", anonymous},
+		{"16 KiB context", platformOrigin, "/mcp", large, "", `{"principal":` + strings.Replace(user, `"subject":"user"`, `"subject":"`+subject+`"`, 1) + `,"caller":null}`},
+		{"actor that is null", platformOrigin, "/mcp", token(strings.Replace(person, `{"sub":"agent"}`, "null", 1)), "", `{"principal":` + strings.Replace(user, `,"actor":{"sub":"agent"}`, "", 1) + `,"caller":null}`},
+		{"outside Holon", localOrigin, "/mcp", token(person), reporter, anonymous},
+		{"behind middleware that sets lowercase keys", wrapped.URL, "/mcp", token(person), reporter, anonymous},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			retained = make(chan context.Context, 1)
@@ -354,8 +347,8 @@ func TestRequestContext(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !sameJSON(got.Context, tc.identity) || got.Claims != tc.claims || len(got.Leaked) != 0 {
-				t.Errorf("request: %.300s, claims %q (want %q), leaked %v", got.Context, got.Claims, tc.claims, got.Leaked)
+			if !sameJSON(got.Context, tc.identity) || len(got.Leaked) != 0 {
+				t.Errorf("request: %.300s, leaked %v", got.Context, got.Leaked)
 			}
 			forwarded := ""
 			if tc.origin == platformOrigin {
@@ -476,15 +469,17 @@ func TestPeerCalls(t *testing.T) {
 	if _, err := readFrom(t.Context(), open(t, "missing")); !errors.Is(err, holon.ErrNotBound) {
 		t.Errorf("unbound dependency: %v", err)
 	}
-	session := open(t, "peer", intercept(func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
-		var closed atomic.Bool
-		r = r.Clone(r.Context())
-		r.Body = &closing{ReadCloser: r.Body, close: func() { closed.Store(true) }}
-		response, err := next.RoundTrip(r)
-		if err != nil && !closed.Load() {
-			t.Errorf("refused with its body open: %v", err)
-		}
-		return response, err
+	session := open(t, "peer", holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
+		return roundTrip(func(r *http.Request) (*http.Response, error) {
+			var closed atomic.Bool
+			r = r.Clone(r.Context())
+			r.Body = &closing{ReadCloser: r.Body, close: func() { closed.Store(true) }}
+			response, err := next.RoundTrip(r)
+			if err != nil && !closed.Load() {
+				t.Errorf("refused with its body open: %v", err)
+			}
+			return response, err
+		})
 	}))
 	if _, err := mcp.CallCustomMethod[*mcp.CallToolParamsRaw, *mcp.CallToolResult](t.Context(), session, "tools/call", &mcp.CallToolParamsRaw{Name: "read"}); err == nil || !strings.Contains(err.Error(), "cannot check") {
 		t.Errorf("a call that cannot be checked: %v", err)
@@ -511,13 +506,15 @@ func TestPeerCalls(t *testing.T) {
 	})
 	eliciting := open(t, "peer", holon.WithElicitation(func(_ context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"size": "M"}}, nil
-	}), intercept(func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil || bytes.Contains(body, []byte(`"requestState":""`)) {
-			t.Errorf("sent a state that the app never gave: %s, %v", body, err)
-		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		return next.RoundTrip(r)
+	}), holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
+		return roundTrip(func(r *http.Request) (*http.Response, error) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil || bytes.Contains(body, []byte(`"requestState":""`)) {
+				t.Errorf("sent a state that the app never gave: %s, %v", body, err)
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			return next.RoundTrip(r)
+		})
 	}))
 	if res, err := eliciting.CallTool(t.Context(), &mcp.CallToolParams{Name: "ask", Arguments: map[string]any{}}); err != nil || res.NeedsInput() {
 		t.Errorf("elicitation handler did not complete: %+v, %v", res, err)
@@ -530,12 +527,14 @@ func TestPeerCalls(t *testing.T) {
 	defer moved.Close()
 	t.Setenv("MOVED_MCP_URL", moved.URL+"/mcp")
 	var seen atomic.Int32
-	moving := open(t, "moved", intercept(func(r *http.Request, next http.RoundTripper) (*http.Response, error) {
-		response, err := next.RoundTrip(r)
-		if err == nil {
-			seen.Store(int32(response.StatusCode))
-		}
-		return response, err
+	moving := open(t, "moved", holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
+		return roundTrip(func(r *http.Request) (*http.Response, error) {
+			response, err := next.RoundTrip(r)
+			if err == nil {
+				seen.Store(int32(response.StatusCode))
+			}
+			return response, err
+		})
 	}))
 	if _, err := moving.ListTools(t.Context(), nil); err == nil || followed.Load() || seen.Load() != http.StatusTemporaryRedirect {
 		t.Errorf("redirect followed or unseen: %v, saw %d", err, seen.Load())
@@ -854,12 +853,6 @@ func TestShutdown(t *testing.T) {
 			}
 		})
 	}
-}
-
-func intercept(fn func(*http.Request, http.RoundTripper) (*http.Response, error)) holon.ConnectOption {
-	return holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
-		return roundTrip(func(r *http.Request) (*http.Response, error) { return fn(r, next) })
-	})
 }
 
 type roundTrip func(*http.Request) (*http.Response, error)

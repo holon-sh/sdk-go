@@ -52,13 +52,17 @@ type Principal struct {
 	ClientID string `json:"clientId"`
 	// Scopes are the OAuth scopes the request was granted.
 	Scopes []string `json:"scopes"`
-	// Name, Email, and PreferredUsername are the standard OIDC string claims parsed from Claims, or empty if absent or non-string.
-	Name, Email, PreferredUsername string `json:"-"`
-	// Claims are further claims about the principal, including custom claims, as raw JSON by name.
+	// Claims are further claims about the principal, such as email, as raw JSON by name.
 	Claims map[string]json.RawMessage `json:"claims"`
 	// Actor is the act claim of RFC 8693 §4.1 as a raw JSON object, which names the party acting for the principal. It
 	// is nil if there is none.
 	Actor json.RawMessage `json:"actor,omitempty"`
+}
+
+// Claim returns the string claim called name, or "" if there is none.
+func (p *Principal) Claim(name string) (value string) {
+	_ = json.Unmarshal(p.Claims[name], &value)
+	return value
 }
 
 // Caller is the app of the same session that made a request. A lifecycle hook's job calls as its app.
@@ -141,32 +145,9 @@ var (
 	qvalue = regexp.MustCompile(`^(0(\.[0-9]{0,3})?|1(\.0{0,3})?)$`)
 )
 
-func stringClaim(claims map[string]json.RawMessage, key string) (s string) {
-	if raw := claims[key]; len(raw) > 0 {
-		_ = jsonv2.Unmarshal(raw, &s)
-	}
-	return s
-}
-
 func admit(r *http.Request) (*requestScope, bool) {
 	tokens, callers := r.Header.Values(txnTokenHeader), r.Header.Values(runtimecontract.CallerHeader)
 	if len(tokens) > 1 || len(callers) > 1 {
-		return nil, false
-	}
-	scope := &requestScope{}
-	if len(callers) == 1 {
-		session, app, ok := runtimecontract.ParseCallerHeader(callers[0])
-		if !ok {
-			return nil, false
-		}
-		scope.identity.Caller = &Caller{App: app, Session: session}
-	}
-	if len(tokens) == 0 {
-		return scope, true
-	}
-	scope.token = tokens[0]
-	form := tokenForm.FindStringSubmatch(scope.token)
-	if form == nil {
 		return nil, false
 	}
 	var claims *struct {
@@ -182,25 +163,39 @@ func admit(r *http.Request) (*requestScope, bool) {
 			Claims map[string]json.RawMessage `json:"claims"`
 		} `json:"tctx"`
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(form[1])
-	if err != nil || jsonv2.Unmarshal(payload, &claims) != nil || claims == nil {
-		return nil, false
-	}
-	if claims.Exp != 0 {
-		scope.expiresAt = time.Unix(int64(claims.Exp), 0)
-	}
-	if id := claims.SubjectID; id != nil {
-		if id.Issuer == "" || id.Subject == "" || claims.Actor != nil && claims.Actor.Kind() != jsontext.KindBeginObject {
+	scope := &requestScope{}
+	if len(tokens) == 1 {
+		scope.token = tokens[0]
+		form := tokenForm.FindStringSubmatch(scope.token)
+		if form == nil {
 			return nil, false
 		}
-		extra := claims.Context.Claims
-		scope.identity.principal = &Principal{
-			Issuer: id.Issuer, Subject: id.Subject, ClientID: claims.ClientID, Claims: extra,
-			Scopes: strings.FieldsFunc(claims.Scope, func(char rune) bool { return char == ' ' }),
-			Name:   stringClaim(extra, "name"), Email: stringClaim(extra, "email"), PreferredUsername: stringClaim(extra, "preferred_username"),
+		payload, err := base64.RawURLEncoding.DecodeString(form[1])
+		if err != nil || jsonv2.Unmarshal(payload, &claims) != nil || claims == nil {
+			return nil, false
 		}
-		if claims.Actor != nil {
-			scope.identity.principal.Actor = *claims.Actor
+		if claims.Exp != 0 {
+			scope.expiresAt = time.Unix(int64(claims.Exp), 0)
+		}
+	}
+	if len(callers) == 1 {
+		session, app, ok := runtimecontract.ParseCallerHeader(callers[0])
+		if !ok {
+			return nil, false
+		}
+		scope.identity.Caller = &Caller{App: app, Session: session}
+	}
+	if claims != nil && claims.SubjectID != nil {
+		id, actor := claims.SubjectID, claims.Actor
+		if id.Issuer == "" || id.Subject == "" || actor != nil && actor.Kind() != jsontext.KindBeginObject {
+			return nil, false
+		}
+		scope.identity.principal = &Principal{
+			Issuer: id.Issuer, Subject: id.Subject, ClientID: claims.ClientID, Claims: claims.Context.Claims,
+			Scopes: strings.FieldsFunc(claims.Scope, func(char rune) bool { return char == ' ' }),
+		}
+		if actor != nil {
+			scope.identity.principal.Actor = *actor
 		}
 	}
 	return scope, true
