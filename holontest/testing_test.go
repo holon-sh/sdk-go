@@ -193,35 +193,20 @@ func TestListedTools(t *testing.T) {
 }
 
 func TestCallsCarryIdentity(t *testing.T) {
-	type identity struct {
-		Principal *holon.Principal
-		Caller    *holon.Caller
-	}
 	app := newApp()
-	whoami := app.Fn.Read("whoami", "Who is calling?", func(ctx context.Context, _ struct{}) (string, error) {
-		who := holon.Context(ctx)
-		principal, _ := who.Principal()
-		text, err := json.Marshal(identity{principal, who.Caller})
-		return string(text), err
+	whoami := app.Fn.Read("whoami", "Who is calling?", func(ctx context.Context, _ struct{}) (*holon.Principal, error) {
+		return holon.Context(ctx).Principal()
 	})
 	principal := holon.Principal{
 		Issuer: "https://auth.example", Subject: "ada", ClientID: "cli", Scopes: []string{"read", "write"},
 		Claims: map[string]json.RawMessage{"name": json.RawMessage(`"Ada"`)}, Actor: json.RawMessage(`{"sub":"agent"}`),
 	}
-	caller := &holon.Caller{App: "web", Session: "s1"}
 	ada := holontest.New(t, app, holontest.WithPrincipal(principal), holontest.FromCaller("s1", "web"))
-	for name, tc := range map[string]struct {
-		client *holontest.Client
-		want   identity
-	}{
-		"principal": {ada, identity{&principal, caller}},
-		"anonymous": {ada.With(holontest.As("")), identity{nil, caller}},
-	} {
-		text, err := holontest.Call(t.Context(), tc.client, whoami, struct{}{})
-		var got identity
-		if err := errors.Join(err, json.Unmarshal([]byte(text), &got)); err != nil || !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("%s = %s, %v", name, text, err)
-		}
+	if got, err := holontest.Call(t.Context(), ada, whoami, struct{}{}); err != nil || !reflect.DeepEqual(got, &principal) {
+		t.Errorf("principal = %+v, %v", got, err)
+	}
+	if _, err := holontest.Call(t.Context(), ada.With(holontest.As("")), whoami, struct{}{}); err == nil || err.Error() != "Sign in first." {
+		t.Errorf("anonymous: %v", err)
 	}
 	if text, err := holontest.Call(t.Context(), ada.With(holontest.FromCaller("", "web")), whoami, struct{}{}); err == nil {
 		t.Errorf("an app without a session called as %s", text)
@@ -537,14 +522,11 @@ func TestErrors(t *testing.T) {
 func removal(app *holon.App) *holon.WriteFn[order, order] {
 	return app.Fn.Write("remove", "Remove.",
 		func(ctx context.Context, in order) (order, error) {
-			principal, err := holon.Context(ctx).Principal()
-			if err != nil {
-				return order{}, err
-			}
+			principal, _ := holon.Context(ctx).Principal()
 			return order{ID: in.ID + " for " + string(principal.Subject)}, ctx.Err()
 		}).
 		Confirm(func(ctx context.Context, _ order) (holon.Question, error) {
-			if principal, err := holon.Context(ctx).Principal(); err != nil || principal.Subject != "ada" {
+			if principal, _ := holon.Context(ctx).Principal(); principal.Subject != "ada" {
 				return holon.Question{}, &holon.ToolError{Message: "You have no such order."}
 			}
 			return holon.Ask("Remove it?"), nil

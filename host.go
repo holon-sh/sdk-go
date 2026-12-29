@@ -81,11 +81,12 @@ type Binding = protocol.Binding
 // the TCP ports to allow on it, of which there must be at least one.
 type EgressDestination = protocol.EgressDestination
 
-// RequestContext says who made a request. Caller is nil for one that no app made, and when an app whose server.json says
-// reach: person acts for the person, with [ActAs], on an app that it does not require. Then [Principal.Actor] names it.
+// RequestContext says who made a request. Principal fails for one that is not signed in. Caller is nil for one no app
+// made. Caller is also nil when an app whose server.json says reach: person acts for the person, with [ActAs], on an app
+// that it does not require. Then [Principal.Actor] names it.
 type RequestContext struct {
-	Caller    *Caller `json:"caller"`
 	principal *Principal
+	Caller    *Caller `json:"caller"`
 }
 
 // Principal returns who is signed in, or a [ToolError] asking the caller to sign in first.
@@ -121,14 +122,13 @@ func Context(ctx context.Context) RequestContext {
 // asking the caller to sign in first.
 func Owner(ctx context.Context) (string, error) {
 	who := Context(ctx)
-	principal, err := who.Principal()
-	if err == nil {
-		return "user:" + principal.Issuer + ":" + string(principal.Subject), nil
+	if who.principal != nil {
+		return "user:" + who.principal.Issuer + ":" + string(who.principal.Subject), nil
 	}
 	if who.Caller != nil {
 		return who.Caller.Identifier()
 	}
-	return "", err
+	return "", &ToolError{Message: "Sign in first."}
 }
 
 var (
