@@ -211,13 +211,19 @@ func TestAppServe(t *testing.T) {
 	}
 }
 
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	logs, prev, out, flags := new(bytes.Buffer), slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev); log.SetOutput(out); log.SetFlags(flags) })
+	return logs
+}
+
 func TestAppServesHolonUIDistBundles(t *testing.T) {
 	dist := t.TempDir() + "/dist"
 	fromDir := orders(dist)
 	dirOrigin, _ := serving(t.Context(), t, fromDir.Serve)
-	logs, logger, output, flags := new(bytes.Buffer), slog.Default(), log.Writer(), log.Flags()
-	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(logger); log.SetOutput(output); log.SetFlags(flags) })
+	logs := captureLogs(t)
 	for _, stage := range []struct {
 		files       map[string]string
 		want, cause string

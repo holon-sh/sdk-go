@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
-	"log/slog"
 	"maps"
 	"net/http"
 	"reflect"
@@ -226,9 +224,7 @@ func TestTask(t *testing.T) {
 			t.Errorf("holontest.Call on task: %+v, %v", job, err)
 		}
 
-		logs, prev, out, flags := new(bytes.Buffer), slog.Default(), log.Writer(), log.Flags()
-		slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-		t.Cleanup(func() { slog.SetDefault(prev); log.SetOutput(out); log.SetFlags(flags) })
+		logs := captureLogs(t)
 		app.set("sf", holon.TaskState{Status: holon.TaskFailed, Message: "The disk is full."})
 		late := task.Cancel(t.Context())
 		if st, err := task.Status(t.Context()); late != nil || err != nil || st.Status != holon.TaskFailed || st.Message != "The disk is full." {

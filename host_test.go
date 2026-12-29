@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
-	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -419,9 +417,7 @@ func TestRequestContext(t *testing.T) {
 	t.Run("errors log under trace ID", func(t *testing.T) {
 		var toolErr error
 		hosted.Fn.Read("fail", "Fail.", func(context.Context, struct{}) (string, error) { return "", toolErr })
-		logs, prev, out, flags := new(bytes.Buffer), slog.Default(), log.Writer(), log.Flags()
-		slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
-		t.Cleanup(func() { slog.SetDefault(prev); log.SetOutput(out); log.SetFlags(flags) })
+		logs := captureLogs(t)
 
 		const trace = "0af7651916cd43dd8448eb211c80319c"
 		traced := http.Header{"Traceparent": {"00-" + trace + "-b7ad6b7169203331-01"}}
