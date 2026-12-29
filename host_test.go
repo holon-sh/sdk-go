@@ -548,7 +548,7 @@ func TestPeerCalls(t *testing.T) {
 		}, nil
 	})
 	for _, tc := range []struct{ sub, want string }{{"alice", "alice#1"}, {"bob", "bob#2"}} {
-		if r, err := session.ReadResource(holon.ActAs(t.Context(), tc.sub), &mcp.ReadResourceParams{URI: "secret://item"}); err != nil || r.Contents[0].Text != tc.want {
+		if r, err := session.ReadResource(holon.ActAs(t.Context(), holon.Subject(tc.sub)), &mcp.ReadResourceParams{URI: "secret://item"}); err != nil || r.Contents[0].Text != tc.want {
 			t.Errorf("private read %s: %+v, %v", tc.sub, r, err)
 		}
 	}
