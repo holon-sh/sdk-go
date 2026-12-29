@@ -179,7 +179,8 @@ func (t *TaskFn[Job]) Update[Answer any](name, description string, fn func(conte
 			ID       string `json:"question_id"`
 			Question string `json:"question"`
 		}
-		if err := json.Unmarshal(held.arguments, &asked); err != nil || asked.ID != held.state.QuestionID || asked.Question != held.state.Question {
+		_ = json.Unmarshal(held.arguments, &asked)
+		if asked.ID != held.state.QuestionID || asked.Question != held.state.Question {
 			return another
 		}
 		return fn(ctx, held.job.(Job), answer)

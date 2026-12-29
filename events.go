@@ -216,9 +216,7 @@ func (a *App) pollEvents(ctx context.Context, session *mcp.ServerSession, asked 
 		var row struct {
 			ID json.RawMessage `json:"id"`
 		}
-		if err := json.Unmarshal(data, &row); err != nil {
-			return nil, err
-		}
+		_ = json.Unmarshal(data, &row)
 		if json.Unmarshal(row.ID, &answer.Cursor) != nil {
 			answer.Cursor = string(row.ID) // integer
 		}
