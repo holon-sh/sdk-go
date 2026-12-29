@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -329,42 +328,4 @@ func decodeAndValidate[In any](ctx context.Context, validateRaw func(json.RawMes
 		err = &ToolError{Message: "Input validation error: " + err.Error()}
 	}
 	return in, err
-}
-
-// outputOptions write nil values as {}, [] or "" rather than null, because output schemas declare maps as objects and
-// non-pointer slices as arrays (or strings for []byte).
-var outputOptions = jsonv2.JoinOptions(json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
-
-// output is how callers get a value that a function returns.
-type output struct {
-	kind     string
-	schema   any
-	validate func(json.RawMessage) error
-}
-
-func (o output) pack(ctx context.Context, out any) (*mcp.CallToolResult, error) {
-	if returned, ok := out.(file.File); ok {
-		return embedFile(ctx, returned)
-	}
-	if o.kind == "void" {
-		return &mcp.CallToolResult{Content: []mcp.Content{}, StructuredContent: map[string]any{"result": nil}}, nil
-	}
-	encoded, err := jsonv2.Marshal(out, outputOptions)
-	if err != nil {
-		return nil, err
-	}
-	text := string(encoded)
-	if o.kind == "value" {
-		encoded = []byte(`{"result":` + text + `}`)
-	}
-	if err := o.validate(encoded); err != nil {
-		return nil, fmt.Errorf("output validation error: %w", err)
-	}
-	if bare, ok := out.(string); ok {
-		text = bare
-	}
-	return &mcp.CallToolResult{
-		Content:           []mcp.Content{&mcp.TextContent{Text: text}},
-		StructuredContent: json.RawMessage(encoded),
-	}, nil
 }
