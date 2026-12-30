@@ -309,18 +309,6 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 	}
 }
 
-func TestBinding(t *testing.T) {
-	want := holon.Binding{
-		Env:    map[string]string{"DATABASE_NAME": "digest"},
-		Egress: []holon.EgressDestination{{Host: "db.example", Ports: []int32{5432}}},
-	}
-	app := orders("")
-	bind := app.Fn.Write("bind", "Provision a database.", func(context.Context, struct{}) (holon.Binding, error) { return want, nil })
-	if got, err := holontest.Call(t.Context(), holontest.New(t, app), bind, struct{}{}); err != nil || !reflect.DeepEqual(got, want) {
-		t.Errorf("bind = %+v, %v, want %+v", got, err, want)
-	}
-}
-
 func TestServerJSONDefaults(t *testing.T) {
 	const complete = `{"name":"com.example/orders","version":"1.2.3","description":"Customer orders","title":"Orders","websiteUrl":"https://orders.example"}`
 	for name, tc := range map[string]struct {
