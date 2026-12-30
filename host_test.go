@@ -469,6 +469,35 @@ func TestPeerCalls(t *testing.T) {
 	if _, err := readFrom(t.Context(), open(t, "missing")); !errors.Is(err, holon.ErrNotBound) {
 		t.Errorf("unbound dependency: %v", err)
 	}
+	var down atomic.Bool
+	apps := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Holon-Subject") != "" {
+			t.Errorf("asked where an app is as somebody: %v", r.Header)
+		}
+		switch {
+		case down.Load():
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case r.Method+r.URL.Path == "GET/undeclared/mcp":
+			http.Redirect(w, r, os.Getenv("PEER_MCP_URL"), http.StatusTemporaryRedirect)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer apps.Close()
+	t.Setenv("HOLON_APPS_URL", apps.URL)
+	t.Setenv("UNDECLARED_MCP_TOKEN", "secret")
+	if _, err := readFrom(t.Context(), open(t, "missing")); !errors.Is(err, holon.ErrNotBound) {
+		t.Errorf("an app that Holon does not know: %v", err)
+	}
+	undeclared, alice := open(t, "undeclared"), holon.ActAs(t.Context(), "alice")
+	down.Store(true)
+	if _, err := readFrom(alice, undeclared); err == nil || errors.Is(err, holon.ErrNotBound) {
+		t.Errorf("Holon cannot say where an app is: %v", err)
+	}
+	down.Store(false)
+	if got, err := readFrom(alice, undeclared); err != nil || got != (credentials{Subject: "alice"}) {
+		t.Errorf("an app that only Holon says the address of: %+v, %v", got, err)
+	}
 	session := open(t, "peer", holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
 		return roundTrip(func(r *http.Request) (*http.Response, error) {
 			var closed atomic.Bool

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -37,8 +38,8 @@ var direct = &http.Transport{
 	ExpectContinueTimeout: 1 * time.Second,
 }
 
-// ErrNotBound is the error a call wraps when the environment names no endpoint for a dependency. That is so when the holon
-// command starts an app only to read its functions, so an app must not exit on it.
+// ErrNotBound is the error a call wraps when neither the environment nor Holon names an endpoint for a dependency. That is
+// so when the holon command starts an app only to read its functions, so an app must not exit on it.
 var ErrNotBound error = refusal{errors.New("not bound")}
 
 // ConnectOption configures [Connect].
@@ -71,8 +72,9 @@ func (s single) GetSession() mcp.Session { return s.session }
 
 // Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
 // endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
-// "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset, as when Holon starts the app to read
-// its functions, each call returns an error that wraps [ErrNotBound].
+// "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset, name can be any other app of the
+// session, and each call asks Holon where it is. If Holon knows no such app, or starts this app only to read its functions,
+// each call returns an error that wraps [ErrNotBound].
 // Holon serves the events of an app, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at the endpoint if that
 // is unset.
 //
@@ -82,12 +84,13 @@ func (s single) GetSession() mcp.Session { return s.session }
 // tool that does more than the function declares returns an error. Resource subscriptions are not supported.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
-	endpoint, unbound := os.Getenv(variable), error(nil)
+	endpoint, transport := os.Getenv(variable), peerTransport{}
 	if endpoint == "" {
-		endpoint, unbound = "http://unbound.invalid", fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, variable)
+		endpoint, transport.ask = "http://unbound.invalid/"+url.PathEscape(name), &name
+	} else {
+		transport.token = os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
 	}
-	token := os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
-	options := connecting{http: peerTransport{token: token, unbound: unbound}, effects: &effects}
+	options := connecting{http: transport, effects: &effects}
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -336,8 +339,32 @@ func AsApp(ctx context.Context) context.Context {
 }
 
 type peerTransport struct {
-	token   string
-	unbound error
+	token string
+	ask   *string
+}
+
+func locate(ctx context.Context, name string) (*url.URL, error) {
+	unbound := fmt.Errorf("dependency %q is %w: set %s", name, ErrNotBound, protocol.DependencyEnvName(name))
+	apps := os.Getenv(appsURLEnv)
+	if apps == "" {
+		return nil, unbound
+	}
+	r, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(apps, "/")+"/"+url.PathEscape(name)+protocol.MCPPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := direct.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	response.Body.Close()
+	switch {
+	case response.StatusCode == http.StatusTemporaryRedirect:
+		return response.Location()
+	case response.StatusCode < http.StatusInternalServerError:
+		return nil, unbound
+	}
+	return nil, fmt.Errorf("asking where app %q is: %s", name, response.Status)
 }
 
 func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -349,9 +376,14 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if scope != nil && r.Header.Get("Traceparent") == "" {
 		maps.Copy(r.Header, scope.trace)
 	}
+	if t.ask != nil && ctx.Value(holonKey{}) != true {
+		at, err := locate(ctx, *t.ask)
+		if err != nil {
+			return refuse(r, err)
+		}
+		r.URL, r.Host = at, at.Host
+	}
 	switch {
-	case t.unbound != nil:
-		return refuse(r, t.unbound)
 	case as != nil && as.asApp:
 	case as != nil:
 		if as.subject == "" {
