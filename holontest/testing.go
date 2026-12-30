@@ -60,7 +60,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const unsignedJWTHeader = "eyJhbGciOiJub25lIn0" // {"alg":"none"}
+const (
+	unsignedJWTHeader = "eyJhbGciOiJub25lIn0" // {"alg":"none"}
+	txnTokenHeader    = "Txn-Token"
+)
 
 // Option configures a test Client.
 type Option func(*Client)
@@ -139,35 +142,49 @@ func (c *Client) inject(r *http.Request) (*http.Request, error) {
 	if c.caller != (holon.Caller{}) {
 		r.Header.Set(runtimecontract.CallerHeader, runtimecontract.FormatCallerHeader(c.caller.Session, c.caller.App))
 	}
-	if len(r.Header.Values("Txn-Token")) > 0 {
+	if len(r.Header.Values(txnTokenHeader)) > 0 {
 		return r, nil
 	}
 	p := c.principal
 	if sub := strings.TrimSpace(r.Header.Get(runtimecontract.SubjectHeader)); sub != "" {
 		p = holon.Principal{Issuer: p.Issuer, Subject: holon.Subject(sub), ClientID: p.ClientID}
 		if actor := strings.TrimSpace(r.Header.Get(runtimecontract.ActorHeader)); actor != "" {
-			p.Actor, _ = json.Marshal(map[string]string{"sub": actor})
+			p.Actor, _ = json.Marshal(struct {
+				Sub string `json:"sub"`
+			}{actor})
 		}
 	}
 	if p.Subject == "" {
 		return r, nil
 	}
-	claims := map[string]any{
-		"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": string(p.Subject)},
-		"client_id": cmp.Or(p.ClientID, "holon-testing"),
-		"scope":     strings.Join(p.Scopes, " "),
+	type subID struct {
+		Format string        `json:"format"`
+		Issuer string        `json:"iss"`
+		Sub    holon.Subject `json:"sub"`
+	}
+	type tctx struct {
+		Claims map[string]json.RawMessage `json:"claims"`
+	}
+	claims := struct {
+		SubID    subID           `json:"sub_id"`
+		ClientID string          `json:"client_id"`
+		Scope    string          `json:"scope"`
+		Context  *tctx           `json:"tctx,omitempty"`
+		Actor    json.RawMessage `json:"act,omitempty"`
+	}{
+		SubID:    subID{Format: "iss_sub", Issuer: cmp.Or(p.Issuer, "https://issuer.test"), Sub: p.Subject},
+		ClientID: cmp.Or(p.ClientID, "holon-testing"),
+		Scope:    strings.Join(p.Scopes, " "),
+		Actor:    p.Actor,
 	}
 	if len(p.Claims) > 0 {
-		claims["tctx"] = map[string]any{"claims": p.Claims}
-	}
-	if len(p.Actor) > 0 {
-		claims["act"] = p.Actor
+		claims.Context = &tctx{Claims: p.Claims}
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
 		return nil, err
 	}
-	r.Header.Set("Txn-Token", unsignedJWTHeader+"."+base64.RawURLEncoding.EncodeToString(payload)+".test")
+	r.Header.Set(txnTokenHeader, unsignedJWTHeader+"."+base64.RawURLEncoding.EncodeToString(payload)+".test")
 	return r, nil
 }
 
