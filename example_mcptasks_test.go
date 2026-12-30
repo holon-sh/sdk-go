@@ -13,7 +13,7 @@ import (
 // An app that calls tools it knows only by name, as an engine for workflows does, keeps the ID of a task, so that it
 // can ask about the task later, also from another process.
 func ExampleMCPTasks() {
-	ctx := context.Background() // No request, so these calls are the app's own.
+	ctx := context.Background()
 	session, err := holon.Connect(ctx, "agent")
 	if err != nil {
 		log.Fatal(err)
