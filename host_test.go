@@ -293,8 +293,8 @@ func TestRequestContext(t *testing.T) {
 		principal, _ := holon.Context(ctx).Principal()
 		identity, _ := json.Marshal(map[string]any{"principal": principal, "caller": holon.Context(ctx).Caller})
 		peer, err := readFrom(ctx, shared)
-		acting, actingErr := readFrom(holon.OnBehalfOf(ctx, "bob", holon.WithActor("onboarding")), shared)
-		appOnly, appErr := readFrom(holon.OnOwnBehalf(ctx), shared)
+		acting, actingErr := readFrom(holon.WithSubject(ctx, "bob", holon.WithActor("onboarding")), shared)
+		appOnly, appErr := readFrom(holon.WithSubject(ctx, ""), shared)
 		select {
 		case retained <- context.WithoutCancel(ctx):
 		default:
@@ -374,11 +374,11 @@ func TestRequestContext(t *testing.T) {
 			} else if err != nil || late != (credentials{Authorization: "Bearer peer-secret"}) {
 				t.Errorf("peer call after standalone/anonymous request: %+v, %v", late, err)
 			}
-			if lateApp, err := readFrom(holon.OnOwnBehalf(lateCtx), shared); err != nil || lateApp != (credentials{Authorization: "Bearer peer-secret"}) {
-				t.Errorf("OnOwnBehalf after ended request: %+v, %v", lateApp, err)
+			if lateApp, err := readFrom(holon.WithSubject(lateCtx, ""), shared); err != nil || lateApp != (credentials{Authorization: "Bearer peer-secret"}) {
+				t.Errorf("call as app after ended request: %+v, %v", lateApp, err)
 			}
-			if lateAct, err := readFrom(holon.OnBehalfOf(lateCtx, "bob"), shared); err != nil || lateAct != (credentials{Subject: "bob", Authorization: "Bearer peer-secret"}) {
-				t.Errorf("OnBehalfOf after ended request: %+v, %v", lateAct, err)
+			if lateAct, err := readFrom(holon.WithSubject(lateCtx, "bob"), shared); err != nil || lateAct != (credentials{Subject: "bob", Authorization: "Bearer peer-secret"}) {
+				t.Errorf("call for bob after ended request: %+v, %v", lateAct, err)
 			}
 		})
 	}
@@ -512,7 +512,7 @@ func TestPeerCalls(t *testing.T) {
 	for _, tc := range []struct{ secret, want string }{{"", ""}, {"secret", "Bearer secret"}} {
 		t.Setenv("PEER_MCP_TOKEN", tc.secret)
 		s := open(t, "peer")
-		for _, ctx := range []context.Context{t.Context(), holon.OnOwnBehalf(t.Context())} {
+		for _, ctx := range []context.Context{t.Context(), holon.WithSubject(t.Context(), "")} {
 			if got, err := readFrom(ctx, s); err != nil || got != (credentials{Authorization: tc.want}) {
 				t.Errorf("call outside a request with token %q: %+v, %v", tc.secret, got, err)
 			}
@@ -541,7 +541,7 @@ func TestPeerCalls(t *testing.T) {
 	if _, err := readFrom(t.Context(), open(t, "missing")); !errors.Is(err, holon.ErrNotBound) {
 		t.Errorf("an app that Holon does not know: %v", err)
 	}
-	undeclared, alice := open(t, "undeclared"), holon.OnBehalfOf(t.Context(), "alice")
+	undeclared, alice := open(t, "undeclared"), holon.WithSubject(t.Context(), "alice")
 	down.Store(true)
 	if _, err := readFrom(alice, undeclared); err == nil || errors.Is(err, holon.ErrNotBound) {
 		t.Errorf("Holon cannot say where an app is: %v", err)
@@ -565,8 +565,13 @@ func TestPeerCalls(t *testing.T) {
 	if _, err := mcp.CallCustomMethod[*mcp.CallToolParamsRaw, *mcp.CallToolResult](t.Context(), session, "tools/call", &mcp.CallToolParamsRaw{Name: "read"}); err == nil || !strings.Contains(err.Error(), "cannot check") {
 		t.Errorf("a call that cannot be checked: %v", err)
 	}
-	if got, err := readFrom(holon.OnBehalfOf(t.Context(), "   "), session); err == nil {
-		t.Errorf("blank subject: %+v", got)
+	for name, ctx := range map[string]context.Context{
+		"blank subject":           holon.WithSubject(t.Context(), "   "),
+		"actor without a subject": holon.WithSubject(t.Context(), "", holon.WithActor("scheduler")),
+	} {
+		if got, err := readFrom(ctx, session); err == nil {
+			t.Errorf("%s: %+v", name, got)
+		}
 	}
 	_, err := session.Discover(t.Context(), nil)
 	if refused, ok := errors.AsType[*jsonrpc.Error](err); !ok || refused.Code != 1001 {
@@ -630,7 +635,7 @@ func TestPeerCalls(t *testing.T) {
 		}, nil
 	})
 	for _, tc := range []struct{ sub, want string }{{"alice", "alice#1"}, {"bob", "bob#2"}} {
-		if r, err := session.ReadResource(holon.OnBehalfOf(t.Context(), holon.Subject(tc.sub)), &mcp.ReadResourceParams{URI: "secret://item"}); err != nil || r.Contents[0].Text != tc.want {
+		if r, err := session.ReadResource(holon.WithSubject(t.Context(), holon.Subject(tc.sub)), &mcp.ReadResourceParams{URI: "secret://item"}); err != nil || r.Contents[0].Text != tc.want {
 			t.Errorf("private read %s: %+v, %v", tc.sub, r, err)
 		}
 	}
@@ -651,7 +656,7 @@ func TestPeerCalls(t *testing.T) {
 	if listed, err := session.ListTools(t.Context(), nil); err != nil || len(listed.Tools) == 0 {
 		t.Errorf("peer's tools after a null entry: %+v, %v", listed, err)
 	}
-	_ = session.Subscribe(holon.OnBehalfOf(t.Context(), "alice"), &mcp.SubscribeParams{URI: "secret://item"})
+	_ = session.Subscribe(holon.WithSubject(t.Context(), "alice"), &mcp.SubscribeParams{URI: "secret://item"})
 	time.Sleep(30 * time.Millisecond)
 	if listenHits.Load() != 0 {
 		t.Errorf("subscriptions/listen reached peer %d times", listenHits.Load())
@@ -740,9 +745,9 @@ func TestPeerCallEndsWithItsRequest(t *testing.T) {
 	origin := httptest.NewServer(app.Handler(true))
 	defer origin.Close()
 	for name, acting := range map[string]func(context.Context) context.Context{
-		"caller":      func(ctx context.Context) context.Context { return ctx },
-		"onBehalfOf":  func(ctx context.Context) context.Context { return holon.OnBehalfOf(ctx, "alice") },
-		"onOwnBehalf": holon.OnOwnBehalf,
+		"caller": func(ctx context.Context) context.Context { return ctx },
+		"person": func(ctx context.Context) context.Context { return holon.WithSubject(ctx, "alice") },
+		"app":    func(ctx context.Context) context.Context { return holon.WithSubject(ctx, "") },
 	} {
 		app.Fn.Read(name, "Wait for the peer.", func(ctx context.Context, _ struct{}) (string, error) {
 			_, err := session.CallTool(acting(ctx), &mcp.CallToolParams{Name: "wait"})

@@ -88,9 +88,8 @@
 // They return a [Task] and an [Event], and are built on [Remote].
 // For a server without a generated client, [MCPTasks] has MCP's own task calls.
 //
-// A call is made on behalf of whoever made the request that ctx belongs to, until that request ends and for at most
-// five minutes. A ctx that belongs to no request makes calls on the app's own behalf. [OnBehalfOf] and [OnOwnBehalf]
-// choose someone else, or no one.
+// A call is made for whoever made the request that ctx belongs to, until that request ends and for at most five
+// minutes. A ctx that belongs to no request makes the app's own calls. [WithSubject] chooses someone else, or no one.
 //
 // # Testing
 //

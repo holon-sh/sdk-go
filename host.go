@@ -89,8 +89,8 @@ type Binding = protocol.Binding
 type EgressDestination = protocol.EgressDestination
 
 // RequestContext says who made a request. Principal fails for one that is not signed in. Caller is nil for one no app
-// made. Caller is also nil when an app whose server.json says reach: person acts for the person, with [OnBehalfOf], on an app
-// that it does not require. Then [Principal.Actor] names it.
+// made. Caller is also nil when an app whose server.json says reach: person acts for the person, with [WithSubject], on
+// an app that it does not require. Then [Principal.Actor] names it.
 type RequestContext struct {
 	principal *Principal
 	Caller    *Caller `json:"caller"`

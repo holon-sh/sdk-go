@@ -79,11 +79,10 @@ func (s single) GetSession() mcp.Session { return s.session }
 // Holon serves the events of an app, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at the endpoint if that
 // is unset.
 //
-// The session needs no closing. Each call is made on behalf of the [Principal] of the request its ctx belongs to, or on
-// this app's own behalf if there is none, unless ctx comes from [OnBehalfOf] or [OnOwnBehalf]. A call for a request's
-// Principal fails once that request has ended, so work that outlives the request needs one of those. A call from a
-// function declared on the app to a tool that does more than the function declares returns an error. Resource
-// subscriptions are not supported.
+// The session needs no closing. Each call is made for the [Principal] of the request its ctx belongs to, or as this app
+// alone if there is none, unless ctx comes from [WithSubject]. A call for a request's Principal fails once that request
+// has ended, so work that outlives the request needs WithSubject. A call from a function declared on the app to a tool
+// that does more than the function declares returns an error. Resource subscriptions are not supported.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
 	endpoint, transport := os.Getenv(variable), peerTransport{}
@@ -304,21 +303,23 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 type acting struct {
 	subject string
 	actor   string
-	own     bool
 }
 
 type actingKey struct{}
 
-// OnBehalfOfOption configures [OnBehalfOf].
-type OnBehalfOfOption func(*acting)
+// SubjectOption configures [WithSubject].
+type SubjectOption func(*acting)
 
-// OnBehalfOf returns a context in which calls to other apps are made on behalf of a person who need not be there, once
-// they have allowed it. subject is the [Principal.Subject] that the app read from an earlier request of theirs, and the
+// WithSubject returns a context in which calls to other apps are made for a person who need not be there, once they
+// have allowed it. subject is the [Principal.Subject] that the app read from an earlier request of theirs, and the
 // subject of [RFC 8693 §2.1]. Never take it from an input.
 //
+// If subject is "", the calls are made as this app alone, carrying no person. Use that for an answer that is the same
+// for everyone, and to watch or subscribe in the background.
+//
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
-func OnBehalfOf(ctx context.Context, subject Subject, opts ...OnBehalfOfOption) context.Context {
-	a := &acting{subject: strings.TrimSpace(string(subject))}
+func WithSubject(ctx context.Context, subject Subject, opts ...SubjectOption) context.Context {
+	a := &acting{subject: string(subject)}
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -327,20 +328,11 @@ func OnBehalfOf(ctx context.Context, subject Subject, opts ...OnBehalfOfOption) 
 
 // WithActor names app, when it is not this app, as the one acting for the subject, the actor of [RFC 8693 §2.1]. Its
 // server.json lets this app act for it with mayAct.
-// An empty app omits the actor header.
+// An empty app omits the actor header. A call with an actor and an empty subject fails.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
-func WithActor(app string) OnBehalfOfOption {
+func WithActor(app string) SubjectOption {
 	return func(a *acting) { a.actor = strings.TrimSpace(app) }
-}
-
-// OnOwnBehalf returns a context in which calls to other apps are made on this app's own behalf, carrying no person, as
-// [RFC 6749 §1.3.4] has a client act. A ctx that belongs to no request already makes such calls. Use it in one that
-// does: for an answer that is the same for everyone, and for work that goes on after the request.
-//
-// [RFC 6749 §1.3.4]: https://www.rfc-editor.org/rfc/rfc6749.html#section-1.3.4
-func OnOwnBehalf(ctx context.Context) context.Context {
-	return context.WithValue(ctx, actingKey{}, &acting{own: true})
 }
 
 type peerTransport struct {
@@ -389,25 +381,29 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.URL, r.Host = at, at.Host
 	}
 	switch {
-	case as != nil && as.own:
-	case as != nil:
-		if as.subject == "" {
-			return refuse(r, refusal{errors.New("OnBehalfOf needs the subject of a person")})
+	case as != nil && as.subject == "":
+		if as.actor != "" {
+			return refuse(r, refusal{errors.New("an actor needs a subject; pass one to holon.WithSubject")})
 		}
-		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
+	case as != nil:
+		subject := strings.TrimSpace(as.subject)
+		if subject == "" {
+			return refuse(r, refusal{errors.New("the subject passed to holon.WithSubject is blank")})
+		}
+		r.Header.Set(runtimecontract.SubjectHeader, subject)
 		if as.actor != "" {
 			r.Header.Set(runtimecontract.ActorHeader, as.actor)
 		}
 	case scope != nil && scope.token != "":
 		if scope.ended.Load() {
 			if scope.identity.principal != nil {
-				return refuse(r, refusal{errors.New("the request this call began in has ended; pass holon.OnBehalfOf or holon.OnOwnBehalf")})
+				return refuse(r, refusal{errors.New("the request this call began in has ended; pass holon.WithSubject")})
 			}
 			break
 		}
 		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
 			return refuse(r, &ToolError{
-				Message: "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with holon.OnBehalfOf or holon.OnOwnBehalf.",
+				Message: "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with holon.WithSubject.",
 				Cause:   refusal{errors.New("the caller's context has expired")},
 			})
 		}
