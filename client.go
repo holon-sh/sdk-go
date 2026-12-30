@@ -79,10 +79,10 @@ func (s single) GetSession() mcp.Session { return s.session }
 // Holon serves the events of an app, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at the endpoint if that
 // is unset.
 //
-// The session needs no closing. Each call is made for the [Principal] of the request its ctx belongs to, or as this app
-// alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal fails once that
-// request has ended, so work that outlives the request needs one of those. A call from a function declared on the app to a
-// tool that does more than the function declares returns an error. Resource subscriptions are not supported.
+// The session needs no closing. Each call is made for whoever made the request its ctx belongs to, and for nobody if ctx
+// belongs to no request, unless ctx comes from [ForPerson] or [ForNobody]. A call for a request's [Principal] fails once
+// that request has ended, so work that outlives the request needs one of those. A call from a function declared on the app
+// to a tool that does more than the function declares returns an error. Resource subscriptions are not supported.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
 	endpoint, transport := os.Getenv(variable), peerTransport{}
@@ -300,28 +300,29 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 	}
 }
 
-type acting struct {
+// calledFor says whom calls to other apps are for, in place of the caller of the request that ctx belongs to.
+type calledFor struct {
 	subject string
 	actor   string
-	asApp   bool
+	nobody  bool
 }
 
-type actingKey struct{}
+type calledForKey struct{}
 
-// ActAsOption configures [ActAs].
-type ActAsOption func(*acting)
+// ForPersonOption configures [ForPerson].
+type ForPersonOption func(*calledFor)
 
-// ActAs returns a context in which calls to other apps are made for a person who need not be there, once they have
+// ForPerson returns a context in which calls to other apps are made for a person who need not be there, once they have
 // allowed it. subject is the [Principal.Subject] that the app read from an earlier request of theirs, and the subject of
 // [RFC 8693 §2.1]. Never take it from an input.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
-func ActAs(ctx context.Context, subject Subject, opts ...ActAsOption) context.Context {
-	a := &acting{subject: strings.TrimSpace(string(subject))}
+func ForPerson(ctx context.Context, subject Subject, opts ...ForPersonOption) context.Context {
+	f := &calledFor{subject: strings.TrimSpace(string(subject))}
 	for _, opt := range opts {
-		opt(a)
+		opt(f)
 	}
-	return context.WithValue(ctx, actingKey{}, a)
+	return context.WithValue(ctx, calledForKey{}, f)
 }
 
 // WithActor names app, when it is not this app, as the one acting for the subject, the actor of [RFC 8693 §2.1]. Its
@@ -329,14 +330,15 @@ func ActAs(ctx context.Context, subject Subject, opts ...ActAsOption) context.Co
 // An empty app omits the actor header.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
-func WithActor(app string) ActAsOption {
-	return func(a *acting) { a.actor = strings.TrimSpace(app) }
+func WithActor(app string) ForPersonOption {
+	return func(f *calledFor) { f.actor = strings.TrimSpace(app) }
 }
 
-// AsApp returns a context in which calls to other apps are made as this app alone, carrying no person. Use it for an
-// answer that is the same for everyone, and to watch or subscribe in the background.
-func AsApp(ctx context.Context) context.Context {
-	return context.WithValue(ctx, actingKey{}, &acting{asApp: true})
+// ForNobody returns a context in which calls to other apps are this app's own, carrying no person. A ctx that belongs to
+// no request already makes such calls. Use it in one that does: for an answer that is the same for everyone, and for
+// work that goes on after the request.
+func ForNobody(ctx context.Context) context.Context {
+	return context.WithValue(ctx, calledForKey{}, &calledFor{nobody: true})
 }
 
 type peerTransport struct {
@@ -370,7 +372,7 @@ func locate(ctx context.Context, name string) (*url.URL, error) {
 
 func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	ctx := r.Context()
-	as, _ := ctx.Value(actingKey{}).(*acting)
+	whom, _ := ctx.Value(calledForKey{}).(*calledFor)
 	scope, _ := ctx.Value(scopeKey{}).(*requestScope)
 	r = r.Clone(ctx)
 	// A WithTransport wrapper may have set a trace (https://www.w3.org/TR/trace-context/) of its own.
@@ -385,25 +387,25 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.URL, r.Host = at, at.Host
 	}
 	switch {
-	case as != nil && as.asApp:
-	case as != nil:
-		if as.subject == "" {
-			return refuse(r, refusal{errors.New("ActAs needs the subject of a person")})
+	case whom != nil && whom.nobody:
+	case whom != nil:
+		if whom.subject == "" {
+			return refuse(r, refusal{errors.New("ForPerson needs the subject of a person")})
 		}
-		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
-		if as.actor != "" {
-			r.Header.Set(runtimecontract.ActorHeader, as.actor)
+		r.Header.Set(runtimecontract.SubjectHeader, whom.subject)
+		if whom.actor != "" {
+			r.Header.Set(runtimecontract.ActorHeader, whom.actor)
 		}
 	case scope != nil && scope.token != "":
 		if scope.ended.Load() {
 			if scope.identity.principal != nil {
-				return refuse(r, refusal{errors.New("the request this call began in has ended; pass holon.ActAs or holon.AsApp")})
+				return refuse(r, refusal{errors.New("the request this call began in has ended; pass holon.ForPerson or holon.ForNobody")})
 			}
 			break
 		}
 		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
 			return refuse(r, &ToolError{
-				Message: "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with holon.ActAs or holon.AsApp.",
+				Message: "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with holon.ForPerson or holon.ForNobody.",
 				Cause:   refusal{errors.New("the caller's context has expired")},
 			})
 		}

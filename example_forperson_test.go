@@ -13,7 +13,7 @@ import (
 func subscribers(ctx context.Context) ([]holon.Subject, error) { return nil, ctx.Err() }
 
 // Nobody's request is running when a daily report is due, so each call says whom it is for.
-func ExampleActAs() {
+func ExampleForPerson() {
 	ctx := context.Background()
 	reports, err := holon.Connect(ctx, "reports")
 	if err != nil {
@@ -26,7 +26,7 @@ func ExampleActAs() {
 			log.Print(err)
 		}
 		for _, subject := range subjects {
-			_, err := reports.CallTool(holon.ActAs(ctx, subject), &mcp.CallToolParams{Name: "send_report"})
+			_, err := reports.CallTool(holon.ForPerson(ctx, subject), &mcp.CallToolParams{Name: "send_report"})
 			if err != nil {
 				log.Print(err)
 			}
