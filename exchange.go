@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	// appsURLEnv is where Holon serves the events of the apps that this app requires, at /<app>/mcp. Everything else goes
+	// appsURLEnv is where Holon serves the events of each app and says where the app is, at /<app>/mcp. Everything else goes
 	// to the app itself.
 	appsURLEnv = "HOLON_APPS_URL"
 
