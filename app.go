@@ -29,6 +29,7 @@ import (
 	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -433,22 +434,6 @@ func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
 	}
 }
 
-// traceparentRe matches a W3C Trace Context traceparent header (https://www.w3.org/TR/trace-context/#traceparent-header-field-values).
-// Versions after 00 may add fields at the end.
-var traceparentRe = regexp.MustCompile(`^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}(-.*)?$`)
-
-func traceID(ctx context.Context) string {
-	scope, _ := ctx.Value(scopeKey{}).(*requestScope)
-	if scope == nil {
-		return ""
-	}
-	m := traceparentRe.FindStringSubmatch(strings.TrimSpace(scope.trace.Get("Traceparent")))
-	if m == nil || m[1] == "ff" || m[1] == "00" && m[4] != "" || strings.Trim(m[2], "0") == "" || strings.Trim(m[3], "0") == "" {
-		return ""
-	}
-	return m[2]
-}
-
 // failure answers a call that ended with err: the function's own refusal, a [ToolError], as a result, and anything else
 // as a protocol error, so that who watches the function or serves its events tries again.
 func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, error) {
@@ -458,22 +443,24 @@ func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, 
 	if shown == nil && asks != nil && json.Unmarshal(asks.Data, &problem) == nil && strings.HasPrefix(problem.Type, "https://holonlabs.ai/problems/") {
 		shown = &ToolError{Message: asks.Message, Cause: err}
 	}
-	trace := traceID(ctx)
+	traceID := trace.SpanContextFromContext(ctx).TraceID()
 	switch {
 	case shown != nil:
-		attrs := []any{"message", shown.Message}
-		if trace != "" {
-			attrs = append(attrs, "trace_id", trace)
+		attrs := []slog.Attr{slog.String("message", shown.Message)}
+		if traceID.IsValid() {
+			attrs = append(attrs, slog.String("trace_id", traceID.String()))
 		}
 		if shown.Cause != nil {
-			attrs = append(attrs, "cause", fmt.Sprintf("%.4096v", shown.Cause))
+			attrs = append(attrs, slog.String("cause", fmt.Sprintf("%.4096v", shown.Cause)))
 		}
-		slog.WarnContext(ctx, tool+" refused", attrs...)
+		slog.LogAttrs(ctx, slog.LevelWarn, tool+" refused", attrs...)
 	case ctx.Err() != nil:
 		shown = &ToolError{Message: tool + " was cancelled."}
 	default:
-		ref := trace
-		if ref == "" {
+		var ref string
+		if traceID.IsValid() {
+			ref = traceID.String()
+		} else {
 			ref = uuid.New().String()
 		}
 		slog.ErrorContext(ctx, tool+" failed", "reference", ref, "cause", fmt.Sprintf("%.4096v", err))

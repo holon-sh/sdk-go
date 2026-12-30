@@ -19,6 +19,7 @@ import (
 	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 const protocolVersion = "2026-07-28"
@@ -346,8 +347,8 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	scope, _ := ctx.Value(scopeKey{}).(*requestScope)
 	r = r.Clone(ctx)
 	// A WithTransport wrapper may have set a trace (https://www.w3.org/TR/trace-context/) of its own.
-	if scope != nil && r.Header.Get("Traceparent") == "" {
-		maps.Copy(r.Header, scope.trace)
+	if r.Header.Get("Traceparent") == "" {
+		propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(r.Header))
 	}
 	switch {
 	case t.unbound != nil:

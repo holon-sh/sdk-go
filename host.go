@@ -26,6 +26,7 @@ import (
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 const (
@@ -108,7 +109,6 @@ type scopeKey struct{}
 type requestScope struct {
 	token     string
 	identity  RequestContext
-	trace     http.Header
 	expiresAt time.Time
 	ended     atomic.Bool
 }
@@ -350,9 +350,9 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr
 					return
 				}
 			}
-			scope.trace = http.Header{"Traceparent": r.Header["Traceparent"], "Tracestate": r.Header["Tracestate"]}
+			ctx := propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 			defer scope.ended.Store(true)
-			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
+			r = r.Clone(context.WithValue(ctx, scopeKey{}, scope))
 			for name := range r.Header {
 				if strings.EqualFold(name, protocol.HeaderAuthorization) || strings.EqualFold(name, txnTokenHeader) || strings.HasPrefix(strings.ToLower(name), "x-holon-") {
 					delete(r.Header, name)

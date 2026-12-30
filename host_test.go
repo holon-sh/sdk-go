@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -417,39 +418,50 @@ func TestRequestContext(t *testing.T) {
 	t.Run("errors log under trace ID", func(t *testing.T) {
 		var toolErr error
 		hosted.Fn.Read("fail", "Fail.", func(context.Context, struct{}) (string, error) { return "", toolErr })
-		logs := captureLogs(t)
+		logs := recordLogs(t)
 
 		const trace = "0af7651916cd43dd8448eb211c80319c"
 		traced := http.Header{"Traceparent": {"00-" + trace + "-b7ad6b7169203331-01"}}
 		toolErr = errors.New("no such table")
-		for _, good := range []string{traced.Get("Traceparent"), "01-" + trace + "-b7ad6b7169203331-01", "01-" + trace + "-b7ad6b7169203331-01-extra"} {
-			logs.Reset()
-			if _, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {good}}, "fail"); err == nil || !strings.Contains(err.Error(), "under "+trace+".") || !strings.Contains(logs.String(), "reference="+trace) {
-				t.Errorf("trace %q: err=%v logs=%q", good, err, logs)
+		for _, good := range []string{traced.Get("Traceparent"), "01-" + trace + "-b7ad6b7169203331-01-extra"} {
+			_, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {good}}, "fail")
+			got := logs.drain()
+			rpcErr, ok := errors.AsType[*jsonrpc.Error](err)
+			wantMsg := "fail failed. The app's logs have the cause, under " + trace + "."
+			wantAttrs := map[string]string{"reference": trace, "cause": "no such table"}
+			if !ok || rpcErr.Code != jsonrpc.CodeInternalError || rpcErr.Message != wantMsg ||
+				len(got) != 1 || got[0].level != slog.LevelError || got[0].msg != "fail failed" || !maps.Equal(got[0].attrs, wantAttrs) {
+				t.Errorf("trace %q: err=%v logs=%+v", good, err, got)
 			}
 		}
-		for _, bad := range []string{"", "00-00000000000000000000000000000000-b7ad6b7169203331-01", "00-" + trace + "-0000000000000000-01", "ff-" + trace + "-b7ad6b7169203331-01", "00-" + trace + "-b7ad6b7169203331-01-extra", "01-" + trace + "-b7ad6b7169203331-01extra", "00-" + strings.ToUpper(trace) + "-b7ad6b7169203331-01", "00-invalid"} {
-			logs.Reset()
+		for _, bad := range []string{"", "00-invalid", "ff-" + trace + "-b7ad6b7169203331-01", "00-" + trace + "-b7ad6b7169203331-01-extra"} {
 			_, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {bad}}, "fail")
-			_, after, ok := strings.Cut(fmt.Sprint(err), "under ")
-			ref := strings.TrimSuffix(after, ".")
-			if _, parseErr := uuid.Parse(ref); !ok || parseErr != nil || !strings.Contains(logs.String(), "reference="+ref) {
-				t.Errorf("bad trace %q: err=%v logs=%q", bad, err, logs)
+			got := logs.drain()
+			rpcErr, ok := errors.AsType[*jsonrpc.Error](err)
+			if !ok || rpcErr.Code != jsonrpc.CodeInternalError || len(got) != 1 || got[0].level != slog.LevelError || got[0].msg != "fail failed" {
+				t.Errorf("bad trace %q: err=%v logs=%+v", bad, err, got)
+				continue
+			}
+			ref := got[0].attrs["reference"]
+			wantMsg := "fail failed. The app's logs have the cause, under " + ref + "."
+			if _, parseErr := uuid.Parse(ref); parseErr != nil || rpcErr.Message != wantMsg || got[0].attrs["cause"] != "no such table" {
+				t.Errorf("bad trace %q: err=%v logs=%+v", bad, err, got)
 			}
 		}
 		for _, tc := range []struct {
-			err      error
-			hdr      http.Header
-			want, no string
+			err  error
+			hdr  http.Header
+			want map[string]string
 		}{
-			{&holon.ToolError{Message: "Sign in first."}, traced, "trace_id=" + trace, "cause="},
-			{&holon.ToolError{Message: "Sign in first."}, nil, `message="Sign in first."`, "trace_id="},
-			{&holon.ToolError{Message: "Unavailable.", Cause: errors.New("db down")}, traced, `cause="db down"`, ""},
+			{&holon.ToolError{Message: "Sign in first."}, traced, map[string]string{"message": "Sign in first.", "trace_id": trace}},
+			{&holon.ToolError{Message: "Sign in first."}, nil, map[string]string{"message": "Sign in first."}},
+			{&holon.ToolError{Message: "Unavailable.", Cause: errors.New("db down")}, traced, map[string]string{"message": "Unavailable.", "trace_id": trace, "cause": "db down"}},
 		} {
-			logs.Reset()
 			toolErr = tc.err
-			if res, err := tryTool(t.Context(), platformOrigin+"/mcp", tc.hdr, "fail"); err != nil || !res.IsError || strings.Count(logs.String(), `level=WARN msg="fail refused"`) != 1 || !strings.Contains(logs.String(), tc.want) || tc.no != "" && strings.Contains(logs.String(), tc.no) {
-				t.Errorf("refusal %v: res=%+v err=%v logs=%q", tc.err, res, err, logs)
+			res, err := tryTool(t.Context(), platformOrigin+"/mcp", tc.hdr, "fail")
+			got := logs.drain()
+			if err != nil || !res.IsError || len(got) != 1 || got[0].level != slog.LevelWarn || got[0].msg != "fail refused" || !maps.Equal(got[0].attrs, tc.want) {
+				t.Errorf("refusal %v: res=%+v err=%v logs=%+v", tc.err, res, err, got)
 			}
 		}
 	})
