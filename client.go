@@ -80,9 +80,9 @@ func (s single) GetSession() mcp.Session { return s.session }
 // is unset.
 //
 // The session needs no closing. Each call is made for the [Principal] of the request its ctx belongs to, or as this app
-// alone if there is none, unless ctx comes from [ActAs] or [AsApp]. A call for a request's Principal fails once that
-// request has ended, so work that outlives the request needs one of those. A call from a function declared on the app to a
-// tool that does more than the function declares returns an error. Resource subscriptions are not supported.
+// alone if there is none, unless ctx comes from [WithSubject]. A call for a request's Principal fails once that request
+// has ended, so work that outlives the request needs WithSubject. A call from a function declared on the app to a tool
+// that does more than the function declares returns an error. Resource subscriptions are not supported.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
 	variable := protocol.DependencyEnvName(name)
 	endpoint, transport := os.Getenv(variable), peerTransport{}
@@ -303,21 +303,23 @@ func (p *peer) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 type acting struct {
 	subject string
 	actor   string
-	asApp   bool
 }
 
 type actingKey struct{}
 
-// ActAsOption configures [ActAs].
-type ActAsOption func(*acting)
+// SubjectOption configures [WithSubject].
+type SubjectOption func(*acting)
 
-// ActAs returns a context in which calls to other apps are made for a person who need not be there, once they have
-// allowed it. subject is the [Principal.Subject] that the app read from an earlier request of theirs, and the subject of
-// [RFC 8693 §2.1]. Never take it from an input.
+// WithSubject returns a context in which calls to other apps are made for a person who need not be there, once they
+// have allowed it. subject is the [Principal.Subject] that the app read from an earlier request of theirs, and the
+// subject of [RFC 8693 §2.1]. Never take it from an input.
+//
+// If subject is "", the calls are made as this app alone, carrying no person. Use that for an answer that is the same
+// for everyone, and to watch or subscribe in the background.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
-func ActAs(ctx context.Context, subject Subject, opts ...ActAsOption) context.Context {
-	a := &acting{subject: strings.TrimSpace(string(subject))}
+func WithSubject(ctx context.Context, subject Subject, opts ...SubjectOption) context.Context {
+	a := &acting{subject: string(subject)}
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -326,17 +328,11 @@ func ActAs(ctx context.Context, subject Subject, opts ...ActAsOption) context.Co
 
 // WithActor names app, when it is not this app, as the one acting for the subject, the actor of [RFC 8693 §2.1]. Its
 // server.json lets this app act for it with mayAct.
-// An empty app omits the actor header.
+// An empty app omits the actor header. A call with an actor and an empty subject fails.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1
-func WithActor(app string) ActAsOption {
+func WithActor(app string) SubjectOption {
 	return func(a *acting) { a.actor = strings.TrimSpace(app) }
-}
-
-// AsApp returns a context in which calls to other apps are made as this app alone, carrying no person. Use it for an
-// answer that is the same for everyone, and to watch or subscribe in the background.
-func AsApp(ctx context.Context) context.Context {
-	return context.WithValue(ctx, actingKey{}, &acting{asApp: true})
 }
 
 type peerTransport struct {
@@ -385,25 +381,29 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.URL, r.Host = at, at.Host
 	}
 	switch {
-	case as != nil && as.asApp:
-	case as != nil:
-		if as.subject == "" {
-			return refuse(r, refusal{errors.New("ActAs needs the subject of a person")})
+	case as != nil && as.subject == "":
+		if as.actor != "" {
+			return refuse(r, refusal{errors.New("an actor needs a subject; pass one to holon.WithSubject")})
 		}
-		r.Header.Set(runtimecontract.SubjectHeader, as.subject)
+	case as != nil:
+		subject := strings.TrimSpace(as.subject)
+		if subject == "" {
+			return refuse(r, refusal{errors.New("the subject passed to holon.WithSubject is blank")})
+		}
+		r.Header.Set(runtimecontract.SubjectHeader, subject)
 		if as.actor != "" {
 			r.Header.Set(runtimecontract.ActorHeader, as.actor)
 		}
 	case scope != nil && scope.token != "":
 		if scope.ended.Load() {
 			if scope.identity.principal != nil {
-				return refuse(r, refusal{errors.New("the request this call began in has ended; pass holon.ActAs or holon.AsApp")})
+				return refuse(r, refusal{errors.New("the request this call began in has ended; pass holon.WithSubject")})
 			}
 			break
 		}
 		if !scope.expiresAt.IsZero() && !time.Now().Before(scope.expiresAt) {
 			return refuse(r, &ToolError{
-				Message: "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with holon.ActAs or holon.AsApp.",
+				Message: "The caller's identity has expired, so this can no longer call other apps for them. Work that takes longer calls them with holon.WithSubject.",
 				Cause:   refusal{errors.New("the caller's context has expired")},
 			})
 		}
