@@ -80,12 +80,8 @@ func (c Caller) Identifier() (string, error) {
 	return protocol.BindingIdentifier(c.App, c.Session)
 }
 
-// Binding is what a binding provider's bind tool returns for the calling app: Env, the environment variables to set for
-// that app, and Egress, the network destinations to let it reach.
-type Binding = protocol.Binding
-
-// EgressDestination is a network destination in a [Binding]: Host, an exact DNS name or public IP address, and Ports,
-// the TCP ports to allow on it, of which there must be at least one.
+// EgressDestination is a network destination that a bind tool lets the calling app reach: Host, an exact DNS name or
+// public IP address, and Ports, the TCP ports to allow on it, of which there must be at least one.
 type EgressDestination = protocol.EgressDestination
 
 // RequestContext says who made a request. Principal fails for one that is not signed in. Caller is nil for one no app
