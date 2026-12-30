@@ -2,6 +2,7 @@ package holon
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"math"
 	"os"
@@ -54,9 +55,13 @@ func TestRequestBodyLimit(t *testing.T) {
 	}
 	app := NewApp(AppConfig{Name: "com.example/orders", Version: "0.1.0", Description: "Orders"})
 	app.Fn.Read("upload", "Upload.", func(context.Context, upload) (int, error) { return 0, nil })
-	for _, limit := range []int64{math.MaxInt64, math.MaxInt64 - 10} {
-		if got := requestBodyLimit(app.server, limit); got != math.MaxInt64 {
-			t.Errorf("requestBodyLimit(%d) = %d, want %d", limit, got, int64(math.MaxInt64))
+	for _, tc := range []struct{ maxBody, want int64 }{
+		{512, 512 + int64(base64.StdEncoding.EncodedLen(1024))},
+		{math.MaxInt64, math.MaxInt64},
+		{math.MaxInt64 - 10, math.MaxInt64},
+	} {
+		if got := requestBodyLimit(app.server, tc.maxBody); got != tc.want {
+			t.Errorf("requestBodyLimit(%d) = %d, want %d", tc.maxBody, got, tc.want)
 		}
 	}
 }

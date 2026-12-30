@@ -3,6 +3,7 @@ package holon_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"log/slog"
@@ -325,38 +326,47 @@ func TestServerJSONDefaults(t *testing.T) {
 }
 
 func TestMaxRequestBodyBytes(t *testing.T) {
-	echo := func(limit int64) *holon.App {
+	echo := func(limit int64) (*holon.App, *holon.ReadFn[sample, int]) {
 		app := holon.NewApp(holon.AppConfig{Name: "com.example/orders", Version: "0.1.0", Description: "Orders", MaxRequestBodyBytes: limit})
-		app.Fn.Read("echo", "Echo.", func(_ context.Context, in sample) (int, error) { return len(in.Value), nil })
-		return app
+		fn := app.Fn.Read("echo", "Echo.", func(_ context.Context, in sample) (int, error) { return len(in.Value), nil })
+		return app, fn
 	}
 	body := func(n int) string {
-		return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"value":"` + strings.Repeat("a", n) + `"}}}`
+		raw, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "echo", "arguments": sample{Value: strings.Repeat("a", n)}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
 	}
-	post := func(h http.Handler, n int) (int, string) {
+	post := func(h http.Handler, n int) int {
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(body(n)))
 		req.Header = http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		return rec.Code, rec.Body.String()
+		return rec.Code
 	}
 
-	small := echo(512)
+	small, _ := echo(512)
 	served, _ := serving(t.Context(), t, small.Serve)
 	for _, tc := range []struct{ n, want int }{{64, http.StatusOK}, {1024, http.StatusRequestEntityTooLarge}} {
 		if resp, _ := postMCP(t, served+"/mcp", "", body(tc.n)); resp.StatusCode != tc.want {
 			t.Errorf("Serve %d = %d, want %d", tc.n, resp.StatusCode, tc.want)
 		}
-		if code, _ := post(small.Handler(false), tc.n); code != tc.want {
+		if code := post(small.Handler(false), tc.n); code != tc.want {
 			t.Errorf("Handler %d = %d, want %d", tc.n, code, tc.want)
 		}
 	}
-	if code, out := post(echo(5<<20).Handler(false), 4<<20+1024); code != http.StatusOK || !strings.Contains(out, "4195328") {
-		t.Errorf("above 4 MiB = %d %.200s", code, out)
+	const largeSize = 4<<20 + 1024
+	large, echoLarge := echo(5 << 20)
+	if got, err := holontest.Call(t.Context(), holontest.New(t, large), echoLarge, sample{Value: strings.Repeat("a", largeSize)}); err != nil || got != largeSize {
+		t.Errorf("above 4 MiB = %d, %v; want %d", got, err, largeSize)
 	}
 	small.Fn.Read("file", "File.", fileReport)
 	for _, tc := range []struct{ n, want int }{{1024, http.StatusOK}, {1_500_000, http.StatusRequestEntityTooLarge}} {
-		if code, _ := post(small.Handler(false), tc.n); code != tc.want {
+		if code := post(small.Handler(false), tc.n); code != tc.want {
 			t.Errorf("with inline file budget %d = %d, want %d", tc.n, code, tc.want)
 		}
 	}

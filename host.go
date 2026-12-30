@@ -380,7 +380,13 @@ func newHandler(server *mcp.Server, platform bool, o options) http.Handler {
 func requestBodyLimit(server *mcp.Server, maxBody int64) int64 {
 	limit := cmp.Or(maxBody, int64(mcp.DefaultMaxRequestBodyBytes))
 	if app, ok := fileApps.Load(server); ok {
-		limit += min((app.(*App).maxInlineBytes()+2)/3*4, math.MaxInt64-limit)
+		if inline := app.(*App).maxInlineBytes(); inline > 0 {
+			extra := int64(math.MaxInt64)
+			if inline <= int64(math.MaxInt)/4*3 {
+				extra = int64(base64.StdEncoding.EncodedLen(int(inline)))
+			}
+			limit += min(extra, math.MaxInt64-limit)
+		}
 	}
 	return limit
 }
