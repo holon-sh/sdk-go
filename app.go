@@ -13,11 +13,10 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
-	"os"
-	"path/filepath"
+	"reflect"
 	"regexp"
-	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -33,6 +32,7 @@ import (
 )
 
 const (
+	appExtension         = "sh.holon/app"
 	uiExtension          = "io.modelcontextprotocol/ui"
 	pageURI              = "ui://page"
 	pageMIMEType         = "text/html;profile=mcp-app"
@@ -75,10 +75,36 @@ type ToolError struct {
 func (e *ToolError) Error() string { return e.Message }
 func (e *ToolError) Unwrap() error { return e.Cause }
 
-// AppConfig configures an app made by [NewApp]. Omitted Name, Version, Description, Title, and WebsiteURL are filled
-// from server.json: the nearest one in or above the directory of the source file that calls NewApp, within its module,
-// or else the one in the working directory. An app built with -trimpath, or run without its source, finds only the
-// second.
+// Setting is an environment variable that an app reads, declared in [AppConfig].
+type Setting struct {
+	// Name is the variable's name, such as DATABASE_URL.
+	Name string `json:"name"`
+	// Description tells whoever sets the variable what it is for.
+	Description string `json:"description,omitempty"`
+	// IsRequired says that the app does not work without a value.
+	IsRequired bool `json:"isRequired,omitempty"`
+	// IsSecret keeps the value in Holon's secret store. A secret has no Default.
+	IsSecret bool `json:"isSecret,omitempty"`
+	// Default is the value if none is set.
+	Default string `json:"default,omitempty"`
+}
+
+// Requirement says which MCP server an app calls by a name in [AppConfig.Requires]: the one at URL, the one published
+// in an MCP registry as Name and Version, or, if all are empty, the app of that name.
+type Requirement struct {
+	// URL is the server's MCP endpoint.
+	URL string `json:"url,omitempty"`
+	// Name is the server's name in the registry, in the form namespace/name.
+	Name string `json:"name,omitempty"`
+	// Version is the exact version of the server that Name names.
+	Version string `json:"version,omitempty"`
+	// Registry is the URL of the registry. It is https://registry.modelcontextprotocol.io if empty.
+	Registry string `json:"registry,omitempty"`
+	// MayAct lets the required app name this one in [WithActor], so that its calls count as this app's own.
+	MayAct bool `json:"mayAct,omitempty"`
+}
+
+// AppConfig configures an app made by [NewApp] and declares what the app needs from Holon.
 type AppConfig struct {
 	// Name identifies the app in the form namespace/name, such as com.example/orders, in at most 200 bytes.
 	Name string
@@ -90,6 +116,23 @@ type AppConfig struct {
 	Title string
 	// WebsiteURL is an optional link to the app's website.
 	WebsiteURL string
+	// Icons are optional images to show for the app.
+	Icons []mcp.Icon
+	// Settings are the environment variables that the app reads.
+	Settings []Setting
+	// Egress lists the hosts the app may connect to. If it is nil, the app may connect to any public host, and if it is
+	// empty but not nil, to none.
+	Egress []EgressDestination
+	// Reach is how far the calls go that the app makes for a person: if empty, to the apps in Requires, and if
+	// "person", to any app the person can use, once they let this app act as them.
+	Reach string
+	// Requires are the MCP servers that the app calls, by the name it gives [Connect].
+	Requires map[string]Requirement
+	// Bindings names the apps whose bind tool gives this app credentials, such as those of a database.
+	Bindings []string
+	// WellKnown names the paths under /.well-known that the app answers itself if it is mounted at /, such as
+	// oauth-protected-resource.
+	WellKnown []string
 	// Instructions optionally tell the clients that connect how to use the app.
 	Instructions string
 	// Page holds the app's built page, typically an embedded build directory. Its mcp/index.html, or else index.html,
@@ -129,8 +172,7 @@ func NewApp(cfg AppConfig) *App {
 	app := new(App)
 	app.Fn = Fn{app}
 
-	_, callerFile, _, _ := runtime.Caller(1)
-	app.record(validateAppConfig(&cfg, callerFile))
+	app.record(validateAppConfig(cfg))
 	within := cmp.Or(cfg.ConfirmWithin, defaultConfirmWithin)
 
 	key := make([]byte, 32)
@@ -160,6 +202,14 @@ func NewApp(cfg AppConfig) *App {
 	if site.files != nil {
 		serverOpts.Capabilities.AddExtension(uiExtension, nil)
 	}
+	declared := map[string]any{
+		"settings": cfg.Settings, "egress": cfg.Egress, "reach": cfg.Reach,
+		"requires": cfg.Requires, "bindings": cfg.Bindings, "wellKnown": cfg.WellKnown,
+	}
+	maps.DeleteFunc(declared, func(_ string, value any) bool { return reflect.ValueOf(value).IsZero() })
+	if len(declared) != 0 {
+		serverOpts.Capabilities.AddExtension(appExtension, declared)
+	}
 
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:        cfg.Name,
@@ -167,6 +217,7 @@ func NewApp(cfg AppConfig) *App {
 		Description: cfg.Description,
 		Title:       cfg.Title,
 		WebsiteURL:  cfg.WebsiteURL,
+		Icons:       cfg.Icons,
 	}, serverOpts)
 	app.server, app.frontend, app.hmacKey, app.confirmWithin = srv, site, key, within
 
@@ -203,10 +254,7 @@ func NewApp(cfg AppConfig) *App {
 	return app
 }
 
-func validateAppConfig(cfg *AppConfig, callerFile string) error {
-	if err := applyServerDefaults(cfg, callerFile); err != nil {
-		return err
-	}
+func validateAppConfig(cfg AppConfig) error {
 	switch {
 	case len(cfg.Name) > 200 || !serverNameRe.MatchString(cfg.Name):
 		return fmt.Errorf("holon: AppConfig.Name %q must match namespace/name and be at most 200 bytes", cfg.Name)
@@ -253,62 +301,6 @@ func (a *App) claim(name string, declared any) error {
 	if _, taken := a.declared.LoadOrStore(name, declared); taken {
 		return fmt.Errorf("holon: duplicate name %q", name)
 	}
-	return nil
-}
-
-func isRegularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
-}
-
-func findServerJSON(cwd, callerFile string) string {
-	if filepath.IsAbs(callerFile) && isRegularFile(callerFile) {
-		for dir := filepath.Dir(callerFile); ; dir = filepath.Dir(dir) {
-			if candidate := filepath.Join(dir, "server.json"); isRegularFile(candidate) {
-				return candidate
-			}
-			if _, err := os.Lstat(filepath.Join(dir, "go.mod")); err == nil {
-				break
-			}
-			if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil || filepath.Dir(dir) == dir {
-				break
-			}
-		}
-	}
-	if candidate := filepath.Join(cwd, "server.json"); isRegularFile(candidate) {
-		return candidate
-	}
-	return ""
-}
-
-func applyServerDefaults(cfg *AppConfig, callerFile string) error {
-	if cfg.Name != "" && cfg.Version != "" && cfg.Description != "" && cfg.Title != "" && cfg.WebsiteURL != "" {
-		return nil
-	}
-	path := findServerJSON(".", callerFile)
-	if path == "" {
-		return nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("holon: read %s: %w", path, err)
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return fmt.Errorf("holon: %s: %w", path, err)
-	}
-	if raw == nil {
-		return fmt.Errorf("holon: %s must contain a JSON object", path)
-	}
-	field := func(key string) string {
-		s, _ := raw[key].(string)
-		return strings.TrimSpace(s)
-	}
-	cfg.Name = cmp.Or(cfg.Name, field("name"))
-	cfg.Version = cmp.Or(cfg.Version, field("version"))
-	cfg.Description = cmp.Or(cfg.Description, field("description"))
-	cfg.Title = cmp.Or(cfg.Title, field("title"))
-	cfg.WebsiteURL = cmp.Or(cfg.WebsiteURL, field("websiteUrl"))
 	return nil
 }
 

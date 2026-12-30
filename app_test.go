@@ -2,6 +2,7 @@ package holon_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"log/slog"
@@ -17,7 +18,6 @@ import (
 
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/holontest"
-	"github.com/holon-sh/sdk-go/testdata/beside"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -309,47 +309,61 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 	}
 }
 
-func TestServerJSONDefaults(t *testing.T) {
-	const complete = `{"name":"com.example/orders","version":"1.2.3","description":"Customer orders","title":"Orders","websiteUrl":"https://orders.example"}`
+func TestAppDeclarations(t *testing.T) {
 	for name, tc := range map[string]struct {
-		file   string
 		config holon.AppConfig
-		want   mcp.Implementation
+		want   string
 	}{
-		"fills omitted fields": {complete, holon.AppConfig{}, mcp.Implementation{
-			Name: "com.example/orders", Version: "1.2.3", Description: "Customer orders", Title: "Orders", WebsiteURL: "https://orders.example",
-		}},
-		"keeps explicit fields": {complete, holon.AppConfig{Name: "com.example/custom", Title: "Custom"}, mcp.Implementation{
-			Name: "com.example/custom", Version: "1.2.3", Description: "Customer orders", Title: "Custom", WebsiteURL: "https://orders.example",
-		}},
-		"ignores blank and non-string fields": {
-			`{"name":"com.example/orders","version":"1.0.0","description":"Orders","title":"   ","websiteUrl":123}`, holon.AppConfig{},
-			mcp.Implementation{Name: "com.example/orders", Version: "1.0.0", Description: "Orders"},
-		},
+		"nothing":   {holon.AppConfig{}, `null`},
+		"no egress": {holon.AppConfig{Egress: []holon.EgressDestination{}}, `{"sh.holon/app":{"egress":[]}}`},
+		"everything": {holon.AppConfig{
+			Icons: []mcp.Icon{{Source: "https://orders.example/icon.svg", MIMEType: "image/svg+xml"}},
+			Settings: []holon.Setting{
+				{Name: "DATABASE_URL", Description: "Where orders are", IsRequired: true, IsSecret: true},
+				{Name: "DATABASE_HOST"},
+				{Name: "LIMIT", Default: "30"},
+			},
+			Egress: []holon.EgressDestination{{Host: "{DATABASE_HOST}", Ports: []int32{5432, 6432}}},
+			Reach:  "person",
+			Requires: map[string]holon.Requirement{
+				"audit":   {MayAct: true},
+				"billing": {Name: "io.github.acme/billing", Version: "1.2.0", Registry: "https://registry.example"},
+				"hf":      {URL: "https://huggingface.co/mcp"},
+				"stock":   {},
+			},
+			Bindings:  []string{"postgres"},
+			WellKnown: []string{"oauth-protected-resource"},
+		}, `{"sh.holon/app":{` +
+			`"bindings":["postgres"],` +
+			`"egress":[{"host":"{DATABASE_HOST}","ports":[5432,6432]}],` +
+			`"reach":"person",` +
+			`"requires":{"audit":{"mayAct":true},"billing":{"name":"io.github.acme/billing","registry":"https://registry.example","version":"1.2.0"},` +
+			`"hf":{"url":"https://huggingface.co/mcp"},"stock":{}},` +
+			`"settings":[{"description":"Where orders are","isRequired":true,"isSecret":true,"name":"DATABASE_URL"},{"name":"DATABASE_HOST"},{"default":"30","name":"LIMIT"}],` +
+			`"wellKnown":["oauth-protected-resource"]}}`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFiles(t, ".", map[string]string{"server.json": tc.file})
-			session := connect(t, holontest.New(t, holon.NewApp(tc.config)))
-			if info := session.InitializeResult().ServerInfo; !reflect.DeepEqual(*info, tc.want) {
-				t.Errorf("serverInfo = %+v, want %+v", *info, tc.want)
-			}
-		})
-	}
-	t.Run("prefers the file beside NewApp's caller", func(t *testing.T) {
-		t.Chdir(t.TempDir())
-		writeFiles(t, ".", map[string]string{"server.json": complete})
-		session := connect(t, holontest.New(t, beside.App()))
-		if name := session.InitializeResult().ServerInfo.Name; name != "com.example/beside" {
-			t.Errorf("name = %q, want com.example/beside", name)
-		}
-	})
-	for _, invalid := range []string{"{", "null"} {
-		t.Run(invalid, func(t *testing.T) {
-			t.Chdir(t.TempDir())
-			writeFiles(t, ".", map[string]string{"server.json": invalid})
-			if err := holon.NewApp(holon.AppConfig{Name: "com.example/orders", Version: "1", Description: "Orders"}).Err(); err == nil {
-				t.Error("NewApp accepted invalid server.json")
+			tc.config.Name, tc.config.Version, tc.config.Description = "com.example/orders", "1.2.3", "Customer orders"
+			tc.config.Title, tc.config.WebsiteURL = "Orders", "https://orders.example"
+			origin, _ := serving(t.Context(), t, holon.NewApp(tc.config).Serve)
+			for _, version := range []string{"2025-11-25", "2026-07-28"} {
+				session, err := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "1"}, nil).Connect(t.Context(),
+					&mcp.StreamableClientTransport{Endpoint: origin + "/mcp"}, &mcp.ClientSessionOptions{ProtocolVersion: version})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer session.Close()
+				answer := session.InitializeResult()
+				if got, _ := json.Marshal(answer.Capabilities.Extensions); string(got) != tc.want {
+					t.Errorf("%s: extensions = %s, want %s", version, got, tc.want)
+				}
+				want := mcp.Implementation{
+					Name: "com.example/orders", Version: "1.2.3", Description: "Customer orders",
+					Title: "Orders", WebsiteURL: "https://orders.example", Icons: tc.config.Icons,
+				}
+				if !reflect.DeepEqual(*answer.ServerInfo, want) {
+					t.Errorf("%s: serverInfo = %+v, want %+v", version, *answer.ServerInfo, want)
+				}
 			}
 		})
 	}
