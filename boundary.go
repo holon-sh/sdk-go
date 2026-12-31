@@ -151,7 +151,11 @@ func classify(ctx context.Context, tool string, err error) *outcome {
 		if traceID := trace.SpanContextFromContext(ctx).TraceID(); traceID.IsValid() {
 			attrs = append(attrs, slog.String("trace_id", traceID.String()))
 		}
-		attrs = append(attrs, extra...)
+		for _, a := range extra {
+			if a.Key != "" {
+				attrs = append(attrs, a)
+			}
+		}
 		slog.LogAttrs(ctx, slog.LevelWarn, tool+" refused", attrs...)
 		return &outcome{kind: outcomeRefusal, message: message, data: data}
 	}
@@ -169,15 +173,14 @@ func classify(ctx context.Context, tool string, err error) *outcome {
 
 	if ce, _ := errors.AsType[*CallError](err); ce != nil {
 		data, _ := marshalObjectData(ce.Data)
-		var buf [2]slog.Attr
-		extra := buf[:0]
+		var appAttr, toolAttr slog.Attr
 		if ce.App != "" {
-			extra = append(extra, slog.String("peer_app", ce.App))
+			appAttr = slog.String("peer_app", ce.App)
 		}
 		if ce.Tool != "" {
-			extra = append(extra, slog.String("peer_tool", ce.Tool))
+			toolAttr = slog.String("peer_tool", ce.Tool)
 		}
-		return refuse(ce.Message, data, extra...)
+		return refuse(ce.Message, data, appAttr, toolAttr)
 	}
 
 	if asks, _ := errors.AsType[*jsonrpc.Error](err); asks != nil {
@@ -232,21 +235,14 @@ func (o *outcome) toolResult() (*mcp.CallToolResult, error) {
 	return res, nil
 }
 
-func (o *outcome) eventError() *jsonrpc.Error {
-	if o.kind == outcomeRefusal {
-		return &jsonrpc.Error{Code: eventRefusedCode, Message: o.message}
-	}
-	return o.err
-}
-
-func (o *outcome) taskError() *jsonrpc.Error {
+func (o *outcome) rpcError(code int64) *jsonrpc.Error {
 	if o.kind == outcomeRefusal {
 		encoded, _ := json.Marshal(problemEnvelope{
 			Type:              fnErrorProblemType,
 			StructuredContent: o.data,
 		})
 		return &jsonrpc.Error{
-			Code:    jsonrpc.CodeInvalidParams,
+			Code:    code,
 			Message: o.message,
 			Data:    encoded,
 		}

@@ -87,25 +87,25 @@ func (t MCPTasks) Get(ctx context.Context, taskID string) (*DetailedTask, error)
 	if err != nil {
 		return nil, err
 	}
-	return p.task(ctx, taskID)
+	return p.task(ctx, taskID, "")
 }
 
 // Update answers what a task that waits for input asked.
 func (t MCPTasks) Update(ctx context.Context, taskID string, responses mcp.InputResponseMap) error {
-	return sendToTask(ctx, t.Caller, "tasks/update", taskID, map[string]any{"taskId": taskID, "inputResponses": responses})
+	return sendToTask(ctx, t.Caller, "tasks/update", taskID, "", map[string]any{"taskId": taskID, "inputResponses": responses})
 }
 
 // Cancel asks the server to stop a task, which may end otherwise all the same.
 func (t MCPTasks) Cancel(ctx context.Context, taskID string) error {
-	return sendToTask(ctx, t.Caller, "tasks/cancel", taskID, map[string]any{"taskId": taskID})
+	return sendToTask(ctx, t.Caller, "tasks/cancel", taskID, "", map[string]any{"taskId": taskID})
 }
 
-func sendToTask(ctx context.Context, caller ToolCaller, method, id string, params map[string]any) error {
+func sendToTask(ctx context.Context, caller ToolCaller, method, id, tool string, params map[string]any) error {
 	p, _, err := peerOf(caller)
 	if err != nil {
 		return err
 	}
-	_, err = p.taskRequest(ctx, method, id, "", params)
+	_, err = p.taskRequest(ctx, method, id, tool, params)
 	return err
 }
 
@@ -173,7 +173,8 @@ func (t *Task[Out]) Status(ctx context.Context) (*TaskProgress[Out], error) {
 	if err != nil {
 		return nil, err
 	}
-	task, err := p.task(ctx, t.id)
+	tool := t.toolName()
+	task, err := p.task(ctx, t.id, tool)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +184,6 @@ func (t *Task[Out]) Status(ctx context.Context) (*TaskProgress[Out], error) {
 	case task.Error != nil:
 		return &TaskProgress[Out]{Status: TaskFailed, Message: task.Error.Message}, nil
 	}
-	tool := t.toolName()
 	res, err := task.outcome(p.name, tool)
 	if err != nil {
 		return nil, err
@@ -222,7 +222,7 @@ func (t *Task[Out]) Cancel(ctx context.Context) error {
 	if t.ended != nil {
 		return nil
 	}
-	return MCPTasks{Caller: t.remote.Caller}.Cancel(ctx, t.id)
+	return sendToTask(ctx, t.remote.Caller, "tasks/cancel", t.id, t.toolName(), map[string]any{"taskId": t.id})
 }
 
 // DetailedTask is a task as [MCP] writes it, from [MCPTasks.Start] and [MCPTasks.Get].
@@ -275,8 +275,8 @@ func (t *DetailedTask) outcome(app, tool string) (*mcp.CallToolResult, error) {
 }
 
 // task asks once how a task is.
-func (p *peer) task(ctx context.Context, id string) (*DetailedTask, error) {
-	raw, err := p.taskRequest(ctx, "tasks/get", id, "", map[string]any{"taskId": id})
+func (p *peer) task(ctx context.Context, id, tool string) (*DetailedTask, error) {
+	raw, err := p.taskRequest(ctx, "tasks/get", id, tool, map[string]any{"taskId": id})
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +292,7 @@ func (p *peer) finished(ctx context.Context, session *mcp.ClientSession, tool, i
 	answered := mcp.InputResponseMap{}
 	for failures := 0; ; {
 		attempt := withStatus(ctx)
-		task, err := p.task(attempt, id)
+		task, err := p.task(attempt, id, tool)
 		var wait time.Duration
 		if err == nil {
 			failures, wait = 0, cmp.Or(time.Duration(task.PollIntervalMs)*time.Millisecond, time.Second)
@@ -373,7 +373,7 @@ func (a *App) lookupTask(ctx context.Context, taskID string) (*jobs, *heldJob, e
 		return h, err
 	})
 	if failed != nil {
-		return nil, nil, failed.taskError()
+		return nil, nil, failed.rpcError(jsonrpc.CodeInvalidParams)
 	}
 	if held == nil {
 		return nil, nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: noTask}
@@ -415,7 +415,7 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 				answer.Result, _ = failed.toolResult()
 				return answer, nil
 			}
-			return nil, failed.taskError()
+			return nil, failed.rpcError(jsonrpc.CodeInvalidParams)
 		}
 		answer.Result = res
 	case TaskFailed: // MCP keeps its own failed for a protocol error.
@@ -427,7 +427,7 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 
 func runTask(ctx context.Context, tool string, fn func() error) error {
 	if _, failed := executeBoundary(ctx, tool, func() (any, error) { return nil, fn() }); failed != nil {
-		return failed.taskError()
+		return failed.rpcError(jsonrpc.CodeInvalidParams)
 	}
 	return nil
 }

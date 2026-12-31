@@ -121,7 +121,7 @@ func runEvent[In, Out any](
 		return fn(ctx, in)
 	})
 	if failed != nil {
-		return out, failed.eventError()
+		return out, failed.rpcError(eventRefusedCode)
 	}
 	return out, nil
 }

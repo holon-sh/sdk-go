@@ -777,4 +777,51 @@ func TestTaskUpdateAndCancelRefusalsAndAborts(t *testing.T) {
 	if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInvalidParams || rpcErr.Message != "Task not found" {
 		t.Fatalf("unknown task cancel = %T %v, want -32602 Task not found", err, err)
 	}
+
+	// 5. Typed Task handle preserves its tool name on opaque task IDs across Status, Result, and Cancel.
+	opaquePeer := caller(t, nil, func(w http.ResponseWriter, _ *http.Request, asked message) bool {
+		respond(w, message{
+			ID: asked.ID,
+			Error: &rpcError{
+				Code:    int(jsonrpc.CodeInvalidParams),
+				Message: "Task locked.",
+				Data:    object{"type": "https://holonlabs.ai/problems/fn-error", "structuredContent": object{"reason": "locked"}},
+			},
+		})
+		return true
+	})
+	opaque := remote[exported](opaquePeer, "export").Task("1")
+	for label, op := range map[string]func() error{
+		"Status": func() error { _, err := opaque.Status(t.Context()); return err },
+		"Result": func() error { _, err := opaque.Result(t.Context()); return err },
+		"Cancel": func() error { return opaque.Cancel(t.Context()) },
+	} {
+		err := op()
+		ce, ok := errors.AsType[*holon.CallError](err)
+		if !ok || ce.App != "shop" || ce.Tool != "export" || ce.Message != "Task locked." || !reflect.DeepEqual(ce.Data, map[string]any{"reason": "locked"}) {
+			t.Errorf("opaque Task.%s = %#v, want CallError{App: shop, Tool: export, Message: Task locked., Data: {reason: locked}}", label, err)
+		}
+	}
+
+	// 6. Peer event refusal carries the fn-error problem marker so outer functions relay it instead of crashing.
+	evtPeer := orders("")
+	evtPeer.Event("orders", "Order events.",
+		func(context.Context, storeFilter, string) ([]row, error) { return nil, nil },
+		func(context.Context, storeFilter) (string, error) {
+			return "", &holon.FnError{Message: "Store closed.", Data: map[string]any{"store": "sf"}}
+		},
+	)
+	evtSrv := httptest.NewServer(evtPeer.Handler(true))
+	defer evtSrv.Close()
+	t.Setenv("EVENTS_MCP_URL", evtSrv.URL+"/mcp")
+	evtSession := open(t, "events")
+	relayApp := orders("")
+	relayNow := relayApp.Fn.Read("check_now", "Check event cursor.", func(ctx context.Context, _ struct{}) (string, error) {
+		return remote[row](evtSession, "orders").Now(ctx, storeFilter{})
+	})
+	_, err = holontest.Call(t.Context(), holontest.New(t, relayApp), relayNow, struct{}{})
+	ce, ok = errors.AsType[*holon.CallError](err)
+	if !ok || ce.Message != "Store closed." || !reflect.DeepEqual(ce.Data, map[string]any{"store": "sf"}) {
+		t.Fatalf("relayed event Now() refusal = %#v, want CallError with Store closed. and {store: sf}", err)
+	}
 }
