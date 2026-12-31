@@ -34,6 +34,10 @@ func (p panickingMarshaler) MarshalJSON() ([]byte, error) {
 	panic("marshal panic: " + p.secret)
 }
 
+type rawBytesMarshaler struct{ raw []byte }
+
+func (r rawBytesMarshaler) MarshalJSON() ([]byte, error) { return r.raw, nil }
+
 func cancelRequests(app *holon.App, when func(method string) bool) {
 	app.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -146,15 +150,22 @@ func TestFnErrorDataHandling(t *testing.T) {
 			data          any
 			expectInCause string
 		}{
-			"slice":             {[]int{1, 2}, ""},
-			"string":            {"nope", ""},
-			"number":            {42, ""},
-			"bool":              {true, ""},
-			"raw array":         {json.RawMessage(`[1,2]`), ""},
-			"Inf in map":        {map[string]any{"x": math.Inf(1)}, ""},
-			"invalid raw json":  {json.RawMessage(`{broken`), ""},
-			"MarshalJSON error": {failingMarshaler{secret: secret}, secret},
-			"MarshalJSON panic": {panickingMarshaler{secret: secret}, secret},
+			"slice":                        {[]int{1, 2}, ""},
+			"string":                       {"nope", ""},
+			"number":                       {42, ""},
+			"bool":                         {true, ""},
+			"raw array":                    {json.RawMessage(`[1,2]`), ""},
+			"Inf in map":                   {map[string]any{"x": math.Inf(1)}, ""},
+			"invalid raw json":             {json.RawMessage(`{broken`), ""},
+			"invalid UTF-8 string":         {map[string]any{"bad": "\xff\xfe"}, ""},
+			"raw lone surrogate":           {json.RawMessage(`{"bad":"\ud800"}`), ""},
+			"raw invalid UTF-8":            {json.RawMessage("{\"bad\":\"\xff\"}"), ""},
+			"raw duplicate keys":           {json.RawMessage(`{"a":1,"a":2}`), ""},
+			"MarshalJSON lone surrogate":   {rawBytesMarshaler{[]byte(`{"bad":"\ud800"}`)}, ""},
+			"MarshalJSON raw invalid UTF8": {rawBytesMarshaler{[]byte("{\"bad\":\"\xff\"}")}, ""},
+			"MarshalJSON duplicate keys":   {rawBytesMarshaler{[]byte(`{"a":1,"a":2}`)}, ""},
+			"MarshalJSON error":            {failingMarshaler{secret: secret}, secret},
+			"MarshalJSON panic":            {panickingMarshaler{secret: secret}, secret},
 		} {
 			t.Run(name, func(t *testing.T) {
 				nextData = tc.data
@@ -295,6 +306,10 @@ func TestCallErrorRelay(t *testing.T) {
 	relayWeird := peerB.Fn.Read("buy_weird", "Call weird peer.", func(ctx context.Context, _ struct{}) (string, error) {
 		return "", callInv(ctx, "weird_peer", map[string]any{})
 	})
+	var badCallData any
+	relayBadData := peerB.Fn.Read("buy_bad_data", "Relay CallError with invalid JSON data.", func(context.Context, struct{}) (string, error) {
+		return "", &holon.CallError{App: "inventory", Tool: "check_stock", Message: "Bad peer data.", Data: badCallData}
+	})
 	relayCancelled := peerB.Fn.Read("run_export", "Run export.", func(ctx context.Context, _ struct{}) (exported, error) {
 		return remote[exported](cancelledPeer, "export").Task("1").Result(ctx)
 	})
@@ -335,6 +350,23 @@ func TestCallErrorRelay(t *testing.T) {
 	ce, ok = errors.AsType[*holon.CallError](err)
 	if !ok || ce.Message != "Third-party refusal." || ce.Data != nil {
 		t.Fatalf("weird peer relay = %#v, want CallError with nil Data", err)
+	}
+
+	// Strict RFC 8259 violations in CallError.Data drop Data cleanly rather than emitting broken JSON.
+	for name, bad := range map[string]any{
+		"lone surrogate": json.RawMessage(`{"bad":"\ud800"}`),
+		"invalid UTF-8":  json.RawMessage("{\"bad\":\"\xff\"}"),
+		"duplicate keys": json.RawMessage(`{"a":1,"a":2}`),
+	} {
+		t.Run("CallError drops "+name, func(t *testing.T) {
+			badCallData = bad
+			logs.drain()
+			_, err := holontest.Call(t.Context(), clientB, relayBadData, struct{}{})
+			ce, ok := errors.AsType[*holon.CallError](err)
+			if !ok || ce.Message != "Bad peer data." || ce.Data != nil {
+				t.Fatalf("bad CallError relay = %#v, want CallError with nil Data", err)
+			}
+		})
 	}
 
 	// Cancelled remote task relays cleanly as isError: true refusal with peer metadata.

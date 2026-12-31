@@ -250,12 +250,17 @@ func (o *outcome) rpcError(code int64) *jsonrpc.Error {
 	return o.err
 }
 
-// marshalObjectData encodes v to JSON and requires the result to be null (omitted as nil) or a JSON object.
+// marshalObjectData encodes v to JSON and requires the result to be null (omitted as nil) or a strict RFC 8259 JSON object.
 func marshalObjectData(v any) (json.RawMessage, error) {
 	if v == nil {
 		return nil, nil
 	}
-	encoded, err := jsonv2.Marshal(v, json.DefaultOptionsV1())
+	encoded, err := jsonv2.Marshal(
+		v,
+		json.DefaultOptionsV1(),
+		jsontext.AllowInvalidUTF8(false),
+		jsontext.AllowDuplicateNames(false),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("FnError.Data: %w", err)
 	}
