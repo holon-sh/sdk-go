@@ -1,10 +1,15 @@
 package holon
 
 import (
+	"context"
+	"encoding/base64"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/holon-sh/sdk-go/files"
 )
 
 func TestFindServerJSON(t *testing.T) {
@@ -41,5 +46,22 @@ func TestFindServerJSON(t *testing.T) {
 	write(subSrc)
 	if got := findServerJSON(emptyCWD, subSrc); got != "" {
 		t.Errorf("crossed go.mod boundary: got %q, want empty", got)
+	}
+}
+
+func TestRequestBodyLimit(t *testing.T) {
+	type upload struct {
+		File files.File `json:"file" maxSize:"1024"`
+	}
+	app := NewApp(AppConfig{Name: "com.example/orders", Version: "0.1.0", Description: "Orders"})
+	app.Fn.Read("upload", "Upload.", func(context.Context, upload) (int, error) { return 0, nil })
+	for _, tc := range []struct{ maxBody, want int64 }{
+		{512, 512 + int64(base64.StdEncoding.EncodedLen(1024))},
+		{math.MaxInt64, math.MaxInt64},
+		{math.MaxInt64 - 10, math.MaxInt64},
+	} {
+		if got := requestBodyLimit(app.server, tc.maxBody); got != tc.want {
+			t.Errorf("requestBodyLimit(%d) = %d, want %d", tc.maxBody, got, tc.want)
+		}
 	}
 }

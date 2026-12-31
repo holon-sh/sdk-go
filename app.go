@@ -105,6 +105,9 @@ type AppConfig struct {
 	FrontendOptions []FrontendOption
 	// ConfirmWithin is how long the answer to a confirmation counts, however often it is sent. It is 5 minutes if unset.
 	ConfirmWithin time.Duration
+	// MaxRequestBodyBytes limits the size of each incoming MCP HTTP request body in bytes. It defaults to 4 MiB when
+	// zero, and must not be negative. When a function takes inline files, space for their base64 encoding is added on top.
+	MaxRequestBodyBytes int64
 }
 
 // App wraps an *mcp.Server with typed Holon functions, tasks, events, optional UI page serving, and confirmation
@@ -121,6 +124,7 @@ type App struct {
 	frontend      frontendConfig
 	hmacKey       []byte
 	confirmWithin time.Duration
+	maxBody       int64
 }
 
 // NewApp validates cfg, registers any UI page, and returns the configured App. Any configuration or declaration error
@@ -168,7 +172,7 @@ func NewApp(cfg AppConfig) *App {
 		Title:       cfg.Title,
 		WebsiteURL:  cfg.WebsiteURL,
 	}, serverOpts)
-	app.server, app.frontend, app.hmacKey, app.confirmWithin = srv, site, key, within
+	app.server, app.frontend, app.hmacKey, app.confirmWithin, app.maxBody = srv, site, key, within, cfg.MaxRequestBodyBytes
 
 	srv.AddReceivingMiddleware(app.middleware)
 	app.record(errors.Join(
@@ -218,6 +222,8 @@ func validateAppConfig(cfg *AppConfig, callerFile string) error {
 		return errors.New("holon: set either AppConfig.Page or AppConfig.PageDir, not both")
 	case cmp.Or(cfg.ConfirmWithin, defaultConfirmWithin) < time.Second:
 		return errors.New("holon: AppConfig.ConfirmWithin must be at least 1s")
+	case cfg.MaxRequestBodyBytes < 0:
+		return errors.New("holon: AppConfig.MaxRequestBodyBytes must be non-negative")
 	}
 	return nil
 }
@@ -392,7 +398,7 @@ func (a *App) Handler(platform bool) http.Handler {
 	if err := a.Err(); err != nil {
 		panic(err)
 	}
-	return newHandler(a.server, platform, a.frontend, a.Err)
+	return newHandler(a.server, platform, a.serveOptions())
 }
 
 // Serve serves the app, with any page it has, as the package's [Serve] does: on HOST and PORT, until ctx ends or the
@@ -401,7 +407,11 @@ func (a *App) Serve(ctx context.Context) error {
 	if err := a.Err(); err != nil {
 		return err
 	}
-	return Serve(ctx, a.server, func(o *options) { o.frontend, o.checkErr = a.frontend, a.Err })
+	return Serve(ctx, a.server, func(o *options) { *o = a.serveOptions() })
+}
+
+func (a *App) serveOptions() options {
+	return options{frontend: a.frontend, checkErr: a.Err, maxBody: a.maxBody}
 }
 
 func hasRegular(files fs.FS, name string) bool {

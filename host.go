@@ -9,6 +9,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"io"
 	"io/fs"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -203,6 +204,7 @@ type Option func(*options)
 type options struct {
 	frontend frontendConfig
 	checkErr func() error
+	maxBody  int64
 }
 
 // FrontendOption configures how a frontend's files are served, by [WithFrontend] or [AppConfig.FrontendOptions].
@@ -294,7 +296,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	app := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return context.WithoutCancel(ctx) },
-		Handler:           newHandler(server, platform, o.frontend, o.checkErr),
+		Handler:           newHandler(server, platform, o),
 	}
 	defer app.Close()
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -325,10 +327,10 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	return err
 }
 
-func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr func() error) http.Handler {
+func newHandler(server *mcp.Server, platform bool, o options) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if checkErr != nil {
-			if err := checkErr(); err != nil {
+		if o.checkErr != nil {
+			if err := o.checkErr(); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
@@ -354,25 +356,35 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr
 					delete(r.Header, name)
 				}
 			}
-			limit := int64(mcp.DefaultMaxRequestBodyBytes)
-			if app, ok := fileApps.Load(server); ok {
-				limit += (app.(*App).maxInlineBytes() + 2) / 3 * 4
-			}
 			mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server },
 				// On the platform, an app run from source listens on loopback behind a proxy that keeps its cluster Host.
-				&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: limit, DisableLocalhostProtection: platform}).ServeHTTP(w, r)
-		case site.files == nil:
+				&mcp.StreamableHTTPOptions{Stateless: true, PropagateRequestCancellation: true, MaxRequestBodyBytes: requestBodyLimit(server, o.maxBody), DisableLocalhostProtection: platform}).ServeHTTP(w, r)
+		case o.frontend.files == nil:
 			missing(w, r, nil)
 		default:
-			root, closeRoot := openWebRoot(site.files)
+			root, closeRoot := openWebRoot(o.frontend.files)
 			defer closeRoot()
 			if r.Method == http.MethodGet || r.Method == http.MethodHead {
-				frontend(w, r, root, site.fallback)
+				frontend(w, r, root, o.frontend.fallback)
 			} else {
 				missing(w, r, root)
 			}
 		}
 	})
+}
+
+func requestBodyLimit(server *mcp.Server, maxBody int64) int64 {
+	limit := cmp.Or(maxBody, int64(mcp.DefaultMaxRequestBodyBytes))
+	if app, ok := fileApps.Load(server); ok {
+		if inline := app.(*App).maxInlineBytes(); inline > 0 {
+			extra := int64(math.MaxInt64)
+			if inline <= int64(math.MaxInt)/4*3 {
+				extra = int64(base64.StdEncoding.EncodedLen(int(inline)))
+			}
+			limit += min(extra, math.MaxInt64-limit)
+		}
+	}
+	return limit
 }
 
 func hiddenPath(urlPath string) bool {
