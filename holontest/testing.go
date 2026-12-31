@@ -3,7 +3,8 @@
 //
 // [New] serves the app in memory, as the platform would, until the test ends. [Call] and [CallConfirmed] invoke a
 // declared function or await a declared task, [Start] and [StartConfirmed] start a task without waiting, [Task]
-// inspects a task by ID, and [Client.Tasks] has MCP's own task calls.
+// inspects a task by ID, [Client.Tasks] has MCP's own task calls, and [Client.URL] exposes the app on loopback so
+// another app or any MCP client can connect to it.
 //
 // A test passes the declared function itself, so keep what [holon.Fn] returns. For an app with a function price_of and one
 // remove, which asks its caller to type the item's name:
@@ -48,8 +49,10 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 	holon "github.com/holon-sh/sdk-go"
 	"github.com/holon-sh/sdk-go/files"
@@ -57,7 +60,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const unsignedJWTHeader = "eyJhbGciOiJub25lIn0" // {"alg":"none"}
+const (
+	unsignedJWTHeader = "eyJhbGciOiJub25lIn0" // {"alg":"none"}
+	txnTokenHeader    = "Txn-Token"
+)
 
 // Option configures a test Client.
 type Option func(*Client)
@@ -82,7 +88,9 @@ func FromCaller(session, app string) Option {
 // Client calls an *holon.App over HTTP with the headers the Holon platform sends.
 type Client struct {
 	t         testing.TB
-	app       http.RoundTripper
+	handler   http.Handler
+	app       func() http.RoundTripper
+	url       func() string
 	principal holon.Principal
 	caller    holon.Caller
 }
@@ -94,7 +102,12 @@ func New(t testing.TB, app *holon.App, opts ...Option) *Client {
 	if err := app.Err(); err != nil {
 		t.Fatal(err)
 	}
-	return (&Client{t: t, app: httptest.NewTestServer(t, app.Handler(true)).Client().Transport}).With(opts...)
+	h := app.Handler(true)
+	return (&Client{
+		t:       t,
+		handler: h,
+		app:     sync.OnceValue(func() http.RoundTripper { return httptest.NewTestServer(t, h).Client().Transport }),
+	}).With(opts...)
 }
 
 // With returns a copy of the client with opts applied.
@@ -103,39 +116,90 @@ func (c *Client) With(opts ...Option) *Client {
 	for _, opt := range opts {
 		opt(&derived)
 	}
+	derived.url = sync.OnceValue(func() string {
+		s := httptest.NewTestServer(derived.t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if req, err := derived.inject(r); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			} else {
+				derived.handler.ServeHTTP(w, req)
+			}
+		}))
+		s.Start()
+		return s.URL + protocol.MCPPath
+	})
 	return &derived
+}
+
+// URL returns the app's MCP endpoint on loopback, for any MCP client or another app. An app that requires this one as
+// tasks calls it there once the test sets TASKS_MCP_URL:
+//
+//	peer := holontest.New(t, fake)
+//	t.Setenv("TASKS_MCP_URL", peer.URL())
+func (c *Client) URL() string { return c.url() }
+
+func (c *Client) inject(r *http.Request) (*http.Request, error) {
+	r = r.Clone(r.Context())
+	if c.caller != (holon.Caller{}) {
+		r.Header.Set(runtimecontract.CallerHeader, runtimecontract.FormatCallerHeader(c.caller.Session, c.caller.App))
+	}
+	if len(r.Header.Values(txnTokenHeader)) > 0 {
+		return r, nil
+	}
+	p := c.principal
+	if sub := strings.TrimSpace(r.Header.Get(runtimecontract.SubjectHeader)); sub != "" {
+		p = holon.Principal{Issuer: p.Issuer, Subject: holon.Subject(sub), ClientID: p.ClientID}
+		if actor := strings.TrimSpace(r.Header.Get(runtimecontract.ActorHeader)); actor != "" {
+			p.Actor, _ = json.Marshal(struct {
+				Sub string `json:"sub"`
+			}{actor})
+		}
+	}
+	if p.Subject == "" {
+		return r, nil
+	}
+	type subID struct {
+		Format string        `json:"format"`
+		Issuer string        `json:"iss"`
+		Sub    holon.Subject `json:"sub"`
+	}
+	type tctx struct {
+		Claims map[string]json.RawMessage `json:"claims"`
+	}
+	claims := struct {
+		SubID    subID           `json:"sub_id"`
+		ClientID string          `json:"client_id"`
+		Scope    string          `json:"scope"`
+		Context  *tctx           `json:"tctx,omitempty"`
+		Actor    json.RawMessage `json:"act,omitempty"`
+	}{
+		SubID:    subID{Format: "iss_sub", Issuer: cmp.Or(p.Issuer, "https://issuer.test"), Sub: p.Subject},
+		ClientID: cmp.Or(p.ClientID, "holon-testing"),
+		Scope:    strings.Join(p.Scopes, " "),
+		Actor:    p.Actor,
+	}
+	if len(p.Claims) > 0 {
+		claims.Context = &tctx{Claims: p.Claims}
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return nil, err
+	}
+	r.Header.Set(txnTokenHeader, unsignedJWTHeader+"."+base64.RawURLEncoding.EncodeToString(payload)+".test")
+	return r, nil
 }
 
 type transport Client
 
 func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
-	r = r.Clone(r.Context())
-	r.URL = &url.URL{Scheme: "http", Host: "app.test", Path: "/mcp"}
-	if p := c.principal; p.Subject != "" {
-		claims := map[string]any{
-			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": string(p.Subject)},
-			"client_id": cmp.Or(p.ClientID, "holon-testing"),
-			"scope":     strings.Join(p.Scopes, " "),
+	req, err := (*Client)(c).inject(r)
+	if err != nil {
+		if r.Body != nil {
+			r.Body.Close()
 		}
-		if len(p.Claims) > 0 {
-			claims["tctx"] = map[string]any{"claims": p.Claims}
-		}
-		if len(p.Actor) > 0 {
-			claims["act"] = p.Actor
-		}
-		payload, err := json.Marshal(claims)
-		if err != nil {
-			if r.Body != nil {
-				r.Body.Close()
-			}
-			return nil, err
-		}
-		r.Header.Set("Txn-Token", unsignedJWTHeader+"."+base64.RawURLEncoding.EncodeToString(payload)+".test")
+		return nil, err
 	}
-	if c.caller != (holon.Caller{}) {
-		r.Header.Set(runtimecontract.CallerHeader, runtimecontract.FormatCallerHeader(c.caller.Session, c.caller.App))
-	}
-	return c.app.RoundTrip(r)
+	req.URL = &url.URL{Scheme: "http", Host: "app.test", Path: protocol.MCPPath}
+	return c.app().RoundTrip(req)
 }
 
 // RawSession connects an MCP ClientSession with automatic multi-round-trip disabled for low-level wire assertions.
@@ -147,7 +211,7 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
 	})
 	return mc.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:             "http://app.test/mcp",
+		Endpoint:             "http://app.test" + protocol.MCPPath,
 		HTTPClient:           &http.Client{Transport: (*transport)(c)},
 		DisableStandaloneSSE: true,
 		MaxRetries:           -1,
