@@ -123,9 +123,6 @@ type AppConfig struct {
 	// Egress lists the hosts the app may connect to. If it is nil, the app may connect to any public host, and if it is
 	// empty but not nil, to none.
 	Egress []EgressDestination
-	// Reach is how far the calls go that the app makes for a person: if empty, to the apps in Requires, and if
-	// "person", to any app the person can use, once they let this app act as them.
-	Reach string
 	// Requires are the MCP servers that the app calls, by the name it gives [Connect].
 	Requires map[string]Requirement
 	// Bindings names the apps whose bind tool gives this app credentials, such as those of a database.
@@ -203,8 +200,8 @@ func NewApp(cfg AppConfig) *App {
 		serverOpts.Capabilities.AddExtension(uiExtension, nil)
 	}
 	declared := map[string]any{
-		"settings": cfg.Settings, "egress": cfg.Egress, "reach": cfg.Reach,
-		"requires": cfg.Requires, "bindings": cfg.Bindings, "wellKnown": cfg.WellKnown,
+		"settings": cfg.Settings, "egress": cfg.Egress, "requires": cfg.Requires,
+		"bindings": cfg.Bindings, "wellKnown": cfg.WellKnown,
 	}
 	maps.DeleteFunc(declared, func(_ string, value any) bool { return reflect.ValueOf(value).IsZero() })
 	if len(declared) != 0 {

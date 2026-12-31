@@ -324,7 +324,6 @@ func TestAppDeclarations(t *testing.T) {
 				{Name: "LIMIT", Default: "30"},
 			},
 			Egress: []holon.EgressDestination{{Host: "{DATABASE_HOST}", Ports: []int32{5432, 6432}}},
-			Reach:  "person",
 			Requires: map[string]holon.Requirement{
 				"audit":   {MayAct: true},
 				"billing": {Name: "io.github.acme/billing", Version: "1.2.0", Registry: "https://registry.example"},
@@ -336,7 +335,6 @@ func TestAppDeclarations(t *testing.T) {
 		}, `{"sh.holon/app":{` +
 			`"bindings":["postgres"],` +
 			`"egress":[{"host":"{DATABASE_HOST}","ports":[5432,6432]}],` +
-			`"reach":"person",` +
 			`"requires":{"audit":{"mayAct":true},"billing":{"name":"io.github.acme/billing","registry":"https://registry.example","version":"1.2.0"},` +
 			`"hf":{"url":"https://huggingface.co/mcp"},"stock":{}},` +
 			`"settings":[{"description":"Where orders are","isRequired":true,"isSecret":true,"name":"DATABASE_URL"},{"name":"DATABASE_HOST"},{"default":"30","name":"LIMIT"}],` +
