@@ -18,18 +18,15 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
-	"uuid"
 
 	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -60,20 +57,6 @@ var (
 		"valueOf":              true,
 	}
 )
-
-// ToolError is the only error of a function whose message and optional Data are returned to callers.
-// All other errors and panics are redacted behind a logged reference, the call's trace ID or a generated UUID.
-type ToolError struct {
-	// Message tells callers what went wrong.
-	Message string
-	// Data is returned to callers with the message.
-	Data any
-	// Cause is written to the app's logs and never returned to callers.
-	Cause error
-}
-
-func (e *ToolError) Error() string { return e.Message }
-func (e *ToolError) Unwrap() error { return e.Cause }
 
 // AppConfig configures an app made by [NewApp]. Omitted Name, Version, Description, Title, and WebsiteURL are filled
 // from server.json: the nearest one in or above the directory of the source file that calls NewApp, within its module,
@@ -417,62 +400,6 @@ func hasPage(files fs.FS) bool {
 	return err == nil && info.IsDir()
 }
 
-func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
-	return func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
-		defer func() {
-			if r := recover(); r != nil {
-				result, err = failure(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
-			}
-		}()
-		if len(req.Params.Arguments) == 0 || string(req.Params.Arguments) == "null" {
-			req.Params.Arguments = json.RawMessage("{}")
-		}
-		if result, err = run(ctx, req); err != nil {
-			return failure(ctx, tool, err)
-		}
-		return result, nil
-	}
-}
-
-// failure answers a call that ended with err: the function's own refusal, a [ToolError], as a result, and anything else
-// as a protocol error, so that who watches the function or serves its events tries again.
-func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, error) {
-	shown, _ := errors.AsType[*ToolError](err)
-	asks, _ := errors.AsType[*jsonrpc.Error](err)
-	var problem struct{ Type string }
-	if shown == nil && asks != nil && json.Unmarshal(asks.Data, &problem) == nil && strings.HasPrefix(problem.Type, "https://holonlabs.ai/problems/") {
-		shown = &ToolError{Message: asks.Message, Cause: err}
-	}
-	traceID := trace.SpanContextFromContext(ctx).TraceID()
-	switch {
-	case shown != nil:
-		attrs := []slog.Attr{slog.String("message", shown.Message)}
-		if traceID.IsValid() {
-			attrs = append(attrs, slog.String("trace_id", traceID.String()))
-		}
-		if shown.Cause != nil {
-			attrs = append(attrs, slog.String("cause", fmt.Sprintf("%.4096v", shown.Cause)))
-		}
-		slog.LogAttrs(ctx, slog.LevelWarn, tool+" refused", attrs...)
-	case ctx.Err() != nil:
-		shown = &ToolError{Message: tool + " was cancelled."}
-	default:
-		var ref string
-		if traceID.IsValid() {
-			ref = traceID.String()
-		} else {
-			ref = uuid.New().String()
-		}
-		slog.ErrorContext(ctx, tool+" failed", "reference", ref, "cause", fmt.Sprintf("%.4096v", err))
-		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref)}
-	}
-	return &mcp.CallToolResult{
-		IsError:           true,
-		Content:           []mcp.Content{&mcp.TextContent{Text: shown.Message}},
-		StructuredContent: shown.Data,
-	}, nil
-}
-
 func (a *App) confirmSeal(ctx context.Context, until int64, tool string, question Question, args json.RawMessage) string {
 	who := Context(ctx)
 	principal, caller := cmp.Or(who.principal, &Principal{}), cmp.Or(who.Caller, &Caller{})
@@ -512,13 +439,13 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Qu
 		asked := a.confirmSeal(ctx, until, tool, question, req.Params.Arguments)
 		if until >= now.UnixMilli() && hmac.Equal([]byte(req.Params.RequestState), []byte(asked)) {
 			if question.typing && answer.Content["confirmation"] != question.typed {
-				return nil, &ToolError{Message: tool + " was not confirmed, so it did nothing. Type " + question.typed + " to confirm."}
+				return nil, &FnError{Message: tool + " was not confirmed, so it did nothing. Type " + question.typed + " to confirm."}
 			}
 			return nil, ctx.Err()
 		}
 	}
 	if !shows(req.ClientCapabilities(), "form") {
-		return nil, &ToolError{Message: tool + " asks its caller to confirm first, which this client cannot do."}
+		return nil, &FnError{Message: tool + " asks its caller to confirm first, which this client cannot do."}
 	}
 	return &mcp.CallToolResult{
 		InputRequests: mcp.InputRequestMap{

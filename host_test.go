@@ -453,9 +453,9 @@ func TestRequestContext(t *testing.T) {
 			hdr  http.Header
 			want map[string]string
 		}{
-			{&holon.ToolError{Message: "Sign in first."}, traced, map[string]string{"message": "Sign in first.", "trace_id": trace}},
-			{&holon.ToolError{Message: "Sign in first."}, nil, map[string]string{"message": "Sign in first."}},
-			{&holon.ToolError{Message: "Unavailable.", Cause: errors.New("db down")}, traced, map[string]string{"message": "Unavailable.", "trace_id": trace, "cause": "db down"}},
+			{&holon.FnError{Message: "Sign in first."}, traced, map[string]string{"message": "Sign in first.", "trace_id": trace}},
+			{&holon.FnError{Message: "Sign in first."}, nil, map[string]string{"message": "Sign in first."}},
+			{&holon.FnError{Message: "Unavailable.", Cause: errors.New("db down")}, traced, map[string]string{"message": "Unavailable.", "trace_id": trace, "cause": "db down"}},
 		} {
 			toolErr = tc.err
 			res, err := tryTool(t.Context(), platformOrigin+"/mcp", tc.hdr, "fail")
