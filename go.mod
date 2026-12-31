@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/google/jsonschema-go v0.4.4
-	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261230210305-04e3179f1325
+	github.com/holon-sh/protocol v0.0.1-dev.26.0.20261231032227-7bc5d150191d
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	go.opentelemetry.io/otel v1.47.0
