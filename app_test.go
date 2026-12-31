@@ -1,6 +1,7 @@
 package holon_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,6 @@ import (
 	"os"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -211,55 +211,30 @@ func TestAppServe(t *testing.T) {
 	}
 }
 
-type logRecord struct {
-	level slog.Level
-	msg   string
-	attrs map[string]string
-}
-
-type logRecorder struct {
-	mu      sync.Mutex
-	records []logRecord
-}
-
-func (r *logRecorder) Enabled(context.Context, slog.Level) bool { return true }
-
-func (r *logRecorder) Handle(_ context.Context, rec slog.Record) error {
-	attrs := map[string]string{}
-	rec.Attrs(func(a slog.Attr) bool {
-		attrs[a.Key] = a.Value.String()
-		return true
-	})
-	r.mu.Lock()
-	r.records = append(r.records, logRecord{level: rec.Level, msg: rec.Message, attrs: attrs})
-	r.mu.Unlock()
-	return nil
-}
-
-func (r *logRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
-func (r *logRecorder) WithGroup(string) slog.Handler      { return r }
-
-func (r *logRecorder) drain() []logRecord {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	got := r.records
-	r.records = nil
-	return got
-}
-
-func recordLogs(t *testing.T) *logRecorder {
+// recordLogs returns a function that returns what was logged since its last call.
+func recordLogs(t *testing.T) func() []map[string]string {
 	t.Helper()
-	rec, prev, out, flags := &logRecorder{}, slog.Default(), log.Writer(), log.Flags()
-	slog.SetDefault(slog.New(rec))
+	logs, prev, out, flags := new(bytes.Buffer), slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev); log.SetOutput(out); log.SetFlags(flags) })
-	return rec
+	return func() (records []map[string]string) {
+		for lines := json.NewDecoder(logs); lines.More(); {
+			var record map[string]string
+			if err := lines.Decode(&record); err != nil {
+				t.Fatal(err)
+			}
+			delete(record, "time")
+			records = append(records, record)
+		}
+		return records
+	}
 }
 
 func TestAppServesHolonUIDistBundles(t *testing.T) {
 	dist := t.TempDir() + "/dist"
 	fromDir := orders(dist)
 	dirOrigin, _ := serving(t.Context(), t, fromDir.Serve)
-	logs := recordLogs(t)
+	drain := recordLogs(t)
 	for _, stage := range []struct {
 		files       map[string]string
 		want, cause string
@@ -274,9 +249,9 @@ func TestAppServesHolonUIDistBundles(t *testing.T) {
 		if err != nil {
 			got = err.Error()
 		}
-		logged := logs.drain()
+		logged := drain()
 		logOK := stage.cause == "" && len(logged) == 0 ||
-			stage.cause != "" && len(logged) == 1 && logged[0].level == slog.LevelError && strings.Contains(logged[0].attrs["cause"], stage.cause)
+			stage.cause != "" && len(logged) == 1 && logged[0]["level"] == "ERROR" && strings.Contains(logged[0]["cause"], stage.cause)
 		if !strings.Contains(got, stage.want) || strings.Contains(got, dist) || !logOK {
 			t.Errorf("ui://page over %v = %q, want %q; logs: %+v", stage.files, got, stage.want, logged)
 		}

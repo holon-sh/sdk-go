@@ -224,7 +224,7 @@ func TestTask(t *testing.T) {
 			t.Errorf("holontest.Call on task: %+v, %v", job, err)
 		}
 
-		logs := recordLogs(t)
+		drain := recordLogs(t)
 		app.set("sf", holon.TaskState{Status: holon.TaskFailed, Message: "The disk is full."})
 		late := task.Cancel(t.Context())
 		if st, err := task.Status(t.Context()); late != nil || err != nil || st.Status != holon.TaskFailed || st.Message != "The disk is full." {
@@ -233,7 +233,7 @@ func TestTask(t *testing.T) {
 		if _, err := task.Result(t.Context()); fmt.Sprintf("%T %v", err, err) != "*holon.ToolError The disk is full." {
 			t.Errorf("result of failed task: %T %v", err, err)
 		}
-		if logged := logs.drain(); len(logged) != 0 {
+		if logged := drain(); len(logged) != 0 {
 			t.Errorf("polling a failed task logged %+v", logged)
 		}
 		sf.Drive, sf.State = new("gone"), completed
