@@ -24,23 +24,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// clientError, decodeResult, and call mirror what holon types generate writes in each client.
-type clientError struct {
-	Tool   string
-	Result *mcp.CallToolResult
-}
-
-func (e *clientError) Error() string {
-	if e.Result.NeedsInput() {
-		return e.Tool + " asks"
-	}
-	return e.Tool + ": " + text(e.Result)
-}
-
+// decodeCall and call mirror what holon types generate writes in each client.
 func decodeCall[Out any](tool string) func(*mcp.CallToolResult) (Out, error) {
 	return func(result *mcp.CallToolResult) (out Out, err error) {
 		if result.IsError || result.NeedsInput() {
-			return out, &clientError{tool, result}
+			return out, holon.NewCallError("shop", tool, result)
 		}
 		return decode[Out](result.StructuredContent)
 	}
@@ -105,7 +93,7 @@ func (r *reports) find(id holon.TaskID) (*exporting, error) {
 	case "":
 		return nil, nil
 	case "secret":
-		return nil, &holon.ToolError{Message: "You can't see this store."}
+		return nil, &holon.FnError{Message: "You can't see this store."}
 	case "broken":
 		panic("no database")
 	}
@@ -132,7 +120,7 @@ func newReports() *reports {
 		job := exporting{ExportID: id, Store: in.Store, State: holon.TaskState{Status: holon.TaskWorking, Message: "Half done"}}
 		switch in.Store {
 		case "closed":
-			return job, &holon.ToolError{Message: "The store is closed."}
+			return job, &holon.FnError{Message: "The store is closed."}
 		case "quick":
 			job.State = holon.TaskState{Status: holon.TaskCompleted}
 		case "unsaved":
@@ -160,7 +148,7 @@ func newReports() *reports {
 		Cancel("stop_export", "Stop an export.", cancel).
 		Result("find_export", "Get the address of an export that is ready.", func(_ context.Context, job exporting) (exported, error) {
 			if job.Drive != nil && *job.Drive == "gone" {
-				return exported{}, &holon.ToolError{Message: "The drive is gone."}
+				return exported{}, &holon.FnError{Message: "The drive is gone."}
 			}
 			return exported{"/" + job.Store}, nil
 		})
@@ -230,7 +218,7 @@ func TestTask(t *testing.T) {
 		if st, err := task.Status(t.Context()); late != nil || err != nil || st.Status != holon.TaskFailed || st.Message != "The disk is full." {
 			t.Errorf("status of failed task: cancel=%v st=%+v err=%v", late, st, err)
 		}
-		if _, err := task.Result(t.Context()); fmt.Sprintf("%T %v", err, err) != "*holon.ToolError The disk is full." {
+		if _, err := task.Result(t.Context()); fmt.Sprintf("%T %v", err, err) != "*holon.CallError The disk is full." {
 			t.Errorf("result of failed task: %T %v", err, err)
 		}
 		if logged := logs.drain(); len(logged) != 0 {
@@ -249,6 +237,8 @@ func TestTask(t *testing.T) {
 		}
 		if _, err := task.Result(t.Context()); !errors.Is(err, holon.ErrTaskCancelled) {
 			t.Errorf("result of cancelled task: %v", err)
+		} else if ce, ok := errors.AsType[*holon.CallError](err); !ok || !ce.Cancelled || ce.App != "app" || ce.Tool != "export" {
+			t.Errorf("cancelled task CallError: %#v", err)
 		}
 
 		if _, err := holontest.Start(t.Context(), alice, app.export, shopIn{"unsaved"}); err == nil || !strings.Contains(err.Error(), "export failed. The app's logs have the cause") {
@@ -260,8 +250,13 @@ func TestTask(t *testing.T) {
 				t.Errorf("status of %s: %v", id, err)
 			}
 		}
+		app.jobs.Store(sf.ExportID, exporting{Store: "secret"})
+		if _, err := task.Status(t.Context()); err == nil {
+			t.Errorf("status of refused task: nil, want *CallError")
+		} else if ce, ok := errors.AsType[*holon.CallError](err); !ok || ce.App != "app" || ce.Tool != "export" || ce.Message != "You can't see this store." {
+			t.Errorf("status of refused task: %#v, want CallError", err)
+		}
 		for change, want := range map[*exporting]string{
-			{Store: "secret"}: "-32602 You can't see this store.",
 			{Store: "broken"}: "-32603 export's task failed.",
 			{Store: "sf", State: holon.TaskState{Status: "done"}}:                                                            "-32603 export's task failed.",
 			{Store: "sf", State: holon.TaskState{Status: holon.TaskWorking, Question: "Which drive?"}}:                       "-32603 export's task failed.",
@@ -374,7 +369,7 @@ func TestTaskBetweenApps(t *testing.T) {
 	if len(asked) != 2 || asked[0] != "tools/call export" || !strings.HasPrefix(asked[1], "tasks/get export:") {
 		t.Errorf("the plain call sent %q, want 1 tools/call + 1 tasks/get", asked)
 	}
-	if out, err := export(t.Context(), session, shopIn{"closed"}); err == nil || err.Error() != "export: The store is closed." {
+	if out, err := export(t.Context(), session, shopIn{"closed"}); err == nil || err.Error() != "The store is closed." {
 		t.Errorf("plain call that is refused: %v, %v", out, err)
 	}
 	if greeting, err := remote[exported](session, "hello").Start(t.Context(), shopIn{"sf"}); err != nil {
@@ -382,7 +377,7 @@ func TestTaskBetweenApps(t *testing.T) {
 	} else if out, err := greeting.Result(t.Context()); err != nil || out.URL != "/hello" {
 		t.Errorf("result of a function that is no task: %v, %v", out, err)
 	}
-	if task, err := remote[exported](session, "export").Start(t.Context(), shopIn{"closed"}); err == nil || err.Error() != "export: The store is closed." {
+	if task, err := remote[exported](session, "export").Start(t.Context(), shopIn{"closed"}); err == nil || err.Error() != "The store is closed." {
 		t.Errorf("start that is refused: %v, %v", task, err)
 	}
 
@@ -546,15 +541,32 @@ func TestTaskAnswers(t *testing.T) {
 	for name, tc := range map[string]struct {
 		answers []any // each a status of the HTTP response, a task, or nil for a lost connection
 		want    string
+		check   func(*testing.T, error)
 	}{
 		"lost answers": {[]any{503, nil, object{"status": "working", "pollIntervalMs": 5},
-			object{"status": "completed", "result": object{"content": []any{}, "structuredContent": object{"url": "/sf"}}}}, "/sf <nil>"},
-		"refused":          {[]any{403}, "rejected by transport"},
-		"protocol error":   {[]any{object{"status": "failed", "error": rpcError{Code: -32000, Message: "It broke."}}}, "It broke."},
-		"no result":        {[]any{object{"status": "completed"}}, "nothing to go with it"},
-		"cancelled":        {[]any{object{"status": "cancelled", "inputRequests": nil}}, "cancelled"},
-		"question":         {[]any{object{"status": "input_required", "inputRequests": object{"connect": object{"method": "elicitation/create", "params": object{"mode": "url", "message": "Connect."}}}}}, "export asks"},
-		"unknown question": {[]any{object{"status": "input_required", "inputRequests": object{"pay": object{"method": "payment/create"}}}}, `unsupported InputRequest method: "payment/create"`},
+			object{"status": "completed", "result": object{"content": []any{}, "structuredContent": object{"url": "/sf"}}}}, "/sf <nil>", nil},
+		"refused": {[]any{403}, "rejected by transport", nil},
+		"protocol error": {[]any{object{"status": "failed", "error": rpcError{Code: -32000, Message: "It broke."}}}, "It broke.", func(t *testing.T, err error) {
+			if _, isCall := errors.AsType[*holon.CallError](err); isCall {
+				t.Errorf("failed task produced CallError %#v, want jsonrpc.Error", err)
+			}
+			if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != -32000 {
+				t.Errorf("failed task = %T %v, want -32000 jsonrpc.Error", err, err)
+			}
+		}},
+		"no result": {[]any{object{"status": "completed"}}, "nothing to go with it", nil},
+		"cancelled": {[]any{object{"status": "cancelled", "inputRequests": nil}}, "shop.export: the task was cancelled", func(t *testing.T, err error) {
+			ce, ok := errors.AsType[*holon.CallError](err)
+			if !ok || !ce.Cancelled || ce.App != "shop" || ce.Tool != "export" || !errors.Is(err, holon.ErrTaskCancelled) {
+				t.Errorf("cancelled task = %#v", err)
+			}
+		}},
+		"question": {[]any{object{"status": "input_required", "inputRequests": object{"connect": object{"method": "elicitation/create", "params": object{"mode": "url", "message": "Connect."}}}}}, "shop.export: additional input required: Connect.", func(t *testing.T, err error) {
+			if _, ok := errors.AsType[*holon.CallError](err); !ok {
+				t.Errorf("question task = %T %v, want *CallError", err, err)
+			}
+		}},
+		"unknown question": {[]any{object{"status": "input_required", "inputRequests": object{"pay": object{"method": "payment/create"}}}}, `unsupported InputRequest method: "payment/create"`, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			session := caller(t, nil, func(w http.ResponseWriter, _ *http.Request, asked message) bool {
@@ -573,6 +585,9 @@ func TestTaskAnswers(t *testing.T) {
 			out, err := remote[exported](session, "export").Task("1").Result(t.Context())
 			if got := fmt.Sprint(out.URL, " ", err); !strings.HasSuffix(got, tc.want) || len(tc.answers) != 0 {
 				t.Errorf("result: %s, with %d answers to come", got, len(tc.answers))
+			}
+			if tc.check != nil {
+				tc.check(t, err)
 			}
 		})
 	}
@@ -642,7 +657,7 @@ func TestTaskThatWaitsForAPerson(t *testing.T) {
 	if _, err := task.Result(t.Context()); err == nil || !strings.Contains(err.Error(), "Which drive?") {
 		t.Errorf("result of a task that asks: %v", err)
 	}
-	for action, want := range map[string]string{"cancel": "export asks", "accept": "<nil>"} {
+	for action, want := range map[string]string{"cancel": "shop.export: additional input required: Which drive?", "accept": "<nil>"} {
 		asks := 0
 		session := caller(t, app.App, func(_ http.ResponseWriter, _ *http.Request, sent message) bool {
 			if sent.Method == "tasks/get" && asks == 0 {

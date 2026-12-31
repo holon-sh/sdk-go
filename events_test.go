@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -207,6 +208,8 @@ func TestSubscriptionStreams(t *testing.T) {
 
 func TestEvents(t *testing.T) {
 	app := newShop()
+	var cancelPoll atomic.Bool
+	cancelRequests(app.App, func(method string) bool { return method == "events/poll" && cancelPoll.Swap(false) })
 	_, p := behindHolon(t, app.App)
 	ask := func(method, name string, params object) message {
 		params["_meta"] = object{"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": object{}}
@@ -272,5 +275,11 @@ func TestEvents(t *testing.T) {
 		if got := poll(tc.params); got != tc.want {
 			t.Errorf("%v: %s, want %s", tc.params, got, tc.want)
 		}
+	}
+	logs := recordLogs(t)
+	cancelPoll.Store(true)
+	if aborted := ask("events/poll", "placed", object{"name": "placed", "cursor": "start"}); aborted.Error == nil ||
+		aborted.Error.Code != -32603 || aborted.Error.Message != "placed was cancelled." || len(logs.drain()) != 0 {
+		t.Errorf("aborted poll = %+v", aborted)
 	}
 }

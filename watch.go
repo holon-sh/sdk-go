@@ -82,7 +82,7 @@ func (r Remote[Out]) Watch(ctx context.Context, in any) iter.Seq2[Out, error] {
 			var out Out
 			got, err := session.CallTool(attempt, &mcp.CallToolParams{Name: r.Name, Arguments: in})
 			if err == nil {
-				out, err = r.Decode(got)
+				out, err = r.decode(p.name, r.Name, got)
 			}
 			switch {
 			case err == nil:

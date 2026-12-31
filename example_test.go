@@ -25,7 +25,7 @@ func findOrder(ctx context.Context, in OrderID) (Order, error) {
 	order := Order{ID: in.ID}
 	err := db.QueryRowContext(ctx, "SELECT item FROM orders WHERE id = $1", in.ID).Scan(&order.Item)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Order{}, &holon.ToolError{Message: "There is no order " + in.ID + "."}
+		return Order{}, &holon.FnError{Message: "There is no order " + in.ID + "."}
 	}
 	return order, err
 }

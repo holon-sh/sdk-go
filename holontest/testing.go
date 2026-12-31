@@ -29,7 +29,7 @@
 //			t.Fatal(err)
 //		}
 //		_, err := holontest.Call(t.Context(), ada, priceOf, tea)
-//		if refusal, ok := errors.AsType[*holon.ToolError](err); !ok || refusal.Message != "tea is not on sale." {
+//		if refusal, ok := errors.AsType[*holon.CallError](err); !ok || refusal.Message != "tea is not on sale." {
 //			t.Errorf("price_of a removed item: %v", err)
 //		}
 //	}
@@ -156,7 +156,7 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 }
 
 // Call invokes a typed Holon function or awaits a typed Holon task, decoding its typed output. A tool error is returned
-// as a *holon.ToolError. If the function asks its caller first, Call returns an error and the function does not run;
+// as a *holon.CallError. If the function asks its caller first, Call returns an error and the function does not run;
 // use [CallConfirmed]. A task whose Result returns another type than its job takes [Start], and [Task] with that type.
 func Call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In) (Out, error) {
 	_, out, err := run(ctx, c, tool, in, nil, nil, true)
@@ -231,12 +231,6 @@ func run[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Ou
 }
 
 func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
-	if res.IsError {
-		return out, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
-	}
-	for _, asked := range res.InputRequests {
-		return out, fmt.Errorf("the task waits for an answer: %+v", asked)
-	}
 	rt := reflect.TypeFor[Out]()
 	switch rt {
 	case reflect.TypeFor[struct{}]():
@@ -268,13 +262,4 @@ func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
 		return out, err
 	}
 	return wrapped.Result, err
-}
-
-func extractText(res *mcp.CallToolResult) string {
-	for _, c := range res.Content {
-		if tc, ok := c.(*mcp.TextContent); ok {
-			return tc.Text
-		}
-	}
-	return ""
 }

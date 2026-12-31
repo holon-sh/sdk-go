@@ -225,6 +225,9 @@ func final(ctx context.Context, err error) bool {
 	if _, refused := errors.AsType[refusal](err); refused {
 		return true
 	}
+	if _, callErr := errors.AsType[*CallError](err); callErr {
+		return true
+	}
 	if status, ok := ctx.Value(statusKey{}).(*atomic.Int32); ok {
 		switch code := status.Load(); {
 		case code == 0 || code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests:

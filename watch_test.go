@@ -53,7 +53,10 @@ func newShop() *shop {
 		return *s.rows.Load(), nil
 	})
 	s.Event("placed", "Orders placed in a store, oldest first.",
-		func(_ context.Context, _ storeFilter, since string) ([]row, error) {
+		func(ctx context.Context, _ storeFilter, since string) ([]row, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			after, _ := strconv.ParseInt(since, 10, 64)
 			return slices.DeleteFunc(slices.Clone(*s.rows.Load()), func(r row) bool { return r.ID <= after }), nil
 		},
@@ -61,7 +64,7 @@ func newShop() *shop {
 			rows := *s.rows.Load()
 			switch {
 			case in.Store == "secret":
-				return "", &holon.ToolError{Message: "You can't see this store."}
+				return "", &holon.FnError{Message: "You can't see this store."}
 			case in.Store == "broken":
 				return "", errors.New("the database is away")
 			case len(rows) == 0:
@@ -167,10 +170,12 @@ func TestWatch(t *testing.T) {
 		app.Changed(t.Context())
 		next(24, time.Second)
 
-		app.fail.Store(new(error(&holon.ToolError{Message: "You left the team."})))
+		app.fail.Store(new(error(&holon.FnError{Message: "You left the team."})))
 		app.Changed(t.Context())
-		if got := <-answers; got.err == nil || got.err.Error() != "list: You left the team." {
+		if got := <-answers; got.err == nil {
 			t.Errorf("refused read: %+v", got)
+		} else if ce, ok := errors.AsType[*holon.CallError](got.err); !ok || ce.Message != "You left the team." {
+			t.Errorf("refused read: %T %+v", got.err, got.err)
 		}
 		if got, more := <-answers; more {
 			t.Errorf("answer after a refusal: %+v", got)
