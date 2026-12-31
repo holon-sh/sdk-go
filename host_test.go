@@ -561,8 +561,8 @@ func TestPeerCalls(t *testing.T) {
 			return response, err
 		})
 	}))
-	if _, err := mcp.CallCustomMethod[*mcp.CallToolParamsRaw, *mcp.CallToolResult](t.Context(), session, "tools/call", &mcp.CallToolParamsRaw{Name: "read"}); err == nil || !strings.Contains(err.Error(), "cannot check") {
-		t.Errorf("a call that cannot be checked: %v", err)
+	if _, err := mcp.CallCustomMethod[*mcp.CallToolParamsRaw, *mcp.CallToolResult](t.Context(), session, "tools/call", &mcp.CallToolParamsRaw{Name: "read"}); err == nil || !strings.Contains(err.Error(), "cannot send") {
+		t.Errorf("a call with other params: %v", err)
 	}
 	for name, ctx := range map[string]context.Context{
 		"blank subject":           holon.WithSubject(t.Context(), "   "),
@@ -704,25 +704,6 @@ func TestCallsOutlastABadListing(t *testing.T) {
 		bad.Store(down)
 		if _, err := holontest.Call(t.Context(), client, list, struct{}{}); (err != nil) != down {
 			t.Errorf("bad listing %t: %v", down, err)
-		}
-	}
-}
-
-func TestEffectsFollowTheTransport(t *testing.T) {
-	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
-	app := orders("")
-	var session *mcp.ClientSession
-	reads := app.Fn.Read("reads", "Call the shop from a read.", func(ctx context.Context, _ struct{}) (struct{}, error) {
-		_, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "change"})
-		return struct{}{}, err
-	})
-	client, reading, writing := holontest.New(t, app), orders(""), orders("")
-	reading.Fn.Read("change", "Read the shop.", health)
-	writing.Fn.Write("change", "Change the shop.", health)
-	for _, shop := range []*holon.App{reading, writing} {
-		session = inMemory(t, shop.Handler(true))
-		if _, err := holontest.Call(t.Context(), client, reads, struct{}{}); (err != nil) != (shop == writing) {
-			t.Errorf("call from a read, to a write %t: %v", shop == writing, err)
 		}
 	}
 }

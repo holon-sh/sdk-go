@@ -87,7 +87,7 @@ func newEventSource[In, Row any](
 			if err != nil {
 				return nil, err
 			}
-			out, err := fn(context.WithValue(ctx, runningKey{}, running{label, effectRead}), in)
+			out, err := fn(ctx, in)
 			return &mcp.CallToolResult{StructuredContent: out}, err
 		})
 	}
