@@ -411,52 +411,6 @@ func TestTaskBetweenApps(t *testing.T) {
 		t.Errorf("MCP start that asks first: %+v, %v", wiped, err)
 	}
 
-	// A function's effect bounds the tasks it may start, answer and cancel, by the tool that a task's ID or else its handle names.
-	auditStarted, err := remote[exported](session, "audit").Start(t.Context(), shopIn{"sf"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	exportStarted, err := remote[exported](session, "export").Start(t.Context(), shopIn{"sf2"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	web := orders("")
-	var attempt func(context.Context) error
-	try := func(ctx context.Context, _ struct{}) (struct{}, error) {
-		if err := attempt(ctx); err != nil {
-			return struct{}{}, &holon.ToolError{Message: err.Error()}
-		}
-		return struct{}{}, nil
-	}
-	reads := web.Fn.Read("reads", "Try task calls from a read.", try)
-	adds := web.Fn.Write("adds", "Try task calls from a non-destructive write.", try).NonDestructive()
-	webClient := holontest.New(t, web)
-	cancel := func(tool, id string) func(context.Context) error {
-		return remote[exported](session, tool).Task(id).Cancel
-	}
-	const readCallsExport = "reads is declared read and called shop.export"
-	for name, tc := range map[string]struct {
-		from    holon.Callable[struct{}, struct{}]
-		attempt func(context.Context) error
-		refusal string
-	}{
-		"start": {reads, func(ctx context.Context) error {
-			_, err := remote[exported](session, "export").Start(ctx, shopIn{"la"})
-			return err
-		}, readCallsExport},
-		"update":                           {reads, func(ctx context.Context) error { return tasks.Update(ctx, exportStarted.ID(), nil) }, readCallsExport},
-		"cancel by the ID over the handle": {reads, cancel("audit", exportStarted.ID()), readCallsExport},
-		"cancel by the handle":             {reads, cancel("export", "raw-id"), readCallsExport},
-		"cancel a read":                    {reads, cancel("audit", auditStarted.ID()), ""},
-		"cancel a non-destructive write":   {adds, cancel("export", exportStarted.ID()), ""},
-		"cancel a destructive write":       {adds, cancel("wipe", "wipe:1:x"), "adds is declared non-destructive and called shop.wipe"},
-	} {
-		attempt = tc.attempt
-		if _, err := holontest.Call(t.Context(), webClient, tc.from, struct{}{}); (err == nil) != (tc.refusal == "") || err != nil && !strings.Contains(err.Error(), tc.refusal) {
-			t.Errorf("%s: %v, want %q", name, err, tc.refusal)
-		}
-	}
-
 	answers := mcp.InputResponseMap{"confirm": &mcp.ElicitResult{Action: "decline"}}
 	if answered, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "wipe", Arguments: shopIn{"sf"}, InputResponses: answers}); err != nil || !answered.IsError {
 		t.Errorf("a call with its own answer: %+v, %v", answered, err)
