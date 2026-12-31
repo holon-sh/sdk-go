@@ -13,7 +13,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"testing/synctest"
@@ -711,93 +711,34 @@ func TestConfirmationExpires(t *testing.T) {
 	})
 }
 
-func TestCallsToOtherApps(t *testing.T) {
-	var ran, unlisted atomic.Int64
-	peer := newApp()
-	add := func(name string, hints *mcp.ToolAnnotations) {
-		mcp.AddTool(peer.Server(), &mcp.Tool{Name: name, Annotations: hints}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-			ran.Add(1)
-			return nil, nil, nil
-		})
-	}
-	add("unannotated", nil)
-	add("partial", &mcp.ToolAnnotations{IdempotentHint: true})
-	add("save", &mcp.ToolAnnotations{DestructiveHint: new(false)})
-	add("wipe", &mcp.ToolAnnotations{DestructiveHint: new(true)})
-	peer.Server().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-			if code := unlisted.Load(); method == "tools/list" && code != 0 {
-				return nil, &jsonrpc.Error{Code: code, Message: "not listed"}
-			}
-			return next(ctx, method, request)
-		}
-	})
-	server := httptest.NewServer(peer.Handler(true))
+// What a function declares tells its callers about the whole of it, and does not limit what it calls.
+func TestUndoesItsWorkInAnotherApp(t *testing.T) {
+	var charged sync.Map
+	ledger := newApp()
+	ledger.Fn.Write("charge", "Charge an order.", holon.Void(func(_ context.Context, in order) error { charged.Store(in.ID, true); return nil })).NonDestructive()
+	ledger.Fn.Write("refund", "Take a charge back.", holon.Void(func(_ context.Context, in order) error { charged.Delete(in.ID); return nil }))
+	server := httptest.NewServer(ledger.Handler(true))
 	defer server.Close()
-	t.Setenv("STOCK_MCP_URL", server.URL+"/mcp")
-	stock, err := holon.Connect(t.Context(), "stock")
+	t.Setenv("LEDGER_MCP_URL", server.URL+"/mcp")
+	session, err := holon.Connect(t.Context(), "ledger")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stock.Close()
-
-	call := func(ctx context.Context, tool order) error {
-		_, err := stock.CallTool(ctx, &mcp.CallToolParams{Name: tool.ID, Arguments: map[string]any{}})
-		return err
-	}
-	writeCall := func(ctx context.Context, in order) (order, error) { return in, call(ctx, in) }
 	app := newApp()
-	ask := app.Fn.Write("ask", "Ask.",
-		func(ctx context.Context, _ order) (order, error) { return order{}, call(ctx, order{"wipe"}) }).
-		Confirm(func(ctx context.Context, in order) (holon.Question, error) { return holon.Ask("Sure?"), call(ctx, in) }).
-		NonDestructive()
-	app.Fn.Read("read", "Read.", func(ctx context.Context, in order) (order, error) { return in, call(ctx, in) })
-	app.Fn.Write("write", "Write.", writeCall).NonDestructive()
-	app.Fn.Write("destroy", "Destroy.", writeCall)
-	scan := app.Fn.Read("scan", "Scan.", begin)
-	app.Task(scan, app.Fn.Read("get_scan", "Look at a scan.", look)).
-		Cancel("stop_scan", "Stop a scan.", func(ctx context.Context, _ job) error { return call(ctx, order{"wipe"}) })
-
-	client, logs := holontest.New(t, app, holontest.As("alice")), capture(t)
-	session, err := client.RawSession(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	calls := func(caller, tool, refusal string) {
-		t.Helper()
-		logs.Reset()
-		before := ran.Load()
-		_, _ = session.CallTool(t.Context(), &mcp.CallToolParams{Name: caller, Arguments: order{tool}})
-		if refused := ran.Load() == before; refused != (refusal != "") || !strings.Contains(logs.String(), refusal) {
-			t.Errorf("%s calls %s: refused %t, want %q in the logs: %s", caller, tool, refused, refusal, logs)
+	place := app.Fn.Write("place", "Place an order that is out of stock.", holon.Void(func(ctx context.Context, in order) error {
+		if _, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "charge", Arguments: in}); err != nil {
+			return err
 		}
+		if _, stands := charged.Load(in.ID); !stands {
+			t.Error("the order was not charged")
+		}
+		_, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "refund", Arguments: in})
+		return err
+	})).NonDestructive()
+	if _, err := holontest.Call(t.Context(), holontest.New(t, app), place, order{ID: "7"}); err != nil {
+		t.Error(err)
 	}
-	for code, refusal := range map[int64]string{1001: "", 1002: "", jsonrpc.CodeInternalError: "stock's tools"} {
-		unlisted.Store(code)
-		calls("read", "save", refusal)
+	if _, stands := charged.Load("7"); stands {
+		t.Error("the charge stands")
 	}
-	unlisted.Store(0)
-	calls("read", "unannotated", "")
-	calls("read", "save", "read is declared read and called stock.save, which is not read-only")
-	calls("ask", "save", "ask's confirm is declared read and called stock.save, which is not read-only")
-	calls("write", "save", "")
-	calls("write", "wipe", "write is declared non-destructive and called stock.wipe, which may be destructive")
-	calls("write", "partial", "write is declared non-destructive and called stock.partial, which may be destructive")
-	calls("destroy", "wipe", "")
-	if err := call(t.Context(), order{"wipe"}); err != nil {
-		t.Errorf("outside a declared function: %v", err)
-	}
-	if _, err := holontest.CallConfirmed(t.Context(), client, ask, order{"unannotated"}, "Sure?"); err == nil || !strings.Contains(logs.String(), "ask is declared non-destructive and called stock.wipe") {
-		t.Errorf("a confirmed write calls wipe: %v, logs: %s", err, logs)
-	}
-	scanning, err := holontest.Start(t.Context(), client, scan, order{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := scanning.Cancel(t.Context()); err == nil || !strings.Contains(logs.String(), "stop_scan is declared read and called stock.wipe") {
-		t.Errorf("a read task's cancel calls wipe: %v, logs: %s", err, logs)
-	}
-	add("save", &mcp.ToolAnnotations{ReadOnlyHint: true})
-	calls("read", "save", "")
 }

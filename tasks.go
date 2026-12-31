@@ -87,28 +87,18 @@ func (t MCPTasks) Get(ctx context.Context, taskID string) (*DetailedTask, error)
 
 // Update answers what a task that waits for input asked.
 func (t MCPTasks) Update(ctx context.Context, taskID string, responses mcp.InputResponseMap) error {
-	return sendToTask(ctx, t.Caller, "tasks/update", taskID, "", map[string]any{"taskId": taskID, "inputResponses": responses})
+	return sendToTask(ctx, t.Caller, "tasks/update", taskID, map[string]any{"taskId": taskID, "inputResponses": responses})
 }
 
 // Cancel asks the server to stop a task, which may end otherwise all the same.
 func (t MCPTasks) Cancel(ctx context.Context, taskID string) error {
-	return sendToTask(ctx, t.Caller, "tasks/cancel", taskID, "", map[string]any{"taskId": taskID})
+	return sendToTask(ctx, t.Caller, "tasks/cancel", taskID, map[string]any{"taskId": taskID})
 }
 
-// sendToTask sends tasks/update or tasks/cancel if the running function may call the tool that started the task: the one
-// its ID names, as an app's does, or else tool.
-func sendToTask(ctx context.Context, caller ToolCaller, method, id, tool string, params map[string]any) error {
-	p, session, err := peerOf(caller)
+func sendToTask(ctx context.Context, caller ToolCaller, method, id string, params map[string]any) error {
+	p, _, err := peerOf(caller)
 	if err != nil {
 		return err
-	}
-	if named, _, ok := strings.Cut(id, ":"); ok && named != "" {
-		tool = named
-	}
-	if tool != "" {
-		if err := p.check(ctx, session, tool); err != nil {
-			return err
-		}
 	}
 	_, err = p.request(ctx, method, id, params)
 	return err
@@ -208,7 +198,7 @@ func (t *Task[Out]) Cancel(ctx context.Context) error {
 	if t.ended != nil {
 		return nil
 	}
-	return sendToTask(ctx, t.remote.Caller, "tasks/cancel", t.id, t.remote.Name, map[string]any{"taskId": t.id})
+	return MCPTasks{Caller: t.remote.Caller}.Cancel(ctx, t.id)
 }
 
 // DetailedTask is a task as [MCP] writes it, from [MCPTasks.Start] and [MCPTasks.Get].
@@ -296,7 +286,7 @@ func (p *peer) finished(ctx context.Context, session *mcp.ClientSession, tool, i
 				}
 			}
 			if len(answers) > 0 {
-				if err := sendToTask(ctx, session, "tasks/update", id, tool, map[string]any{"taskId": id, "inputResponses": answers}); err != nil {
+				if _, err := p.request(ctx, "tasks/update", id, map[string]any{"taskId": id, "inputResponses": answers}); err != nil {
 					return nil, err
 				}
 				maps.Copy(answered, answers)

@@ -22,20 +22,6 @@ const (
 	effectDestructive
 )
 
-type runningKey struct{}
-
-type running struct {
-	name   string
-	effect effect
-}
-
-func runningIn(ctx context.Context) running {
-	if function, ok := ctx.Value(runningKey{}).(running); ok {
-		return function
-	}
-	return running{effect: effectDestructive}
-}
-
 // Void adapts a function that returns only an error to return struct{}, so it can be declared with [Fn.Write] or
 // [Fn.Read] as a void tool.
 func Void[In any](fn func(context.Context, In) error) func(context.Context, In) (struct{}, error) {
@@ -55,10 +41,7 @@ type Callable[In, Out any] interface {
 
 // Fn declares the functions an app offers: Read one that changes nothing and Write one that changes something. Callers
 // see which as MCP's readOnlyHint and destructiveHint: a write may destroy something unless it is marked
-// [WriteFn.NonDestructive].
-//
-// A function cannot call another app's tool that does more than it declares, and a confirmation callback can call only
-// what a Read function can. Any declaration error is accumulated on the [App] (see [App.Err]).
+// [WriteFn.NonDestructive]. Any declaration error is accumulated on the [App] (see [App.Err]).
 type Fn struct{ app *App }
 
 // Read declares a function that changes nothing. name is what callers call it by, and description tells them, and the
@@ -120,7 +103,7 @@ func (w *WriteFn[In, Out]) Confirm(fn func(context.Context, In) (Question, error
 			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
 				return nil, &ToolError{Message: w.fn.name + " was not confirmed, so it did nothing."}
 			}
-			question, err := fn(context.WithValue(ctx, runningKey{}, running{w.fn.name + "'s confirm", effectRead}), in.(In))
+			question, err := fn(ctx, in.(In))
 			if err != nil {
 				return nil, err
 			}
@@ -309,7 +292,7 @@ func (o *offered) do(ctx context.Context, in any) (any, error) {
 	if o.effect != effectRead {
 		defer o.app.Changed(ctx)
 	}
-	return o.run(context.WithValue(ctx, runningKey{}, running{o.name, o.effect}), in)
+	return o.run(ctx, in)
 }
 
 func decodeAndValidate[In any](ctx context.Context, validateRaw func(json.RawMessage) error, raw json.RawMessage, unmarshalers *jsonv2.Unmarshalers) (In, error) {
