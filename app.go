@@ -32,11 +32,10 @@ import (
 )
 
 const (
-	appExtension         = "sh.holon/app"
-	uiExtension          = "io.modelcontextprotocol/ui"
-	pageURI              = "ui://page"
-	pageMIMEType         = "text/html;profile=mcp-app"
-	defaultConfirmWithin = 5 * time.Minute
+	appExtension = "sh.holon/app"
+	uiExtension  = "io.modelcontextprotocol/ui"
+	pageURI      = "ui://page"
+	pageMIMEType = "text/html;profile=mcp-app"
 )
 
 var (
@@ -166,14 +165,10 @@ type App struct {
 // NewApp validates cfg, registers any UI page, and returns the configured App. Any configuration or declaration error
 // is accumulated on the App, available from [App.Err] and returned immediately by [App.Serve].
 func NewApp(cfg AppConfig) *App {
-	app := new(App)
+	app := &App{hmacKey: make([]byte, 32), confirmWithin: cmp.Or(cfg.ConfirmWithin, 5*time.Minute)}
 	app.Fn = Fn{app}
-
+	rand.Read(app.hmacKey)
 	app.record(validateAppConfig(cfg))
-	within := cmp.Or(cfg.ConfirmWithin, defaultConfirmWithin)
-
-	key := make([]byte, 32)
-	rand.Read(key)
 
 	var pageFiles fs.FS
 	if cfg.Page != nil {
@@ -216,7 +211,7 @@ func NewApp(cfg AppConfig) *App {
 		WebsiteURL:  cfg.WebsiteURL,
 		Icons:       cfg.Icons,
 	}, serverOpts)
-	app.server, app.frontend, app.hmacKey, app.confirmWithin = srv, site, key, within
+	app.server, app.frontend = srv, site
 
 	srv.AddReceivingMiddleware(app.middleware)
 	app.record(errors.Join(
@@ -261,7 +256,7 @@ func validateAppConfig(cfg AppConfig) error {
 		return errors.New("holon: AppConfig.Description must be 1 to 100 runes")
 	case cfg.Page != nil && cfg.PageDir != "":
 		return errors.New("holon: set either AppConfig.Page or AppConfig.PageDir, not both")
-	case cmp.Or(cfg.ConfirmWithin, defaultConfirmWithin) < time.Second:
+	case cfg.ConfirmWithin != 0 && cfg.ConfirmWithin < time.Second:
 		return errors.New("holon: AppConfig.ConfirmWithin must be at least 1s")
 	}
 	return nil
@@ -341,9 +336,7 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		switch r := result.(type) {
 		case *mcp.InitializeResult:
-			if r != nil && r.Capabilities.Resources != nil {
-				r.Capabilities.Resources.Subscribe = false
-			}
+			r.Capabilities.Resources.Subscribe = false
 		case *mcp.DiscoverResult:
 			if largest := a.maxInlineBytes(); largest > 0 {
 				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
