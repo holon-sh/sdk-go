@@ -122,7 +122,6 @@ type outcome struct {
 	kind    outcomeKind
 	message string
 	data    json.RawMessage
-	err     *jsonrpc.Error
 }
 
 // executeBoundary runs fn with panic recovery and classifies any error or panic once.
@@ -130,14 +129,12 @@ type outcome struct {
 func executeBoundary[T any](ctx context.Context, tool string, fn func() (T, error)) (out T, failed *outcome) {
 	defer func() {
 		if r := recover(); r != nil {
-			var zero T
-			out, failed = zero, crash(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
+			failed = crash(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
 		}
 	}()
 	res, err := fn()
 	if err != nil {
-		var zero T
-		return zero, classify(ctx, tool, err)
+		return out, classify(ctx, tool, err)
 	}
 	return res, nil
 }
@@ -184,18 +181,13 @@ func classify(ctx context.Context, tool string, err error) *outcome {
 	}
 
 	if asks, _ := errors.AsType[*jsonrpc.Error](err); asks != nil {
-		if _, data, ok := parseProblem(asks.Data); ok {
+		if kind, data := parseProblem(asks.Data); kind != "" {
 			return refuse(asks.Message, data, slog.String("cause", fmt.Sprintf("%.4096v", err)))
 		}
 	}
 
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-		msg := tool + " was cancelled."
-		return &outcome{
-			kind:    outcomeAborted,
-			message: msg,
-			err:     &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: msg},
-		}
+		return &outcome{kind: outcomeAborted, message: tool + " was cancelled."}
 	}
 
 	return crash(ctx, tool, err)
@@ -213,17 +205,14 @@ func crash(ctx context.Context, tool string, err error) *outcome {
 		slog.String("cause", fmt.Sprintf("%.4096v", err)),
 	)
 	return &outcome{
-		kind: outcomeCrash,
-		err: &jsonrpc.Error{
-			Code:    jsonrpc.CodeInternalError,
-			Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref),
-		},
+		kind:    outcomeCrash,
+		message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref),
 	}
 }
 
 func (o *outcome) toolResult() (*mcp.CallToolResult, error) {
 	if o.kind == outcomeCrash {
-		return nil, o.err
+		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: o.message}
 	}
 	res := &mcp.CallToolResult{
 		IsError: true,
@@ -241,13 +230,9 @@ func (o *outcome) rpcError(code int64) *jsonrpc.Error {
 			Type:              fnErrorProblemType,
 			StructuredContent: o.data,
 		})
-		return &jsonrpc.Error{
-			Code:    code,
-			Message: o.message,
-			Data:    encoded,
-		}
+		return &jsonrpc.Error{Code: code, Message: o.message, Data: encoded}
 	}
-	return o.err
+	return &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: o.message}
 }
 
 // marshalObjectData encodes v to JSON and requires the result to be null (omitted as nil) or a strict RFC 8259 JSON object.
@@ -281,21 +266,22 @@ type problemEnvelope struct {
 
 // parseProblem parses a Holon RFC 9457 problem JSON object. For fn-error problems it unwraps structuredContent when it
 // is a JSON object (and returns nil data otherwise); for all other Holon problems it returns the problem object itself.
-func parseProblem(raw json.RawMessage) (problemType string, data json.RawMessage, ok bool) {
+// It returns an empty problemType for any other input.
+func parseProblem(raw json.RawMessage) (problemType string, data json.RawMessage) {
 	if jsontext.Value(raw).Kind() != jsontext.KindBeginObject {
-		return "", nil, false
+		return "", nil
 	}
 	var env problemEnvelope
 	if jsonv2.Unmarshal(raw, &env) != nil || !strings.HasPrefix(env.Type, problemTypePrefix) {
-		return "", nil, false
+		return "", nil
 	}
-	if env.Type == fnErrorProblemType {
-		if jsontext.Value(env.StructuredContent).Kind() == jsontext.KindBeginObject {
-			return env.Type, env.StructuredContent, true
-		}
-		return env.Type, nil, true
+	if env.Type != fnErrorProblemType {
+		return env.Type, bytes.TrimSpace(raw)
 	}
-	return env.Type, bytes.TrimSpace(raw), true
+	if jsontext.Value(env.StructuredContent).Kind() == jsontext.KindBeginObject {
+		return env.Type, env.StructuredContent
+	}
+	return env.Type, nil
 }
 
 // decodeTaskRefusal converts a JSON-RPC InvalidParams error carrying a Holon fn-error problem object
@@ -305,8 +291,8 @@ func decodeTaskRefusal(app, tool string, err error) *CallError {
 	if jerr == nil || jerr.Code != jsonrpc.CodeInvalidParams {
 		return nil
 	}
-	problemType, rawData, ok := parseProblem(jerr.Data)
-	if !ok || problemType != fnErrorProblemType {
+	problemType, rawData := parseProblem(jerr.Data)
+	if problemType != fnErrorProblemType {
 		return nil
 	}
 	var data any

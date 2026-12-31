@@ -89,40 +89,21 @@ func TestFnErrorDataHandling(t *testing.T) {
 	client := holontest.New(t, app)
 	logs := recordLogs(t)
 
-	t.Run("omitted on nil and typed nil", func(t *testing.T) {
+	t.Run("refuses with omitted or object data", func(t *testing.T) {
 		var nilPtr *dataBox
 		var nilMap map[string]any
 		var nilSlice []string
 		var nilRaw json.RawMessage
-		for name, data := range map[string]any{
-			"nil":           nil,
-			"nil pointer":   nilPtr,
-			"nil map":       nilMap,
-			"nil slice":     nilSlice,
-			"nil raw":       nilRaw,
-			"raw json null": json.RawMessage("null"),
-		} {
-			t.Run(name, func(t *testing.T) {
-				nextData = data
-				logs.drain()
-				_, err := holontest.Call(t.Context(), client, fail, struct{}{})
-				ce, ok := errors.AsType[*holon.CallError](err)
-				if !ok || ce.Message != "Refused." || ce.Data != nil {
-					t.Fatalf("got %#v, want CallError{Message: Refused., Data: nil}", err)
-				}
-				got := logs.drain()
-				if len(got) != 1 || got[0].level != slog.LevelWarn || got[0].msg != "fail refused" {
-					t.Errorf("logs = %+v, want single WARN fail refused", got)
-				}
-			})
-		}
-	})
-
-	t.Run("preserves JSON objects", func(t *testing.T) {
 		for name, tc := range map[string]struct {
 			data any
-			want map[string]any
+			want any
 		}{
+			"nil":           {nil, nil},
+			"nil pointer":   {nilPtr, nil},
+			"nil map":       {nilMap, nil},
+			"nil slice":     {nilSlice, nil},
+			"nil raw":       {nilRaw, nil},
+			"raw json null": {json.RawMessage("null"), nil},
 			"empty map":     {map[string]any{}, map[string]any{}},
 			"struct":        {dataBox{Code: "missing"}, map[string]any{"code": "missing"}},
 			"padded raw":    {json.RawMessage(`  {"a": "b"}  `), map[string]any{"a": "b"}},
@@ -133,8 +114,8 @@ func TestFnErrorDataHandling(t *testing.T) {
 				logs.drain()
 				_, err := holontest.Call(t.Context(), client, fail, struct{}{})
 				ce, ok := errors.AsType[*holon.CallError](err)
-				if !ok || !reflect.DeepEqual(ce.Data, tc.want) {
-					t.Fatalf("got %#v, want CallError with Data=%#v", err, tc.want)
+				if !ok || ce.Message != "Refused." || !reflect.DeepEqual(ce.Data, tc.want) {
+					t.Fatalf("got %#v, want CallError{Message: Refused., Data: %#v}", err, tc.want)
 				}
 				got := logs.drain()
 				if len(got) != 1 || got[0].level != slog.LevelWarn || got[0].msg != "fail refused" {
@@ -274,6 +255,12 @@ func TestCallErrorRelay(t *testing.T) {
 			StructuredContent: []any{1, 2, 3},
 		}, nil, nil
 	})
+	peerA.Event("orders", "Order events.",
+		func(context.Context, storeFilter, string) ([]row, error) { return nil, nil },
+		func(context.Context, storeFilter) (string, error) {
+			return "", &holon.FnError{Message: "Store closed.", Data: map[string]any{"store": "sf"}}
+		},
+	)
 	srvA := httptest.NewServer(peerA.Handler(true))
 	defer srvA.Close()
 	t.Setenv("INVENTORY_MCP_URL", srvA.URL+"/mcp")
@@ -312,6 +299,9 @@ func TestCallErrorRelay(t *testing.T) {
 	})
 	relayCancelled := peerB.Fn.Read("run_export", "Run export.", func(ctx context.Context, _ struct{}) (exported, error) {
 		return remote[exported](cancelledPeer, "export").Task("1").Result(ctx)
+	})
+	relayEventNow := peerB.Fn.Read("check_now", "Check event cursor.", func(ctx context.Context, _ struct{}) (string, error) {
+		return remote[row](inv, "orders").Now(ctx, storeFilter{})
 	})
 	override := peerB.Fn.Read("buy_override", "Override peer refusal.", func(ctx context.Context, _ struct{}) (string, error) {
 		err := callInv(ctx, "check_stock", map[string]any{"item": "tea"})
@@ -380,6 +370,14 @@ func TestCallErrorRelay(t *testing.T) {
 	if len(gotLogs) != 1 || gotLogs[0].level != slog.LevelWarn || gotLogs[0].msg != "run_export refused" ||
 		gotLogs[0].attrs["peer_app"] != "shop" || gotLogs[0].attrs["peer_tool"] != "export" {
 		t.Errorf("cancelled relay log = %+v", gotLogs)
+	}
+
+	// Peer event refusal carries the fn-error problem marker so outer functions relay it instead of crashing.
+	logs.drain()
+	_, err = holontest.Call(t.Context(), clientB, relayEventNow, struct{}{})
+	ce, ok = errors.AsType[*holon.CallError](err)
+	if !ok || ce.Message != "Store closed." || !reflect.DeepEqual(ce.Data, map[string]any{"store": "sf"}) {
+		t.Fatalf("relayed event Now() refusal = %#v, want CallError with Store closed. and {store: sf}", err)
 	}
 
 	// Author's FnError wrapping a CallError as Cause wins over CallError relay.
@@ -596,17 +594,19 @@ func TestEventsPollAbortRetries(t *testing.T) {
 	})
 }
 
-func TestTaskResultSingleLogAndErrors(t *testing.T) {
+func TestTaskBoundaryErrors(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var resultErr atomic.Pointer[error]
-		var panicResult atomic.Bool
-		var getAbortOnce atomic.Bool
-		var resultAbortOnce atomic.Bool
+		var resultErr, updateErr, cancelErr atomic.Pointer[error]
+		var panicResult, getAbortOnce, resultAbortOnce, cancelNext atomic.Bool
+		var savedJob atomic.Pointer[exporting]
+
 		app := orders("")
 		cancelRequests(app, func(method string) bool {
-			return method == "tasks/get" && (getAbortOnce.Load() || resultAbortOnce.Load())
+			if method == "tasks/get" {
+				return getAbortOnce.Load() || resultAbortOnce.Load()
+			}
+			return (method == "tasks/update" || method == "tasks/cancel") && cancelNext.Swap(false)
 		})
-		var savedJob atomic.Pointer[exporting]
 
 		start := app.Fn.Write("export", "Export.", func(ctx context.Context, in shopIn) (exporting, error) {
 			id, err := holon.NewTaskID(ctx)
@@ -625,6 +625,12 @@ func TestTaskResultSingleLogAndErrors(t *testing.T) {
 			cp := *j
 			return &cp, nil
 		})
+		loadErr := func(p *atomic.Pointer[error]) error {
+			if ep := p.Load(); ep != nil {
+				return *ep
+			}
+			return nil
+		}
 		app.Task(start, get).
 			Result("find_export", "Result.", func(ctx context.Context, j exporting) (exported, error) {
 				if resultAbortOnce.CompareAndSwap(true, false) {
@@ -633,10 +639,16 @@ func TestTaskResultSingleLogAndErrors(t *testing.T) {
 				if panicResult.Swap(false) {
 					panic("result-boom-secret")
 				}
-				if ep := resultErr.Load(); ep != nil && *ep != nil {
-					return exported{}, *ep
+				if err := loadErr(&resultErr); err != nil {
+					return exported{}, err
 				}
 				return exported{URL: "/" + j.Store}, nil
+			}).
+			Update("pick_drive", "Pick drive.", func(context.Context, exporting, drive) error {
+				return loadErr(&updateErr)
+			}).
+			Cancel("stop_export", "Stop.", func(context.Context, exporting) error {
+				return loadErr(&cancelErr)
 			})
 
 		alice := holontest.New(t, app, holontest.As("alice"))
@@ -647,7 +659,7 @@ func TestTaskResultSingleLogAndErrors(t *testing.T) {
 		}
 		task := holontest.Task[exported](alice, begun.ID())
 
-		// 1. Unexpected error in TaskFn.Result logs ONCE with matching UUID (no double-failure).
+		// 1. Unexpected error and panic in TaskFn.Result each log ONCE with matching UUID.
 		logs.drain()
 		crashErr := errors.New("disk-io-secret")
 		resultErr.Store(&crashErr)
@@ -656,7 +668,6 @@ func TestTaskResultSingleLogAndErrors(t *testing.T) {
 			t.Errorf("cause = %q, want disk-io-secret", attrs["cause"])
 		}
 
-		// 2. Panic in TaskFn.Result logs ONCE with stack and matching UUID.
 		logs.drain()
 		resultErr.Store(nil)
 		panicResult.Store(true)
@@ -665,7 +676,7 @@ func TestTaskResultSingleLogAndErrors(t *testing.T) {
 			t.Errorf("cause = %q, want result-boom-secret", attrs["cause"])
 		}
 
-		// 3. FnError with object Data in TaskFn.Result preserves Data as CallError and emits one WARN log.
+		// 2. FnError with object Data in TaskFn.Result preserves Data as CallError and emits one WARN log.
 		logs.drain()
 		refusalErr := error(&holon.FnError{Message: "Drive vanished.", Data: map[string]any{"drive": "d1"}})
 		resultErr.Store(&refusalErr)
@@ -674,12 +685,11 @@ func TestTaskResultSingleLogAndErrors(t *testing.T) {
 		if !ok || ce.Message != "Drive vanished." || !reflect.DeepEqual(ce.Data, map[string]any{"drive": "d1"}) {
 			t.Fatalf("Result refusal = %#v, want CallError with Data", err)
 		}
-		got := logs.drain()
-		if len(got) != 1 || got[0].level != slog.LevelWarn || got[0].msg != "find_export refused" {
+		if got := logs.drain(); len(got) != 1 || got[0].level != slog.LevelWarn || got[0].msg != "find_export refused" {
 			t.Errorf("Result refusal logs = %+v, want single WARN find_export refused", got)
 		}
 
-		// 4. Causal abort on tasks/get returns -32603 "<label> was cancelled." with 0 logs, so Task.Result retries and succeeds.
+		// 3. Causal abort on tasks/get returns -32603 "<label> was cancelled." with 0 logs, so Task.Result retries and succeeds.
 		resultErr.Store(nil)
 		logs.drain()
 		getAbortOnce.Store(true)
@@ -693,167 +703,165 @@ func TestTaskResultSingleLogAndErrors(t *testing.T) {
 		if err != nil || out.URL != "/sf" || getAbortOnce.Load() || resultAbortOnce.Load() || len(logs.drain()) != 0 {
 			t.Fatalf("Task.Result across aborts = %+v, %v (flags get=%v result=%v)", out, err, getAbortOnce.Load(), resultAbortOnce.Load())
 		}
+
+		// Switch job to input_required to exercise tasks/update and tasks/cancel boundary paths.
+		waiting := *savedJob.Load()
+		waiting.State = holon.NewTaskQuestion(t.Context(), "Which drive?")
+		savedJob.Store(&waiting)
+		st, err := task.Status(t.Context())
+		if err != nil || len(st.InputRequests) != 1 {
+			t.Fatalf("status = %+v, %v", st, err)
+		}
+		var key string
+		for k := range st.InputRequests {
+			key = k
+		}
+		driveAnswer := mcp.InputResponseMap{key: &mcp.ElicitResult{Action: "accept", Content: map[string]any{"drive": "C"}}}
+
+		// 4. tasks/update refusal with Data and tasks/cancel refusal without Data decode to *CallError.
+		logs.drain()
+		locked := error(&holon.FnError{Message: "Drive locked.", Data: map[string]any{"reason": "locked"}})
+		updateErr.Store(&locked)
+		err = alice.Tasks().Update(t.Context(), begun.ID(), driveAnswer)
+		ce, ok = errors.AsType[*holon.CallError](err)
+		if !ok || ce.App != "app" || ce.Tool != "export" || ce.Message != "Drive locked." || ce.Text != "Drive locked." ||
+			!reflect.DeepEqual(ce.Data, map[string]any{"reason": "locked"}) || ce.Result == nil || !ce.Result.IsError {
+			t.Fatalf("tasks/update refusal = %#v", err)
+		}
+
+		logs.drain()
+		shipping := error(&holon.FnError{Message: "Already shipping."})
+		cancelErr.Store(&shipping)
+		err = task.Cancel(t.Context())
+		ce, ok = errors.AsType[*holon.CallError](err)
+		if !ok || ce.App != "app" || ce.Tool != "export" || ce.Message != "Already shipping." || ce.Text != "Already shipping." ||
+			ce.Data != nil || ce.Result == nil || !ce.Result.IsError {
+			t.Fatalf("tasks/cancel refusal = %#v", err)
+		}
+
+		// 5. Causal abort on tasks/update and tasks/cancel returns -32603 "<tool> was cancelled." with 0 logs;
+		// live-context dependency timeout in Update stays a logged -32603 crash.
+		logs.drain()
+		canceledErr := error(context.Canceled)
+		updateErr.Store(&canceledErr)
+		cancelErr.Store(&canceledErr)
+		cancelNext.Store(true)
+		err = alice.Tasks().Update(t.Context(), begun.ID(), driveAnswer)
+		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInternalError || rpcErr.Message != "pick_drive was cancelled." {
+			t.Fatalf("aborted tasks/update = %T %v, want -32603 pick_drive was cancelled.", err, err)
+		}
+		cancelNext.Store(true)
+		err = task.Cancel(t.Context())
+		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInternalError || rpcErr.Message != "stop_export was cancelled." {
+			t.Fatalf("aborted tasks/cancel = %T %v, want -32603 stop_export was cancelled.", err, err)
+		}
+		if logged := logs.drain(); len(logged) != 0 {
+			t.Errorf("aborted update/cancel logged %+v, want none", logged)
+		}
+		deadlineErr := error(context.DeadlineExceeded)
+		updateErr.Store(&deadlineErr)
+		err = alice.Tasks().Update(t.Context(), begun.ID(), driveAnswer)
+		assertCrash(t, err, logs, "pick_drive")
+
+		// 6. Unknown task ID stays *jsonrpc.Error (never *CallError).
+		err = alice.Tasks().Cancel(t.Context(), "export:unknown")
+		if _, isCall := errors.AsType[*holon.CallError](err); isCall {
+			t.Fatalf("unknown task cancel produced CallError %#v, want jsonrpc.Error", err)
+		}
+		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInvalidParams || rpcErr.Message != "Task not found" {
+			t.Fatalf("unknown task cancel = %T %v, want -32602 Task not found", err, err)
+		}
 	})
 }
 
-func TestTaskUpdateAndCancelRefusalsAndAborts(t *testing.T) {
-	var updateErr, cancelErr atomic.Pointer[error]
-	var cancelNext atomic.Bool
-	app := orders("")
-	cancelRequests(app, func(method string) bool {
-		return (method == "tasks/update" || method == "tasks/cancel") && cancelNext.Swap(false)
-	})
-	var savedJob atomic.Pointer[exporting]
-
-	start := app.Fn.Write("export", "Export.", func(ctx context.Context, in shopIn) (exporting, error) {
-		id, err := holon.NewTaskID(ctx)
-		j := exporting{ExportID: id, Store: in.Store, State: holon.NewTaskQuestion(ctx, "Which drive?")}
-		savedJob.Store(&j)
-		return j, err
-	})
-	get := app.Fn.Read("get_export", "Get.", func(_ context.Context, in exportRef) (*exporting, error) {
-		j := savedJob.Load()
-		if j == nil || j.ExportID != in.ExportID {
-			return nil, nil
-		}
-		cp := *j
-		return &cp, nil
-	})
-	app.Task(start, get).
-		Update("pick_drive", "Pick drive.", func(ctx context.Context, _ exporting, _ drive) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if ep := updateErr.Load(); ep != nil && *ep != nil {
-				return *ep
-			}
-			return nil
-		}).
-		Cancel("stop_export", "Stop.", func(ctx context.Context, _ exporting) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if ep := cancelErr.Load(); ep != nil && *ep != nil {
-				return *ep
-			}
-			return nil
-		})
-
-	alice := holontest.New(t, app, holontest.As("alice"))
-	logs := recordLogs(t)
-	begun, err := holontest.Start(t.Context(), alice, start, shopIn{"sf"})
-	if err != nil {
-		t.Fatal(err)
+func TestTaskRefusalToolName(t *testing.T) {
+	refusalErr := &rpcError{
+		Code:    int(jsonrpc.CodeInvalidParams),
+		Message: "Task locked.",
+		Data:    object{"type": "https://holonlabs.ai/problems/fn-error", "structuredContent": object{"reason": "locked"}},
 	}
-	task := holontest.Task[exporting](alice, begun.ID())
-	st, err := task.Status(t.Context())
-	if err != nil || len(st.InputRequests) != 1 {
-		t.Fatalf("status = %+v, %v", st, err)
-	}
-	var key string
-	for k := range st.InputRequests {
-		key = k
-	}
-
-	// 1. tasks/update refusal with Data decodes to *CallError preserving Data and Result.
-	logs.drain()
-	locked := error(&holon.FnError{Message: "Drive locked.", Data: map[string]any{"reason": "locked"}})
-	updateErr.Store(&locked)
-	err = alice.Tasks().Update(t.Context(), begun.ID(), mcp.InputResponseMap{key: &mcp.ElicitResult{Action: "accept", Content: map[string]any{"drive": "C"}}})
-	ce, ok := errors.AsType[*holon.CallError](err)
-	if !ok || ce.App != "app" || ce.Tool != "export" || ce.Message != "Drive locked." || ce.Text != "Drive locked." ||
-		!reflect.DeepEqual(ce.Data, map[string]any{"reason": "locked"}) || ce.Result == nil || !ce.Result.IsError {
-		t.Fatalf("tasks/update refusal = %#v", err)
-	}
-
-	// 2. tasks/cancel refusal without Data decodes to *CallError with nil Data.
-	logs.drain()
-	shipping := error(&holon.FnError{Message: "Already shipping."})
-	cancelErr.Store(&shipping)
-	err = task.Cancel(t.Context())
-	ce, ok = errors.AsType[*holon.CallError](err)
-	if !ok || ce.App != "app" || ce.Tool != "export" || ce.Message != "Already shipping." || ce.Text != "Already shipping." ||
-		ce.Data != nil || ce.Result == nil || !ce.Result.IsError {
-		t.Fatalf("tasks/cancel refusal = %#v", err)
-	}
-
-	// 3. Causal abort on tasks/update and tasks/cancel returns -32603 "<tool> was cancelled." with 0 logs;
-	// live-context dependency timeouts in Update/Cancel stay logged -32603 crashes.
-	logs.drain()
-	canceledErr := error(context.Canceled)
-	updateErr.Store(&canceledErr)
-	cancelErr.Store(&canceledErr)
-	cancelNext.Store(true)
-	err = alice.Tasks().Update(t.Context(), begun.ID(), mcp.InputResponseMap{key: &mcp.ElicitResult{Action: "accept", Content: map[string]any{"drive": "C"}}})
-	if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInternalError || rpcErr.Message != "pick_drive was cancelled." {
-		t.Fatalf("aborted tasks/update = %T %v, want -32603 pick_drive was cancelled.", err, err)
-	}
-	cancelNext.Store(true)
-	err = task.Cancel(t.Context())
-	if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInternalError || rpcErr.Message != "stop_export was cancelled." {
-		t.Fatalf("aborted tasks/cancel = %T %v, want -32603 stop_export was cancelled.", err, err)
-	}
-	if logged := logs.drain(); len(logged) != 0 {
-		t.Errorf("aborted update/cancel logged %+v, want none", logged)
-	}
-	deadlineErr := error(context.DeadlineExceeded)
-	updateErr.Store(&deadlineErr)
-	err = alice.Tasks().Update(t.Context(), begun.ID(), mcp.InputResponseMap{key: &mcp.ElicitResult{Action: "accept", Content: map[string]any{"drive": "C"}}})
-	assertCrash(t, err, logs, "pick_drive")
-
-	// 4. Unknown task ID stays *jsonrpc.Error (never *CallError).
-	err = alice.Tasks().Cancel(t.Context(), "export:unknown")
-	if _, isCall := errors.AsType[*holon.CallError](err); isCall {
-		t.Fatalf("unknown task cancel produced CallError %#v, want jsonrpc.Error", err)
-	}
-	if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInvalidParams || rpcErr.Message != "Task not found" {
-		t.Fatalf("unknown task cancel = %T %v, want -32602 Task not found", err, err)
-	}
-
-	// 5. Typed Task handle preserves its tool name on opaque task IDs across Status, Result, and Cancel.
-	opaquePeer := caller(t, nil, func(w http.ResponseWriter, _ *http.Request, asked message) bool {
-		respond(w, message{
-			ID: asked.ID,
-			Error: &rpcError{
-				Code:    int(jsonrpc.CodeInvalidParams),
-				Message: "Task locked.",
-				Data:    object{"type": "https://holonlabs.ai/problems/fn-error", "structuredContent": object{"reason": "locked"}},
-			},
-		})
+	refusingPeer := caller(t, nil, func(w http.ResponseWriter, _ *http.Request, asked message) bool {
+		respond(w, message{ID: asked.ID, Error: refusalErr})
 		return true
 	})
-	opaque := remote[exported](opaquePeer, "export").Task("1")
-	for label, op := range map[string]func() error{
-		"Status": func() error { _, err := opaque.Status(t.Context()); return err },
-		"Result": func() error { _, err := opaque.Result(t.Context()); return err },
-		"Cancel": func() error { return opaque.Cancel(t.Context()) },
-	} {
-		err := op()
+	elicitingPeer := caller(t, nil, func(w http.ResponseWriter, _ *http.Request, asked message) bool {
+		if asked.Method == "tasks/get" {
+			respond(w, message{
+				ID: asked.ID,
+				Result: object{
+					"taskId": asked.Params["taskId"],
+					"status": "input_required",
+					"inputRequests": object{
+						"confirm": object{"method": "elicitation/create", "params": object{"mode": "form", "message": "Confirm?"}},
+					},
+				},
+			})
+			return true
+		}
+		respond(w, message{ID: asked.ID, Error: refusalErr})
+		return true
+	}, holon.WithElicitation(func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{}}, nil
+	}))
+
+	assertToolRefusal := func(t *testing.T, err error, wantTool string) {
+		t.Helper()
 		ce, ok := errors.AsType[*holon.CallError](err)
-		if !ok || ce.App != "shop" || ce.Tool != "export" || ce.Message != "Task locked." || !reflect.DeepEqual(ce.Data, map[string]any{"reason": "locked"}) {
-			t.Errorf("opaque Task.%s = %#v, want CallError{App: shop, Tool: export, Message: Task locked., Data: {reason: locked}}", label, err)
+		if !ok || ce.App != "shop" || ce.Tool != wantTool || ce.Message != "Task locked." ||
+			!reflect.DeepEqual(ce.Data, map[string]any{"reason": "locked"}) {
+			t.Errorf("got %#v, want CallError{App: shop, Tool: %q, Message: Task locked., Data: {reason: locked}}", err, wantTool)
 		}
 	}
 
-	// 6. Peer event refusal carries the fn-error problem marker so outer functions relay it instead of crashing.
-	evtPeer := orders("")
-	evtPeer.Event("orders", "Order events.",
-		func(context.Context, storeFilter, string) ([]row, error) { return nil, nil },
-		func(context.Context, storeFilter) (string, error) {
-			return "", &holon.FnError{Message: "Store closed.", Data: map[string]any{"store": "sf"}}
+	// Typed Task handle preserves its explicit tool name even on opaque or colon-bearing opaque IDs.
+	for _, id := range []string{"1", "urn:task:123"} {
+		t.Run("typed Task "+id, func(t *testing.T) {
+			handle := remote[exported](refusingPeer, "export").Task(id)
+			for label, op := range map[string]func() error{
+				"Status": func() error { _, err := handle.Status(t.Context()); return err },
+				"Result": func() error { _, err := handle.Result(t.Context()); return err },
+				"Cancel": func() error { return handle.Cancel(t.Context()) },
+				"Result update": func() error {
+					_, err := remote[exported](elicitingPeer, "export").Task(id).Result(t.Context())
+					return err
+				},
+			} {
+				t.Run(label, func(t *testing.T) { assertToolRefusal(t, op(), "export") })
+			}
+		})
+	}
+
+	// Untyped MCPTasks extracts the Holon task tool prefix when present, otherwise falls back to the RPC method.
+	tasks := holon.MCPTasks{Caller: refusingPeer}
+	for _, tc := range []struct {
+		name     string
+		id       string
+		wantTool map[string]string
+	}{
+		{
+			name:     "opaque ID falls back to method",
+			id:       "opaque-1",
+			wantTool: map[string]string{"tasks/get": "tasks/get", "tasks/update": "tasks/update", "tasks/cancel": "tasks/cancel"},
 		},
-	)
-	evtSrv := httptest.NewServer(evtPeer.Handler(true))
-	defer evtSrv.Close()
-	t.Setenv("EVENTS_MCP_URL", evtSrv.URL+"/mcp")
-	evtSession := open(t, "events")
-	relayApp := orders("")
-	relayNow := relayApp.Fn.Read("check_now", "Check event cursor.", func(ctx context.Context, _ struct{}) (string, error) {
-		return remote[row](evtSession, "orders").Now(ctx, storeFilter{})
-	})
-	_, err = holontest.Call(t.Context(), holontest.New(t, relayApp), relayNow, struct{}{})
-	ce, ok = errors.AsType[*holon.CallError](err)
-	if !ok || ce.Message != "Store closed." || !reflect.DeepEqual(ce.Data, map[string]any{"store": "sf"}) {
-		t.Fatalf("relayed event Now() refusal = %#v, want CallError with Store closed. and {store: sf}", err)
+		{
+			name:     "leading-colon ID falls back to method",
+			id:       ":123",
+			wantTool: map[string]string{"tasks/get": "tasks/get", "tasks/update": "tasks/update", "tasks/cancel": "tasks/cancel"},
+		},
+		{
+			name:     "prefixed ID uses task tool prefix",
+			id:       "export:123:abc",
+			wantTool: map[string]string{"tasks/get": "export", "tasks/update": "export", "tasks/cancel": "export"},
+		},
+	} {
+		t.Run("MCPTasks "+tc.name, func(t *testing.T) {
+			for method, op := range map[string]func() error{
+				"tasks/get":    func() error { _, err := tasks.Get(t.Context(), tc.id); return err },
+				"tasks/update": func() error { return tasks.Update(t.Context(), tc.id, mcp.InputResponseMap{}) },
+				"tasks/cancel": func() error { return tasks.Cancel(t.Context(), tc.id) },
+			} {
+				t.Run(method, func(t *testing.T) { assertToolRefusal(t, op(), tc.wantTool[method]) })
+			}
+		})
 	}
 }

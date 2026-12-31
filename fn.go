@@ -262,33 +262,40 @@ func (a *App) add(o *offered, missing bool, err error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	o.serve = handler(o.name, o.call)
+	o.serve = o.call
 	o.publish()
 }
 
 func (o *offered) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	readable := false
-	in, err := o.decode(ctx, req.Params.Arguments, &readable)
-	if err != nil {
-		return nil, err
-	}
-	o.app.mu.Lock()
-	now := *o
-	o.app.mu.Unlock()
-	if now.ask != nil {
-		if asked, err := now.ask(ctx, req, in); asked != nil || err != nil {
-			return asked, err
+	req.Params.Arguments = normalizeArgs(req.Params.Arguments)
+	result, failed := executeBoundary(ctx, o.name, func() (*mcp.CallToolResult, error) {
+		readable := false
+		in, err := o.decode(ctx, req.Params.Arguments, &readable)
+		if err != nil {
+			return nil, err
 		}
+		o.app.mu.Lock()
+		now := *o
+		o.app.mu.Unlock()
+		if now.ask != nil {
+			if asked, err := now.ask(ctx, req, in); asked != nil || err != nil {
+				return asked, err
+			}
+		}
+		readable = true
+		result, err := now.do(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		if now.jobs != nil {
+			return now.jobs.pack(ctx, req, o, result)
+		}
+		return now.output.pack(ctx, result)
+	})
+	if failed != nil {
+		return failed.toolResult()
 	}
-	readable = true
-	result, err := now.do(ctx, in)
-	if err != nil {
-		return nil, err
-	}
-	if now.jobs != nil {
-		return now.jobs.pack(ctx, req, o, result)
-	}
-	return now.output.pack(ctx, result)
+	return result, nil
 }
 
 func (o *offered) do(ctx context.Context, in any) (any, error) {

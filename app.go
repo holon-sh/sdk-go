@@ -400,19 +400,6 @@ func hasPage(files fs.FS) bool {
 	return err == nil && info.IsDir()
 }
 
-func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
-	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		req.Params.Arguments = normalizeArgs(req.Params.Arguments)
-		result, failed := executeBoundary(ctx, tool, func() (*mcp.CallToolResult, error) {
-			return run(ctx, req)
-		})
-		if failed != nil {
-			return failed.toolResult()
-		}
-		return result, nil
-	}
-}
-
 func (a *App) confirmSeal(ctx context.Context, until int64, tool string, question Question, args json.RawMessage) string {
 	who := Context(ctx)
 	principal, caller := cmp.Or(who.principal, &Principal{}), cmp.Or(who.Caller, &Caller{})

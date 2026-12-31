@@ -82,10 +82,10 @@ func newEventSource[In, Row any](
 	return &eventSource{
 		listed: listedEvent{name, strings.TrimSpace(description), []string{"poll"}, inSchema, rowSchema},
 		now: func(ctx context.Context, raw json.RawMessage) (string, error) {
-			return runEvent[In, string](ctx, name+"'s now", raw, validateRaw, now)
+			return runEvent(ctx, name+"'s now", raw, validateRaw, now)
 		},
 		poll: func(ctx context.Context, raw json.RawMessage, since string) ([]json.RawMessage, error) {
-			return runEvent[In, []json.RawMessage](ctx, name, raw, validateRaw, func(ctx context.Context, in In) ([]json.RawMessage, error) {
+			return runEvent(ctx, name, raw, validateRaw, func(ctx context.Context, in In) ([]json.RawMessage, error) {
 				rows, err := poll(ctx, in, since)
 				if err != nil {
 					return nil, err

@@ -92,26 +92,30 @@ func (t MCPTasks) Get(ctx context.Context, taskID string) (*DetailedTask, error)
 
 // Update answers what a task that waits for input asked.
 func (t MCPTasks) Update(ctx context.Context, taskID string, responses mcp.InputResponseMap) error {
-	return sendToTask(ctx, t.Caller, "tasks/update", taskID, "", map[string]any{"taskId": taskID, "inputResponses": responses})
+	return sendToTask(ctx, t.Caller, "tasks/update", taskID, "", responses)
 }
 
 // Cancel asks the server to stop a task, which may end otherwise all the same.
 func (t MCPTasks) Cancel(ctx context.Context, taskID string) error {
-	return sendToTask(ctx, t.Caller, "tasks/cancel", taskID, "", map[string]any{"taskId": taskID})
+	return sendToTask(ctx, t.Caller, "tasks/cancel", taskID, "", nil)
 }
 
-func sendToTask(ctx context.Context, caller ToolCaller, method, id, tool string, params map[string]any) error {
+func sendToTask(ctx context.Context, caller ToolCaller, method, id, tool string, responses mcp.InputResponseMap) error {
 	p, _, err := peerOf(caller)
 	if err != nil {
 		return err
 	}
-	_, err = p.taskRequest(ctx, method, id, tool, params)
+	_, err = p.taskRequest(ctx, method, id, tool, responses)
 	return err
 }
 
-func (p *peer) taskRequest(ctx context.Context, method, id, tool string, params map[string]any) (json.RawMessage, error) {
+func (p *peer) taskRequest(ctx context.Context, method, id, tool string, responses mcp.InputResponseMap) (json.RawMessage, error) {
+	params := map[string]any{"taskId": id}
+	if method == "tasks/update" {
+		params["inputResponses"] = responses
+	}
 	raw, err := p.request(ctx, method, id, params)
-	if ce := decodeTaskRefusal(p.name, cmp.Or(taskToolName(id), tool), err); ce != nil {
+	if ce := decodeTaskRefusal(p.name, cmp.Or(tool, taskToolName(id), method), err); ce != nil {
 		return nil, ce
 	}
 	return raw, err
@@ -222,7 +226,7 @@ func (t *Task[Out]) Cancel(ctx context.Context) error {
 	if t.ended != nil {
 		return nil
 	}
-	return sendToTask(ctx, t.remote.Caller, "tasks/cancel", t.id, t.toolName(), map[string]any{"taskId": t.id})
+	return sendToTask(ctx, t.remote.Caller, "tasks/cancel", t.id, t.toolName(), nil)
 }
 
 // DetailedTask is a task as [MCP] writes it, from [MCPTasks.Start] and [MCPTasks.Get].
@@ -276,7 +280,7 @@ func (t *DetailedTask) outcome(app, tool string) (*mcp.CallToolResult, error) {
 
 // task asks once how a task is.
 func (p *peer) task(ctx context.Context, id, tool string) (*DetailedTask, error) {
-	raw, err := p.taskRequest(ctx, "tasks/get", id, tool, map[string]any{"taskId": id})
+	raw, err := p.taskRequest(ctx, "tasks/get", id, tool, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +319,7 @@ func (p *peer) finished(ctx context.Context, session *mcp.ClientSession, tool, i
 				}
 			}
 			if len(answers) > 0 {
-				if _, err := p.taskRequest(ctx, "tasks/update", id, tool, map[string]any{"taskId": id, "inputResponses": answers}); err != nil {
+				if _, err := p.taskRequest(ctx, "tasks/update", id, tool, answers); err != nil {
 					return nil, err
 				}
 				maps.Copy(answered, answers)
@@ -426,7 +430,7 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 }
 
 func runTask(ctx context.Context, tool string, fn func() error) error {
-	if _, failed := executeBoundary(ctx, tool, func() (any, error) { return nil, fn() }); failed != nil {
+	if _, failed := executeBoundary(ctx, tool, func() (struct{}, error) { return struct{}{}, fn() }); failed != nil {
 		return failed.rpcError(jsonrpc.CodeInvalidParams)
 	}
 	return nil
@@ -435,13 +439,11 @@ func runTask(ctx context.Context, tool string, fn func() error) error {
 // cancelTask answers tasks/cancel once the function that stops the work has returned.
 func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
 	j, held, err := a.lookupTask(ctx, params.TaskID)
+	if err == nil && j.cancel != nil && !held.ended() {
+		err = runTask(ctx, j.cancel.name, func() error { _, err := j.cancel.do(ctx, held); return err })
+	}
 	if err != nil {
 		return nil, err
-	}
-	if j.cancel != nil && !held.ended() {
-		if err := runTask(ctx, j.cancel.name, func() error { _, err := j.cancel.do(ctx, held); return err }); err != nil {
-			return nil, err
-		}
 	}
 	return &cancelResult{ResultType: "complete"}, nil
 }
@@ -456,19 +458,18 @@ func (a *App) updateTask(ctx context.Context, _ *mcp.ServerSession, params *task
 	case held.state.Status != TaskInputRequired || said == nil || said.Action == "cancel":
 	case held.state.URL == "":
 		fn := j.updateFor(held.state)
-		if err := runTask(ctx, fn.name, func() error {
+		err = runTask(ctx, fn.name, func() error {
 			if err := j.answer(held, said); err != nil {
 				return err
 			}
 			_, err := fn.do(ctx, held)
 			return err
-		}); err != nil {
-			return nil, err
-		}
+		})
 	case said.Action == "decline":
-		if err := runTask(ctx, j.cancel.name, func() error { _, err := j.cancel.do(ctx, held); return err }); err != nil {
-			return nil, err
-		}
+		err = runTask(ctx, j.cancel.name, func() error { _, err := j.cancel.do(ctx, held); return err })
+	}
+	if err != nil {
+		return nil, err
 	}
 	return &cancelResult{ResultType: "complete"}, nil
 }
