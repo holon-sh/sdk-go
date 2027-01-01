@@ -91,6 +91,9 @@
 // A call is made for whoever made the request that ctx belongs to, until that request ends and for at most five
 // minutes. A ctx that belongs to no request makes the app's own calls. [WithSubject] chooses someone else, or no one.
 //
+// From outside a Holon pod, pass [WithOrigin] and [WithClientCredentials] to connect to an app on a Holon installation
+// using OAuth 2.0 client_credentials discovery and X-Holon-Installation-UID pinning.
+//
 // # Testing
 //
 // Package [github.com/holon-sh/sdk-go/holontest] calls an app's functions and tasks in tests.

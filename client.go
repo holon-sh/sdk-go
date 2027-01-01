@@ -45,14 +45,18 @@ var ErrNotBound error = refusal{errors.New("not bound")}
 type ConnectOption func(*connecting)
 
 type connecting struct {
-	http   http.RoundTripper
-	elicit func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	wraps       []func(http.RoundTripper) http.RoundTripper
+	elicit      func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+	origin      string
+	hasOrigin   bool
+	credentials *ClientCredentials
+	httpClient  *http.Client
 }
 
 // WithTransport wraps the HTTP transport a session's requests go through. The wrapper sees each request before the
 // caller's identity and the dependency's token are added to it.
 func WithTransport(wrap func(http.RoundTripper) http.RoundTripper) ConnectOption {
-	return func(c *connecting) { c.http = wrap(c.http) }
+	return func(c *connecting) { c.wraps = append(c.wraps, wrap) }
 }
 
 // WithElicitation answers with handler the questions a dependency's tools ask during a call, such as a confirmation.
@@ -73,6 +77,8 @@ func (s single) GetSession() mcp.Session { return s.session }
 // "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset, name can be any other app of the
 // session, and each call asks Holon where it is. If Holon knows no such app, or starts this app only to read its functions,
 // each call returns an error that wraps [ErrNotBound].
+// Pass [WithOrigin] (and optionally [WithClientCredentials]) to connect from outside Holon to an app served by a Holon
+// installation instead of reading environment variables.
 // Holon serves the events of an app, so those are asked for at /<name>/mcp of HOLON_APPS_URL, or at the endpoint if that
 // is unset.
 //
@@ -80,22 +86,42 @@ func (s single) GetSession() mcp.Session { return s.session }
 // alone if there is none, unless ctx comes from [WithSubject]. A call for a request's Principal fails once that request
 // has ended, so work that outlives the request needs WithSubject. Resource subscriptions are not supported.
 func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.ClientSession, error) {
-	variable := protocol.DependencyEnvName(name)
-	endpoint, transport := os.Getenv(variable), peerTransport{}
-	if endpoint == "" {
-		endpoint, transport.ask = "http://unbound.invalid/"+url.PathEscape(name), &name
-	} else {
-		transport.token = os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
-	}
-	options := connecting{http: transport}
+	var options connecting
 	for _, opt := range opts {
 		opt(&options)
 	}
+	var endpoint string
+	var base http.RoundTripper
+	if options.hasOrigin {
+		var err error
+		endpoint, base, err = resolveOrigin(ctx, name, &options)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if options.credentials != nil {
+			return nil, errors.New("holon: WithClientCredentials requires WithOrigin")
+		}
+		variable := protocol.DependencyEnvName(name)
+		rt := http.RoundTripper(direct)
+		if options.httpClient != nil && options.httpClient.Transport != nil {
+			rt = options.httpClient.Transport
+		}
+		transport := peerTransport{base: rt}
+		endpoint = os.Getenv(variable)
+		if endpoint == "" {
+			endpoint, transport.ask = "http://unbound.invalid/"+url.PathEscape(name), &name
+		} else {
+			transport.token = os.Getenv(strings.TrimSuffix(variable, "URL") + "TOKEN")
+		}
+		base = transport
+	}
+	for _, wrap := range options.wraps {
+		base = wrap(base)
+	}
 	httpClient := &http.Client{
-		Transport: recording{options.http},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("MCP endpoint redirects are not allowed")
-		},
+		Transport:     recording{base},
+		CheckRedirect: noRedirects,
 	}
 	clientOpts := &mcp.ClientOptions{
 		// Declared without a handler too, because a tool may refuse to ask a client that does not declare it.
@@ -121,8 +147,10 @@ func Connect(ctx context.Context, name string, opts ...ConnectOption) (*mcp.Clie
 			mcp.MetaKeyClientCapabilities: &openCaps,
 		},
 	}
-	if apps := os.Getenv(appsURLEnv); apps != "" {
-		p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
+	if !options.hasOrigin {
+		if apps := os.Getenv(appsURLEnv); apps != "" {
+			p.holon = strings.TrimSuffix(apps, "/") + "/" + name + protocol.MCPPath
+		}
 	}
 	client.AddSendingMiddleware(p.middleware)
 	session, err := p.connect(ctx)
@@ -267,6 +295,7 @@ func WithActor(app string) SubjectOption {
 }
 
 type peerTransport struct {
+	base  http.RoundTripper
 	token string
 	ask   *string
 }
@@ -343,7 +372,7 @@ func (t peerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if t.token != "" && ctx.Value(holonKey{}) != true {
 		r.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+t.token)
 	}
-	return direct.RoundTrip(r)
+	return t.base.RoundTrip(r)
 }
 
 // refusal marks an error that repeating the call will not fix.

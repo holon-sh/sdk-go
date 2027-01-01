@@ -106,6 +106,19 @@ cents, err := client.PriceOf(ctx, shop.PriceOfInput{Item: "tea"})
 
 `holon check` [generates clients](https://holonlabs.ai/docs/types/) and checks every call. This works for any MCP server, not only for Holon apps.
 
+From a worker or service outside Holon, connect directly to an installation's origin with OAuth 2.0 `client_credentials`:
+
+```go
+session, err := holon.Connect(ctx, "shop",
+	holon.WithOrigin("https://<team>.holon.tools"),
+	holon.WithClientCredentials(holon.ClientCredentials{
+		Issuer:       issuer,
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+	}),
+)
+```
+
 ## Run it in the cloud
 
 `holon dev` runs your app in the cloud and gives it a URL. `holon deploy` puts it in production.
