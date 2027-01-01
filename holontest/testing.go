@@ -232,10 +232,7 @@ func run[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Ou
 
 func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
 	rt := reflect.TypeFor[Out]()
-	switch rt {
-	case reflect.TypeFor[struct{}]():
-		return out, nil
-	case reflect.TypeFor[files.File]():
+	if rt == reflect.TypeFor[files.File]() {
 		returned := files.Downloads(res)
 		if len(returned) != 1 {
 			return out, fmt.Errorf("the result holds %d files, not one", len(returned))
