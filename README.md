@@ -28,7 +28,7 @@ var prices = map[string]int{"tea": 450}
 func priceOf(_ context.Context, in Product) (int, error) {
 	cents, ok := prices[in.Item]
 	if !ok {
-		return 0, &holon.ToolError{Message: in.Item + " is not on sale."}
+		return 0, &holon.FnError{Message: in.Item + " is not on sale."}
 	}
 	return cents, nil
 }
@@ -56,6 +56,14 @@ func main() {
 ```
 
 That is a whole app. Holon describes each function to its callers from its name, description and Go types, and checks what they send against those types.
+
+What the app needs from Holon goes in its `AppConfig` too, such as its settings, the hosts it connects to and the apps it calls:
+
+```go
+Settings: []holon.Setting{{Name: "STRIPE_KEY", Description: "Key of the Stripe account", IsRequired: true, IsSecret: true}},
+Egress:   []holon.EgressDestination{{Host: "api.stripe.com", Ports: []int32{443}}},
+Requires: map[string]holon.Requirement{"warehouse": {}},
+```
 
 ## Get started
 
@@ -91,7 +99,6 @@ session, err := holon.Connect(ctx, "shop")
 if err != nil {
 	return err
 }
-defer session.Close()
 
 client := shop.Client{Caller: session}
 cents, err := client.PriceOf(ctx, shop.PriceOfInput{Item: "tea"})

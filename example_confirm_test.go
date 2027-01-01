@@ -17,7 +17,7 @@ type Item struct {
 
 func confirmRemove(_ context.Context, in Item) (holon.Question, error) {
 	if _, ok := prices.Load(in.Item); !ok {
-		return holon.Question{}, &holon.ToolError{Message: in.Item + " is not on sale."}
+		return holon.Question{}, &holon.FnError{Message: in.Item + " is not on sale."}
 	}
 	return holon.Ask(fmt.Sprintf("Stop selling %s?", in.Item)).Typed(in.Item), nil
 }

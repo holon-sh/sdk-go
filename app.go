@@ -13,18 +13,15 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
-	"os"
-	"path/filepath"
+	"reflect"
 	"regexp"
-	"runtime"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
-	"uuid"
 
 	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -32,10 +29,10 @@ import (
 )
 
 const (
-	uiExtension          = "io.modelcontextprotocol/ui"
-	pageURI              = "ui://page"
-	pageMIMEType         = "text/html;profile=mcp-app"
-	defaultConfirmWithin = 5 * time.Minute
+	appExtension = "sh.holon/app"
+	uiExtension  = "io.modelcontextprotocol/ui"
+	pageURI      = "ui://page"
+	pageMIMEType = "text/html;profile=mcp-app"
 )
 
 var (
@@ -60,24 +57,36 @@ var (
 	}
 )
 
-// ToolError is the only error of a function whose message and optional Data are returned to callers.
-// All other errors and panics are redacted behind a logged correlation UUID.
-type ToolError struct {
-	// Message tells callers what went wrong.
-	Message string
-	// Data is returned to callers with the message.
-	Data any
-	// Cause is written to the app's logs and never returned to callers.
-	Cause error
+// Setting is an environment variable that an app reads, declared in [AppConfig].
+type Setting struct {
+	// Name is the variable's name, such as DATABASE_URL.
+	Name string `json:"name"`
+	// Description tells whoever sets the variable what it is for.
+	Description string `json:"description,omitempty"`
+	// IsRequired says that the app does not work without a value.
+	IsRequired bool `json:"isRequired,omitempty"`
+	// IsSecret keeps the value in Holon's secret store. A secret has no Default.
+	IsSecret bool `json:"isSecret,omitempty"`
+	// Default is the value if none is set.
+	Default string `json:"default,omitempty"`
 }
 
-func (e *ToolError) Error() string { return e.Message }
-func (e *ToolError) Unwrap() error { return e.Cause }
+// Requirement says which MCP server an app calls by a name in [AppConfig.Requires]: the one at URL, the one published
+// in an MCP registry as Name and Version, or, if all are empty, the app of that name.
+type Requirement struct {
+	// URL is the server's MCP endpoint.
+	URL string `json:"url,omitempty"`
+	// Name is the server's name in the registry, in the form namespace/name.
+	Name string `json:"name,omitempty"`
+	// Version is the exact version of the server that Name names.
+	Version string `json:"version,omitempty"`
+	// Registry is the URL of the registry. It is https://registry.modelcontextprotocol.io if empty.
+	Registry string `json:"registry,omitempty"`
+	// MayAct lets the required app name this one in [WithActor], so that its calls count as this app's own.
+	MayAct bool `json:"mayAct,omitempty"`
+}
 
-// AppConfig configures an app made by [NewApp]. Omitted Name, Version, Description, Title, and WebsiteURL are filled
-// from server.json: the nearest one in or above the directory of the source file that calls NewApp, within its module,
-// or else the one in the working directory. An app built with -trimpath, or run without its source, finds only the
-// second.
+// AppConfig configures an app made by [NewApp] and declares what the app needs from Holon.
 type AppConfig struct {
 	// Name identifies the app in the form namespace/name, such as com.example/orders, in at most 200 bytes.
 	Name string
@@ -89,6 +98,20 @@ type AppConfig struct {
 	Title string
 	// WebsiteURL is an optional link to the app's website.
 	WebsiteURL string
+	// Icons are optional images to show for the app.
+	Icons []mcp.Icon
+	// Settings are the environment variables that the app reads.
+	Settings []Setting
+	// Egress lists the hosts the app may connect to. If it is nil, the app may connect to any public host, and if it is
+	// empty but not nil, to none.
+	Egress []EgressDestination
+	// Requires are the MCP servers that the app calls, by the name it gives [Connect].
+	Requires map[string]Requirement
+	// Bindings names the apps whose bind tool gives this app credentials, such as those of a database.
+	Bindings []string
+	// WellKnown names the paths under /.well-known that the app answers itself if it is mounted at /, such as
+	// oauth-protected-resource.
+	WellKnown []string
 	// Instructions optionally tell the clients that connect how to use the app.
 	Instructions string
 	// Page holds the app's built page, typically an embedded build directory. Its mcp/index.html, or else index.html,
@@ -125,15 +148,10 @@ type App struct {
 // NewApp validates cfg, registers any UI page, and returns the configured App. Any configuration or declaration error
 // is accumulated on the App, available from [App.Err] and returned immediately by [App.Serve].
 func NewApp(cfg AppConfig) *App {
-	app := new(App)
+	app := &App{hmacKey: make([]byte, 32), confirmWithin: cmp.Or(cfg.ConfirmWithin, 5*time.Minute)}
 	app.Fn = Fn{app}
-
-	_, callerFile, _, _ := runtime.Caller(1)
-	app.record(validateAppConfig(&cfg, callerFile))
-	within := cmp.Or(cfg.ConfirmWithin, defaultConfirmWithin)
-
-	key := make([]byte, 32)
-	rand.Read(key)
+	rand.Read(app.hmacKey)
+	app.record(validateAppConfig(cfg))
 
 	var pageFiles fs.FS
 	if cfg.Page != nil {
@@ -159,6 +177,14 @@ func NewApp(cfg AppConfig) *App {
 	if site.files != nil {
 		serverOpts.Capabilities.AddExtension(uiExtension, nil)
 	}
+	declared := map[string]any{
+		"settings": cfg.Settings, "egress": cfg.Egress, "requires": cfg.Requires,
+		"bindings": cfg.Bindings, "wellKnown": cfg.WellKnown,
+	}
+	maps.DeleteFunc(declared, func(_ string, value any) bool { return reflect.ValueOf(value).IsZero() })
+	if len(declared) != 0 {
+		serverOpts.Capabilities.AddExtension(appExtension, declared)
+	}
 
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:        cfg.Name,
@@ -166,8 +192,9 @@ func NewApp(cfg AppConfig) *App {
 		Description: cfg.Description,
 		Title:       cfg.Title,
 		WebsiteURL:  cfg.WebsiteURL,
+		Icons:       cfg.Icons,
 	}, serverOpts)
-	app.server, app.frontend, app.hmacKey, app.confirmWithin = srv, site, key, within
+	app.server, app.frontend = srv, site
 
 	srv.AddReceivingMiddleware(app.middleware)
 	app.record(errors.Join(
@@ -202,10 +229,7 @@ func NewApp(cfg AppConfig) *App {
 	return app
 }
 
-func validateAppConfig(cfg *AppConfig, callerFile string) error {
-	if err := applyServerDefaults(cfg, callerFile); err != nil {
-		return err
-	}
+func validateAppConfig(cfg AppConfig) error {
 	switch {
 	case len(cfg.Name) > 200 || !serverNameRe.MatchString(cfg.Name):
 		return fmt.Errorf("holon: AppConfig.Name %q must match namespace/name and be at most 200 bytes", cfg.Name)
@@ -215,7 +239,7 @@ func validateAppConfig(cfg *AppConfig, callerFile string) error {
 		return errors.New("holon: AppConfig.Description must be 1 to 100 runes")
 	case cfg.Page != nil && cfg.PageDir != "":
 		return errors.New("holon: set either AppConfig.Page or AppConfig.PageDir, not both")
-	case cmp.Or(cfg.ConfirmWithin, defaultConfirmWithin) < time.Second:
+	case cfg.ConfirmWithin != 0 && cfg.ConfirmWithin < time.Second:
 		return errors.New("holon: AppConfig.ConfirmWithin must be at least 1s")
 	}
 	return nil
@@ -252,62 +276,6 @@ func (a *App) claim(name string, declared any) error {
 	if _, taken := a.declared.LoadOrStore(name, declared); taken {
 		return fmt.Errorf("holon: duplicate name %q", name)
 	}
-	return nil
-}
-
-func isRegularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
-}
-
-func findServerJSON(cwd, callerFile string) string {
-	if filepath.IsAbs(callerFile) && isRegularFile(callerFile) {
-		for dir := filepath.Dir(callerFile); ; dir = filepath.Dir(dir) {
-			if candidate := filepath.Join(dir, "server.json"); isRegularFile(candidate) {
-				return candidate
-			}
-			if _, err := os.Lstat(filepath.Join(dir, "go.mod")); err == nil {
-				break
-			}
-			if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil || filepath.Dir(dir) == dir {
-				break
-			}
-		}
-	}
-	if candidate := filepath.Join(cwd, "server.json"); isRegularFile(candidate) {
-		return candidate
-	}
-	return ""
-}
-
-func applyServerDefaults(cfg *AppConfig, callerFile string) error {
-	if cfg.Name != "" && cfg.Version != "" && cfg.Description != "" && cfg.Title != "" && cfg.WebsiteURL != "" {
-		return nil
-	}
-	path := findServerJSON(".", callerFile)
-	if path == "" {
-		return nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("holon: read %s: %w", path, err)
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return fmt.Errorf("holon: %s: %w", path, err)
-	}
-	if raw == nil {
-		return fmt.Errorf("holon: %s must contain a JSON object", path)
-	}
-	field := func(key string) string {
-		s, _ := raw[key].(string)
-		return strings.TrimSpace(s)
-	}
-	cfg.Name = cmp.Or(cfg.Name, field("name"))
-	cfg.Version = cmp.Or(cfg.Version, field("version"))
-	cfg.Description = cmp.Or(cfg.Description, field("description"))
-	cfg.Title = cmp.Or(cfg.Title, field("title"))
-	cfg.WebsiteURL = cmp.Or(cfg.WebsiteURL, field("websiteUrl"))
 	return nil
 }
 
@@ -351,9 +319,7 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		switch r := result.(type) {
 		case *mcp.InitializeResult:
-			if r != nil && r.Capabilities.Resources != nil {
-				r.Capabilities.Resources.Subscribe = false
-			}
+			r.Capabilities.Resources.Subscribe = false
 		case *mcp.DiscoverResult:
 			if largest := a.maxInlineBytes(); largest > 0 {
 				r.Capabilities.AddExtension(file.Extension, map[string]any{"maxInlineBytes": largest})
@@ -370,14 +336,7 @@ func (a *App) middleware(next mcp.MethodHandler) mcp.MethodHandler {
 				return task, nil
 			}
 		case *mcp.ListToolsResult:
-			client := req.(*mcp.ListToolsRequest).ClientCapabilities()
-			r.Tools = a.fitted(r.Tools, client)
-			if client != nil {
-				if _, declared := file.Declared(client.Extensions); declared {
-					break
-				}
-			}
-			r.Tools = withoutFiles(r.Tools)
+			r.Tools = a.fitted(r.Tools, req.(*mcp.ListToolsRequest).ClientCapabilities())
 		}
 		return result, nil
 	}
@@ -423,69 +382,19 @@ func hasPage(files fs.FS) bool {
 	return err == nil && info.IsDir()
 }
 
-func handler(tool string, run mcp.ToolHandler) mcp.ToolHandler {
-	return func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
-		defer func() {
-			if r := recover(); r != nil {
-				result, err = failure(ctx, tool, fmt.Errorf("panic: %v\n%s", r, debug.Stack()))
-			}
-		}()
-		if len(req.Params.Arguments) == 0 || string(req.Params.Arguments) == "null" {
-			req.Params.Arguments = json.RawMessage("{}")
-		}
-		if result, err = run(ctx, req); err != nil {
-			return failure(ctx, tool, err)
-		}
-		return result, nil
-	}
-}
-
-// failure answers a call that ended with err: the function's own refusal, a [ToolError], as a result, and anything else
-// as a protocol error, so that who watches the function or serves its events tries again.
-func failure(ctx context.Context, tool string, err error) (*mcp.CallToolResult, error) {
-	shown, _ := errors.AsType[*ToolError](err)
-	asks, _ := errors.AsType[*jsonrpc.Error](err)
-	var problem struct{ Type string }
-	if shown == nil && asks != nil && json.Unmarshal(asks.Data, &problem) == nil && strings.HasPrefix(problem.Type, "https://holonlabs.ai/problems/") {
-		shown = &ToolError{Message: asks.Message, Cause: err}
-	}
-	switch {
-	case shown != nil:
-		if shown.Cause != nil {
-			slog.WarnContext(ctx, tool+" refused", "message", shown.Message, "cause", fmt.Sprintf("%.4096v", shown.Cause))
-		}
-	case ctx.Err() != nil:
-		shown = &ToolError{Message: tool + " was cancelled."}
-	default:
-		ref := uuid.New()
-		slog.ErrorContext(ctx, tool+" failed", "reference", ref, "cause", fmt.Sprintf("%.4096v", err))
-		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: fmt.Sprintf("%s failed. The app's logs have the cause, under %s.", tool, ref)}
-	}
-	return &mcp.CallToolResult{
-		IsError:           true,
-		Content:           []mcp.Content{&mcp.TextContent{Text: shown.Message}},
-		StructuredContent: shown.Data,
-	}, nil
-}
-
-func (a *App) confirmSeal(ctx context.Context, until int64, tool string, question Question, args json.RawMessage) (string, error) {
+func (a *App) confirmSeal(ctx context.Context, until int64, tool string, question Question, args json.RawMessage) string {
 	who := Context(ctx)
-	principal, caller := cmp.Or(who.Principal, &Principal{}), cmp.Or(who.Caller, &Caller{})
-	bound, err := json.Marshal([]any{
+	principal, caller := cmp.Or(who.principal, &Principal{}), cmp.Or(who.Caller, &Caller{})
+	bound, _ := json.Marshal([]any{
 		until, tool, question.text, question.typing, question.typed, args,
 		principal.Issuer, principal.Subject, principal.ClientID, principal.Actor, caller.App, caller.Session,
 	})
-	if err != nil {
-		return "", err
-	}
 	// https://www.rfc-editor.org/rfc/rfc8785.html
 	canonical := jsontext.Value(bound)
-	if err := canonical.Canonicalize(jsontext.CanonicalizeRawInts(false)); err != nil {
-		return "", err
-	}
+	_ = canonical.Canonicalize(jsontext.CanonicalizeRawInts(false))
 	mac := hmac.New(sha256.New, a.hmacKey)
 	mac.Write(canonical)
-	return fmt.Sprintf("%d.%s", until, base64.RawURLEncoding.EncodeToString(mac.Sum(nil))), nil
+	return fmt.Sprintf("%d.%s", until, base64.RawURLEncoding.EncodeToString(mac.Sum(nil)))
 }
 
 func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Question) (*mcp.CallToolResult, error) {
@@ -509,25 +418,21 @@ func (a *App) confirm(ctx context.Context, req *mcp.CallToolRequest, question Qu
 	if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil {
 		var until int64
 		fmt.Sscanf(req.Params.RequestState, "%d.", &until)
-		asked, _ := a.confirmSeal(ctx, until, tool, question, req.Params.Arguments)
+		asked := a.confirmSeal(ctx, until, tool, question, req.Params.Arguments)
 		if until >= now.UnixMilli() && hmac.Equal([]byte(req.Params.RequestState), []byte(asked)) {
 			if question.typing && answer.Content["confirmation"] != question.typed {
-				return nil, &ToolError{Message: tool + " was not confirmed, so it did nothing. Type " + question.typed + " to confirm."}
+				return nil, &FnError{Message: tool + " was not confirmed, so it did nothing. Type " + question.typed + " to confirm."}
 			}
 			return nil, ctx.Err()
 		}
 	}
 	if !shows(req.ClientCapabilities(), "form") {
-		return nil, &ToolError{Message: tool + " asks its caller to confirm first, which this client cannot do."}
-	}
-	state, err := a.confirmSeal(ctx, now.Add(a.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments)
-	if err != nil {
-		return nil, err
+		return nil, &FnError{Message: tool + " asks its caller to confirm first, which this client cannot do."}
 	}
 	return &mcp.CallToolResult{
 		InputRequests: mcp.InputRequestMap{
 			"confirm": &mcp.ElicitParams{Mode: "form", Message: question.text, RequestedSchema: form},
 		},
-		RequestState: state,
+		RequestState: a.confirmSeal(ctx, now.Add(a.confirmWithin).UnixMilli(), tool, question, req.Params.Arguments),
 	}, nil
 }

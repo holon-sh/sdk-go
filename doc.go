@@ -24,7 +24,7 @@
 //	}
 //
 // If the type has a Validate() error method, it runs after those checks and before the function, and callers see its
-// error. Of the errors that the function itself returns, they see only a [ToolError]. Any other is written to the app's
+// error. Of the errors that the function itself returns, they see only an [FnError] (or a relayed [CallError]). Any other is written to the app's
 // logs, and callers get an ID to find it by.
 //
 // Package [github.com/holon-sh/sdk-go/files] has the types of a function that takes or returns files.
@@ -58,15 +58,14 @@
 //
 // # Calling other apps
 //
-// [Connect] opens a session with an MCP server that the app's server.json requires. "holon types generate" writes a
-// typed client for it into the package holon/<name> of the app's module, with these methods for a function orders, a
-// task export_orders and an event order_placed:
+// [Connect] opens a session with an MCP server that the app declares in [AppConfig.Requires]. "holon types generate"
+// writes a typed client for it into the package holon/<name> of the app's module, with these methods for a function
+// orders, a task export_orders and an event order_placed:
 //
 //	session, err := holon.Connect(ctx, "shop")
 //	if err != nil {
 //		return err
 //	}
-//	defer session.Close()
 //	client := shop.Client{Caller: session}
 //
 //	// Call a function, or run a task to its end.
@@ -86,11 +85,11 @@
 //	for event, err := range client.SubscribeOrderPlaced(ctx, shop.OrderPlacedInput{Store: "berlin"}, since) {
 //	}
 //
-// They return a [Task] and an [Event], and are built on [StartTask], [TaskOf], [Watch], [EventNow] and [SubscribeEvent].
+// They return a [Task] and an [Event], and are built on [Remote].
 // For a server without a generated client, [MCPTasks] has MCP's own task calls.
 //
 // A call is made for whoever made the request that ctx belongs to, until that request ends and for at most five
-// minutes. [ActAs] and [AsApp] choose someone else, or no one.
+// minutes. A ctx that belongs to no request makes the app's own calls. [WithSubject] chooses someone else, or no one.
 //
 // # Testing
 //

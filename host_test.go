@@ -22,12 +22,15 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
+	"uuid"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/holon-sh/sdk-go/holontest"
 )
 
 func receive[T any](t *testing.T, ch <-chan T) T {
@@ -42,14 +45,12 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-// open opens a session with a dependency until the test ends.
 func open(t *testing.T, name string, opts ...holon.ConnectOption) *mcp.ClientSession {
 	t.Helper()
 	session, err := holon.Connect(t.Context(), name, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { session.Close() })
 	return session
 }
 
@@ -288,10 +289,11 @@ func TestRequestContext(t *testing.T) {
 				leaked = append(leaked, name)
 			}
 		}
-		identity, _ := json.Marshal(holon.Context(ctx))
+		principal, _ := holon.Context(ctx).Principal()
+		identity, _ := json.Marshal(map[string]any{"principal": principal, "caller": holon.Context(ctx).Caller})
 		peer, err := readFrom(ctx, shared)
-		acting, actingErr := readFrom(holon.ActAs(ctx, "bob", holon.WithActor("onboarding")), shared)
-		appOnly, appErr := readFrom(holon.AsApp(ctx), shared)
+		acting, actingErr := readFrom(holon.WithSubject(ctx, "bob", holon.WithActor("onboarding")), shared)
+		appOnly, appErr := readFrom(holon.WithSubject(ctx, ""), shared)
 		select {
 		case retained <- context.WithoutCancel(ctx):
 		default:
@@ -371,11 +373,11 @@ func TestRequestContext(t *testing.T) {
 			} else if err != nil || late != (credentials{Authorization: "Bearer peer-secret"}) {
 				t.Errorf("peer call after standalone/anonymous request: %+v, %v", late, err)
 			}
-			if lateApp, err := readFrom(holon.AsApp(lateCtx), shared); err != nil || lateApp != (credentials{Authorization: "Bearer peer-secret"}) {
-				t.Errorf("AsApp after ended request: %+v, %v", lateApp, err)
+			if lateApp, err := readFrom(holon.WithSubject(lateCtx, ""), shared); err != nil || lateApp != (credentials{Authorization: "Bearer peer-secret"}) {
+				t.Errorf("call as app after ended request: %+v, %v", lateApp, err)
 			}
-			if lateAct, err := readFrom(holon.ActAs(lateCtx, "bob"), shared); err != nil || lateAct != (credentials{Subject: "bob", Authorization: "Bearer peer-secret"}) {
-				t.Errorf("ActAs after ended request: %+v, %v", lateAct, err)
+			if lateAct, err := readFrom(holon.WithSubject(lateCtx, "bob"), shared); err != nil || lateAct != (credentials{Subject: "bob", Authorization: "Bearer peer-secret"}) {
+				t.Errorf("call for bob after ended request: %+v, %v", lateAct, err)
 			}
 		})
 	}
@@ -411,6 +413,56 @@ func TestRequestContext(t *testing.T) {
 			})
 		}
 		wg.Wait()
+	})
+	t.Run("errors log under trace ID", func(t *testing.T) {
+		var toolErr error
+		hosted.Fn.Read("fail", "Fail.", func(context.Context, struct{}) (string, error) { return "", toolErr })
+		drain := recordLogs(t)
+
+		const trace = "0af7651916cd43dd8448eb211c80319c"
+		traced := http.Header{"Traceparent": {"00-" + trace + "-b7ad6b7169203331-01"}}
+		toolErr = errors.New("no such table")
+		for _, good := range []string{traced.Get("Traceparent"), "01-" + trace + "-b7ad6b7169203331-01-extra"} {
+			_, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {good}}, "fail")
+			got := drain()
+			rpcErr, ok := errors.AsType[*jsonrpc.Error](err)
+			wantMsg := "fail failed. The app's logs have the cause, under " + trace + "."
+			want := map[string]string{"level": "ERROR", "msg": "fail failed", "reference": trace, "cause": "no such table"}
+			if !ok || rpcErr.Code != jsonrpc.CodeInternalError || rpcErr.Message != wantMsg ||
+				len(got) != 1 || !maps.Equal(got[0], want) {
+				t.Errorf("trace %q: err=%v logs=%+v", good, err, got)
+			}
+		}
+		for _, bad := range []string{"", "00-invalid", "ff-" + trace + "-b7ad6b7169203331-01", "00-" + trace + "-b7ad6b7169203331-01-extra"} {
+			_, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {bad}}, "fail")
+			got := drain()
+			rpcErr, ok := errors.AsType[*jsonrpc.Error](err)
+			if !ok || rpcErr.Code != jsonrpc.CodeInternalError || len(got) != 1 || got[0]["level"] != "ERROR" || got[0]["msg"] != "fail failed" {
+				t.Errorf("bad trace %q: err=%v logs=%+v", bad, err, got)
+				continue
+			}
+			ref := got[0]["reference"]
+			wantMsg := "fail failed. The app's logs have the cause, under " + ref + "."
+			if _, parseErr := uuid.Parse(ref); parseErr != nil || rpcErr.Message != wantMsg || got[0]["cause"] != "no such table" {
+				t.Errorf("bad trace %q: err=%v logs=%+v", bad, err, got)
+			}
+		}
+		for _, tc := range []struct {
+			err  error
+			hdr  http.Header
+			want map[string]string
+		}{
+			{&holon.FnError{Message: "Sign in first."}, traced, map[string]string{"level": "WARN", "msg": "fail refused", "message": "Sign in first.", "trace_id": trace}},
+			{&holon.FnError{Message: "Sign in first."}, nil, map[string]string{"level": "WARN", "msg": "fail refused", "message": "Sign in first."}},
+			{&holon.FnError{Message: "Unavailable.", Cause: errors.New("db down")}, traced, map[string]string{"level": "WARN", "msg": "fail refused", "message": "Unavailable.", "trace_id": trace, "cause": "db down"}},
+		} {
+			toolErr = tc.err
+			res, err := tryTool(t.Context(), platformOrigin+"/mcp", tc.hdr, "fail")
+			got := drain()
+			if err != nil || !res.IsError || len(got) != 1 || !maps.Equal(got[0], tc.want) {
+				t.Errorf("refusal %v: res=%+v err=%v logs=%+v", tc.err, res, err, got)
+			}
+		}
 	})
 	t.Run("expired context fails locally", func(t *testing.T) {
 		hosted.Fn.Read("call", "Call another app.", func(ctx context.Context, _ struct{}) (credentials, error) {
@@ -459,7 +511,7 @@ func TestPeerCalls(t *testing.T) {
 	for _, tc := range []struct{ secret, want string }{{"", ""}, {"secret", "Bearer secret"}} {
 		t.Setenv("PEER_MCP_TOKEN", tc.secret)
 		s := open(t, "peer")
-		for _, ctx := range []context.Context{t.Context(), holon.AsApp(t.Context())} {
+		for _, ctx := range []context.Context{t.Context(), holon.WithSubject(t.Context(), "")} {
 			if got, err := readFrom(ctx, s); err != nil || got != (credentials{Authorization: tc.want}) {
 				t.Errorf("call outside a request with token %q: %+v, %v", tc.secret, got, err)
 			}
@@ -467,6 +519,35 @@ func TestPeerCalls(t *testing.T) {
 	}
 	if _, err := readFrom(t.Context(), open(t, "missing")); !errors.Is(err, holon.ErrNotBound) {
 		t.Errorf("unbound dependency: %v", err)
+	}
+	var down atomic.Bool
+	apps := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Holon-Subject") != "" {
+			t.Errorf("asked where an app is as somebody: %v", r.Header)
+		}
+		switch {
+		case down.Load():
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case r.Method+r.URL.Path == "GET/undeclared/mcp":
+			http.Redirect(w, r, os.Getenv("PEER_MCP_URL"), http.StatusTemporaryRedirect)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer apps.Close()
+	t.Setenv("HOLON_APPS_URL", apps.URL)
+	t.Setenv("UNDECLARED_MCP_TOKEN", "secret")
+	if _, err := readFrom(t.Context(), open(t, "missing")); !errors.Is(err, holon.ErrNotBound) {
+		t.Errorf("an app that Holon does not know: %v", err)
+	}
+	undeclared, alice := open(t, "undeclared"), holon.WithSubject(t.Context(), "alice")
+	down.Store(true)
+	if _, err := readFrom(alice, undeclared); err == nil || errors.Is(err, holon.ErrNotBound) {
+		t.Errorf("Holon cannot say where an app is: %v", err)
+	}
+	down.Store(false)
+	if got, err := readFrom(alice, undeclared); err != nil || got != (credentials{Subject: "alice"}) {
+		t.Errorf("an app that only Holon says the address of: %+v, %v", got, err)
 	}
 	session := open(t, "peer", holon.WithTransport(func(next http.RoundTripper) http.RoundTripper {
 		return roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -480,11 +561,16 @@ func TestPeerCalls(t *testing.T) {
 			return response, err
 		})
 	}))
-	if _, err := mcp.CallCustomMethod[*mcp.CallToolParamsRaw, *mcp.CallToolResult](t.Context(), session, "tools/call", &mcp.CallToolParamsRaw{Name: "read"}); err == nil || !strings.Contains(err.Error(), "cannot check") {
-		t.Errorf("a call that cannot be checked: %v", err)
+	if _, err := mcp.CallCustomMethod[*mcp.CallToolParamsRaw, *mcp.CallToolResult](t.Context(), session, "tools/call", &mcp.CallToolParamsRaw{Name: "read"}); err == nil || !strings.Contains(err.Error(), "cannot send") {
+		t.Errorf("a call with other params: %v", err)
 	}
-	if got, err := readFrom(holon.ActAs(t.Context(), "   "), session); err == nil {
-		t.Errorf("blank subject: %+v", got)
+	for name, ctx := range map[string]context.Context{
+		"blank subject":           holon.WithSubject(t.Context(), "   "),
+		"actor without a subject": holon.WithSubject(t.Context(), "", holon.WithActor("scheduler")),
+	} {
+		if got, err := readFrom(ctx, session); err == nil {
+			t.Errorf("%s: %+v", name, got)
+		}
 	}
 	_, err := session.Discover(t.Context(), nil)
 	if refused, ok := errors.AsType[*jsonrpc.Error](err); !ok || refused.Code != 1001 {
@@ -548,7 +634,7 @@ func TestPeerCalls(t *testing.T) {
 		}, nil
 	})
 	for _, tc := range []struct{ sub, want string }{{"alice", "alice#1"}, {"bob", "bob#2"}} {
-		if r, err := session.ReadResource(holon.ActAs(t.Context(), tc.sub), &mcp.ReadResourceParams{URI: "secret://item"}); err != nil || r.Contents[0].Text != tc.want {
+		if r, err := session.ReadResource(holon.WithSubject(t.Context(), holon.Subject(tc.sub)), &mcp.ReadResourceParams{URI: "secret://item"}); err != nil || r.Contents[0].Text != tc.want {
 			t.Errorf("private read %s: %+v, %v", tc.sub, r, err)
 		}
 	}
@@ -569,7 +655,7 @@ func TestPeerCalls(t *testing.T) {
 	if listed, err := session.ListTools(t.Context(), nil); err != nil || len(listed.Tools) == 0 {
 		t.Errorf("peer's tools after a null entry: %+v, %v", listed, err)
 	}
-	_ = session.Subscribe(holon.ActAs(t.Context(), "alice"), &mcp.SubscribeParams{URI: "secret://item"})
+	_ = session.Subscribe(holon.WithSubject(t.Context(), "alice"), &mcp.SubscribeParams{URI: "secret://item"})
 	time.Sleep(30 * time.Millisecond)
 	if listenHits.Load() != 0 {
 		t.Errorf("subscriptions/listen reached peer %d times", listenHits.Load())
@@ -593,6 +679,35 @@ func TestPeerCalls(t *testing.T) {
 	}
 }
 
+func TestSessionsNeedNoClosing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		if _, err := holon.Connect(t.Context(), "shop"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestCallsOutlastABadListing(t *testing.T) {
+	var bad atomic.Bool
+	session, app := caller(t, newShop().App, func(w http.ResponseWriter, _ *http.Request, _ message) bool {
+		if bad.Load() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "id: 1\ndata:\n\n")
+		}
+		return bad.Load()
+	}), orders("")
+	list := app.Fn.Read("list", "List the shop's orders.", func(ctx context.Context, _ struct{}) (struct{ Result []row }, error) {
+		return call[struct{}, struct{ Result []row }]("list")(ctx, session, struct{}{})
+	})
+	client := holontest.New(t, app)
+	for _, down := range []bool{true, false} {
+		bad.Store(down)
+		if _, err := holontest.Call(t.Context(), client, list, struct{}{}); (err != nil) != down {
+			t.Errorf("bad listing %t: %v", down, err)
+		}
+	}
+}
+
 func TestPeerCallEndsWithItsRequest(t *testing.T) {
 	started, ended := make(chan struct{}, 1), make(chan struct{}, 1)
 	peer := orders("")
@@ -611,8 +726,8 @@ func TestPeerCallEndsWithItsRequest(t *testing.T) {
 	defer origin.Close()
 	for name, acting := range map[string]func(context.Context) context.Context{
 		"caller": func(ctx context.Context) context.Context { return ctx },
-		"actAs":  func(ctx context.Context) context.Context { return holon.ActAs(ctx, "alice") },
-		"asApp":  holon.AsApp,
+		"person": func(ctx context.Context) context.Context { return holon.WithSubject(ctx, "alice") },
+		"app":    func(ctx context.Context) context.Context { return holon.WithSubject(ctx, "") },
 	} {
 		app.Fn.Read(name, "Wait for the peer.", func(ctx context.Context, _ struct{}) (string, error) {
 			_, err := session.CallTool(acting(ctx), &mcp.CallToolParams{Name: "wait"})
@@ -737,25 +852,29 @@ func TestFrontendFallback(t *testing.T) {
 		"web/.private":                    "Hidden",
 		"secret":                          "Outside",
 	})
-	routes := map[string]holon.Fallback{
-		"/reports/printful/":    holon.ServeFile("/reports/index.html"),
-		"/reports/acme.com/":    holon.ServeFile("/reports/index.html"),
-		"/reports/handwritten/": holon.ServeFile("/handwritten/"),
-		"/guide/":               holon.ServeFile("/handwritten/index.html"),
-		"/nowhere":              holon.Redirect(""),
-		"/reports/acme.com":     holon.PermanentRedirect("/reports/acme.com/"),
-		"/escape":               holon.ServeFile("../secret"),
-		"/hidden-target":        holon.ServeFile("/.private"),
-		"/missing-target":       holon.ServeFile("/reports/missing.html"),
+	type answer struct {
+		status int
+		target string
 	}
-	origin := serveFrontend(t, "web", holon.WithFallback(func(u url.URL) holon.Fallback {
+	routes := map[string]answer{
+		"/reports/printful/":    {http.StatusOK, "/reports/index.html"},
+		"/reports/acme.com/":    {http.StatusOK, "/reports/index.html"},
+		"/reports/handwritten/": {http.StatusOK, "/handwritten/"},
+		"/guide/":               {http.StatusOK, "/handwritten/index.html"},
+		"/nowhere":              {http.StatusFound, ""},
+		"/reports/acme.com":     {http.StatusMovedPermanently, "/reports/acme.com/"},
+		"/escape":               {http.StatusOK, "../secret"},
+		"/hidden-target":        {http.StatusOK, "/.private"},
+		"/missing-target":       {http.StatusOK, "/reports/missing.html"},
+	}
+	origin := serveFrontend(t, "web", holon.WithFallback(func(u url.URL) (int, string) {
 		if strings.Contains(u.Path, "/.") {
 			t.Errorf("fallback resolver was called for hidden path %q", u.Path)
 		}
 		if u.Path == "/old" {
-			return holon.Redirect("/reports/?domain=" + u.Query().Get("domain"))
+			return http.StatusFound, "/reports/?domain=" + u.Query().Get("domain")
 		}
-		return routes[u.Path]
+		return routes[u.Path].status, routes[u.Path].target
 	}))
 
 	const html, md = "text/html; charset=utf-8", "text/markdown; charset=utf-8"
@@ -807,7 +926,6 @@ func TestShutdown(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		trigger func(*testing.T, context.CancelFunc)
-		wantErr error
 	}{
 		{
 			name: "SIGTERM",
@@ -821,7 +939,6 @@ func TestShutdown(t *testing.T) {
 		{
 			name:    "context cancel",
 			trigger: func(_ *testing.T, cancel context.CancelFunc) { cancel() },
-			wantErr: context.Canceled,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -849,8 +966,8 @@ func TestShutdown(t *testing.T) {
 			callTool(t, origin+"/mcp", nil, "stop")
 			// Without this, a connection that has carried no request can keep Shutdown waiting until it times out.
 			http.DefaultClient.CloseIdleConnections()
-			if err := receive(t, done); !errors.Is(err, tc.wantErr) {
-				t.Errorf("%s: got %v, want %v", tc.name, err, tc.wantErr)
+			if err := receive(t, done); err != nil {
+				t.Error(err)
 			}
 		})
 	}

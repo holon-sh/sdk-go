@@ -14,12 +14,10 @@ import (
 func ExampleConnect() {
 	ctx := context.Background()
 
-	// Requests can share a session, so connect once, when the app starts.
 	session, err := holon.Connect(ctx, "huggingface")
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer session.Close()
 
 	type input struct {
 		Repos []string `json:"repo_ids" jsonschema:"such as google-bert/bert-base-uncased"`
@@ -44,9 +42,9 @@ func ExampleConnect() {
 	})
 	// A request's context carries its caller, so this function asks for whoever calls it.
 	app.Fn.Read("describe_models", "Describe models.", details)
-	// AsApp leaves the caller out, here because the answer is the same for everyone.
+	// An empty subject leaves the caller out, here because the answer is the same for everyone.
 	app.Fn.Read("describe_bert", "Describe BERT.", func(ctx context.Context, _ struct{}) (string, error) {
-		return details(holon.AsApp(ctx), input{Repos: []string{"google-bert/bert-base-uncased"}})
+		return details(holon.WithSubject(ctx, ""), input{Repos: []string{"google-bert/bert-base-uncased"}})
 	})
 
 	if err := app.Serve(ctx); err != nil {

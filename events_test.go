@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,7 +25,7 @@ func TestSubscribe(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 
-	cursor, err := holon.EventNow(ctx, session, "placed", storeFilter{Store: "sf"})
+	cursor, err := remote[row](session, "placed").Now(ctx, storeFilter{Store: "sf"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +36,7 @@ func TestSubscribe(t *testing.T) {
 	take := func(n int) {
 		t.Helper()
 		got = nil
-		for event, err := range holon.SubscribeEvent[storeFilter, row](ctx, session, "placed", storeFilter{Store: "sf"}, cursor) {
+		for event, err := range remote[row](session, "placed").Subscribe(ctx, storeFilter{Store: "sf"}, cursor) {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -70,13 +71,13 @@ func TestSubscribe(t *testing.T) {
 		t.Errorf("events after a saved cursor: %v", got)
 	}
 	time.AfterFunc(20*time.Millisecond, stop)
-	for _, err := range holon.SubscribeEvent[storeFilter, row](ctx, session, "placed", storeFilter{Store: "sf"}, cursor) {
+	for _, err := range remote[row](session, "placed").Subscribe(ctx, storeFilter{Store: "sf"}, cursor) {
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("end of the context: %v", err)
 		}
 	}
-	if _, err := holon.EventNow(t.Context(), session, "placed", storeFilter{Store: "secret"}); err == nil || !strings.Contains(err.Error(), "You can't see this store.") {
-		t.Errorf("refused EventNow: %v", err)
+	if _, err := remote[row](session, "placed").Now(t.Context(), storeFilter{Store: "secret"}); err == nil || !strings.Contains(err.Error(), "You can't see this store.") {
+		t.Errorf("refused cursor: %v", err)
 	}
 }
 
@@ -95,7 +96,7 @@ func TestSubscribeByPolling(t *testing.T) {
 			}
 			handler.ServeHTTP(w, r)
 		}))
-		since, err := holon.EventNow(t.Context(), session, "placed", storeFilter{})
+		since, err := remote[row](session, "placed").Now(t.Context(), storeFilter{})
 		if err != nil || since != "start" {
 			t.Fatalf("cursor without rows = %q, %v; want start", since, err)
 		}
@@ -103,7 +104,7 @@ func TestSubscribeByPolling(t *testing.T) {
 		app.add()
 		var got []holon.Event[row]
 		told := time.Now()
-		for event, err := range holon.SubscribeEvent[storeFilter, row](t.Context(), session, "placed", storeFilter{}, since) {
+		for event, err := range remote[row](session, "placed").Subscribe(t.Context(), storeFilter{}, since) {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -124,7 +125,7 @@ func TestSubscribeByPolling(t *testing.T) {
 		if !reflect.DeepEqual(got, want) || away {
 			t.Errorf("events = %+v, want %+v", got, want)
 		}
-		for _, err := range holon.SubscribeEvent[storeFilter, struct{ ID bool }](t.Context(), session, "placed", storeFilter{}, "start") {
+		for _, err := range remote[struct{ ID bool }](session, "placed").Subscribe(t.Context(), storeFilter{}, "start") {
 			if err == nil || !strings.Contains(err.Error(), `shop.placed: event "1"`) {
 				t.Errorf("a row of another type: %v", err)
 			}
@@ -171,7 +172,7 @@ func TestSubscriptionStreams(t *testing.T) {
 				}})
 				events := 0
 				var lastErr error
-				for _, err := range holon.SubscribeEvent[storeFilter, row](t.Context(), session, "placed", storeFilter{}, "start") {
+				for _, err := range remote[row](session, "placed").Subscribe(t.Context(), storeFilter{}, "start") {
 					if err != nil {
 						lastErr = err
 					} else {
@@ -197,7 +198,7 @@ func TestSubscriptionStreams(t *testing.T) {
 			return true
 		}})
 		started := time.Now()
-		for range holon.SubscribeEvent[storeFilter, row](t.Context(), session, "placed", storeFilter{}, "start") {
+		for range remote[row](session, "placed").Subscribe(t.Context(), storeFilter{}, "start") {
 		}
 		if waited := time.Since(started); waited < 3*time.Second || waited > 4*time.Second {
 			t.Errorf("a silent stream was left after %v", waited)
@@ -207,6 +208,8 @@ func TestSubscriptionStreams(t *testing.T) {
 
 func TestEvents(t *testing.T) {
 	app := newShop()
+	var cancelPoll atomic.Bool
+	cancelRequests(app.App, func(method string) bool { return method == "events/poll" && cancelPoll.Swap(false) })
 	_, p := behindHolon(t, app.App)
 	ask := func(method, name string, params object) message {
 		params["_meta"] = object{"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": object{}}
@@ -219,8 +222,8 @@ func TestEvents(t *testing.T) {
 	}
 	listed, _ := json.Marshal(ask("events/list", "", object{}).Result["events"])
 	if want := `[{"name": "placed", "description": "Orders placed in a store, oldest first.", "delivery": ["poll"],
-		"inputSchema": {"type": "object", "properties": {"store": {"type": "string"}}, "additionalProperties": false},
-		"payloadSchema": {"type": "object", "properties": {"id": {"type": "integer", "minimum": -9223372036854776000, "maximum": 9223372036854776000}}, "required": ["id"], "additionalProperties": false}}]`; !sameJSON(string(listed), want) {
+		"inputSchema": {"title": "storeFilter", "type": "object", "properties": {"store": {"type": "string"}}, "additionalProperties": false},
+		"payloadSchema": {"title": "row", "type": "object", "properties": {"id": {"type": "integer", "minimum": -9223372036854776000, "maximum": 9223372036854776000}}, "required": ["id"], "additionalProperties": false}}]`; !sameJSON(string(listed), want) {
 		t.Errorf("events = %s, want %s", listed, want)
 	}
 
@@ -272,5 +275,11 @@ func TestEvents(t *testing.T) {
 		if got := poll(tc.params); got != tc.want {
 			t.Errorf("%v: %s, want %s", tc.params, got, tc.want)
 		}
+	}
+	drain := recordLogs(t)
+	cancelPoll.Store(true)
+	if aborted := ask("events/poll", "placed", object{"name": "placed", "cursor": "start"}); aborted.Error == nil ||
+		aborted.Error.Code != -32603 || aborted.Error.Message != "placed was cancelled." || len(drain()) != 0 {
+		t.Errorf("aborted poll = %+v", aborted)
 	}
 }

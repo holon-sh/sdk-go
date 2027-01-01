@@ -3,6 +3,8 @@ package holon_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	holon "github.com/holon-sh/sdk-go"
+	"github.com/holon-sh/sdk-go/files"
 	"github.com/holon-sh/sdk-go/holontest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -50,7 +53,10 @@ func newShop() *shop {
 		return *s.rows.Load(), nil
 	})
 	s.Event("placed", "Orders placed in a store, oldest first.",
-		func(_ context.Context, _ storeFilter, since string) ([]row, error) {
+		func(ctx context.Context, _ storeFilter, since string) ([]row, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			after, _ := strconv.ParseInt(since, 10, 64)
 			return slices.DeleteFunc(slices.Clone(*s.rows.Load()), func(r row) bool { return r.ID <= after }), nil
 		},
@@ -58,7 +64,7 @@ func newShop() *shop {
 			rows := *s.rows.Load()
 			switch {
 			case in.Store == "secret":
-				return "", &holon.ToolError{Message: "You can't see this store."}
+				return "", &holon.FnError{Message: "You can't see this store."}
 			case in.Store == "broken":
 				return "", errors.New("the database is away")
 			case len(rows) == 0:
@@ -99,7 +105,7 @@ func watchList(ctx context.Context, session holon.ToolCaller) <-chan answered {
 	answers, start := make(chan answered, 100), time.Now()
 	go func() {
 		defer close(answers)
-		for out, err := range holon.Watch(ctx, session, call[struct{}, struct{ Result []row }]("list"), struct{}{}) {
+		for out, err := range remote[struct{ Result []row }](session, "list").Watch(ctx, struct{}{}) {
 			answers <- answered{len(out.Result), err, time.Since(start)}
 		}
 	}()
@@ -164,10 +170,12 @@ func TestWatch(t *testing.T) {
 		app.Changed(t.Context())
 		next(24, time.Second)
 
-		app.fail.Store(new(error(&holon.ToolError{Message: "You left the team."})))
+		app.fail.Store(new(error(&holon.FnError{Message: "You left the team."})))
 		app.Changed(t.Context())
-		if got := <-answers; got.err == nil || got.err.Error() != "list: You left the team." {
+		if got := <-answers; got.err == nil {
 			t.Errorf("refused read: %+v", got)
+		} else if ce, ok := errors.AsType[*holon.CallError](got.err); !ok || ce.Message != "You left the team." {
+			t.Errorf("refused read: %T %+v", got.err, got.err)
 		}
 		if got, more := <-answers; more {
 			t.Errorf("answer after a refusal: %+v", got)
@@ -187,19 +195,24 @@ func TestWatchEnds(t *testing.T) {
 		if got := <-answers; !errors.Is(got.err, context.DeadlineExceeded) || got.at != 10*time.Second {
 			t.Errorf("end of the context: %+v", got)
 		}
-		for range holon.Watch(t.Context(), session, call[struct{}, struct{ Result []row }]("list"), struct{}{}) {
+		for range remote[struct{ Result []row }](session, "list").Watch(t.Context(), struct{}{}) {
 			break
 		}
-		synctest.Wait()
-		closed := inMemory(t, app.Handler(true))
-		answers = watchList(t.Context(), closed)
-		<-answers
-		closed.Close()
-		app.add()
-		app.Changed(t.Context())
-		if got := <-answers; !errors.Is(got.err, mcp.ErrConnectionClosed) {
-			t.Errorf("watch over a closed session: %+v", got)
+		for want, in := range map[string]any{
+			"unsupported value":   math.Inf(1),
+			"does not take files": files.Reader("a", "", 1, strings.NewReader("a")),
+		} {
+			ctx, stop := context.WithTimeout(t.Context(), time.Minute)
+			defer stop()
+			var ends []error
+			for _, err := range remote[any](session, "list").Watch(ctx, in) {
+				ends = append(ends, err)
+			}
+			if len(ends) != 1 || !strings.Contains(fmt.Sprint(ends), want) {
+				t.Errorf("input that can't be sent: %v, want one %q", ends, want)
+			}
 		}
+		synctest.Wait()
 		app.reads.Store(0)
 		app.Changed(t.Context())
 		time.Sleep(2 * time.Minute)

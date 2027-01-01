@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -127,7 +128,7 @@ type TaskFn[Job any] struct {
 // kinds.
 func (t *TaskFn[Job]) Update[Answer any](name, description string, fn func(context.Context, Job, Answer) error) *TaskFn[Job] {
 	j := t.jobs
-	another := &ToolError{Message: "It asks another question now. Look at it with " + j.get.name + "."}
+	another := &FnError{Message: "It asks another question now. Look at it with " + j.get.name + "."}
 	o := &offered{name: name, description: description}
 	input, validate, err := inputSchema[Answer](name)
 	if err == nil && j.get.inSchema != nil {
@@ -136,7 +137,7 @@ func (t *TaskFn[Job]) Update[Answer any](name, description string, fn func(conte
 	o.decode = func(ctx context.Context, raw json.RawMessage, _ *bool) (any, error) {
 		var sent map[string]any
 		if err := json.Unmarshal(raw, &sent); err != nil {
-			return nil, &ToolError{Message: "Input validation error: " + err.Error()}
+			return nil, &FnError{Message: "Input validation error: " + err.Error()}
 		}
 		id, _ := json.Marshal(map[string]any{j.id: sent[j.id]})
 		found, err := j.decode(ctx, id, nil)
@@ -146,7 +147,7 @@ func (t *TaskFn[Job]) Update[Answer any](name, description string, fn func(conte
 		held := found.(*heldJob)
 		switch {
 		case held.state.Status != TaskInputRequired || held.state.URL != "":
-			return nil, &ToolError{Message: "It waits for no answer."}
+			return nil, &FnError{Message: "It waits for no answer."}
 		case j.updateFor(held.state) != o:
 			return nil, another
 		}
@@ -164,7 +165,7 @@ func (t *TaskFn[Job]) Update[Answer any](name, description string, fn func(conte
 		case said == nil:
 			return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{key: j.asks(held.state)}}, nil
 		case said.Action == "cancel":
-			return nil, &ToolError{Message: "Nobody answered, so it still waits."}
+			return nil, &FnError{Message: "Nobody answered, so it still waits."}
 		}
 		return nil, j.answer(held, said)
 	}
@@ -178,7 +179,8 @@ func (t *TaskFn[Job]) Update[Answer any](name, description string, fn func(conte
 			ID       string `json:"question_id"`
 			Question string `json:"question"`
 		}
-		if err := json.Unmarshal(held.arguments, &asked); err != nil || asked.ID != held.state.QuestionID || asked.Question != held.state.Question {
+		_ = json.Unmarshal(held.arguments, &asked)
+		if asked.ID != held.state.QuestionID || asked.Question != held.state.Question {
 			return another
 		}
 		return fn(ctx, held.job.(Job), answer)
@@ -194,7 +196,7 @@ func (t *TaskFn[Job]) Cancel(name, description string, fn func(context.Context, 
 	j.cancel = &offered{name: name, description: description, inSchema: j.get.inSchema, decode: j.decode}
 	return t.changes(j.cancel, fn == nil, err, func(ctx context.Context, held *heldJob) error {
 		if held.ended() {
-			return &ToolError{Message: "It has already ended."}
+			return &FnError{Message: "It has already ended."}
 		}
 		return fn(ctx, held.job.(Job))
 	})
@@ -229,7 +231,7 @@ func (t *TaskFn[Job]) Result[Out any](name, description string, fn func(context.
 		case TaskCancelled:
 			state.Message = "It was cancelled."
 		}
-		return nil, &ToolError{Message: cmp.Or(j.waits(state), state.Message)}
+		return nil, &FnError{Message: cmp.Or(j.waits(state), state.Message)}
 	}
 	t.start.app.add(j.result, fn == nil, err)
 	return t
@@ -240,7 +242,7 @@ type jobs struct {
 	id      string
 	idAt    []int
 	stateAt []int
-	errNone *ToolError
+	errNone *FnError
 	updates map[string]*offered
 	cancel  *offered
 	result  *offered
@@ -262,7 +264,7 @@ func jobsOf[ID, Job any](get *offered, out output) *jobs {
 	j := &jobs{get: get, updates: map[string]*offered{}}
 	j.id, j.idAt = fieldOf[TaskID](held)
 	_, j.stateAt = fieldOf[TaskState](held)
-	j.errNone = &ToolError{Message: "You have no such " + j.id + "."}
+	j.errNone = &FnError{Message: "You have no such " + j.id + "."}
 	if refID, _ := fieldOf[TaskID](ref); j.id == "" || refID != j.id || ref.NumField() != 1 || j.stateAt == nil {
 		get.app.record(fmt.Errorf("holon: %s takes a struct whose one field is a TaskID, and %v has that field, by the same name, and a TaskState", get.name, held))
 	}
@@ -472,21 +474,39 @@ func shows(client *mcp.ClientCapabilities, mode string) bool {
 }
 
 func (a *App) fitted(tools []*mcp.Tool, client *mcp.ClientCapabilities) []*mcp.Tool {
-	listed := slices.Clone(tools)
-	for i, tool := range listed {
-		declared, _ := a.declared.Load(tool.Name)
-		function, ok := declared.(*offered)
-		if !ok {
-			continue
-		}
+	var hasFiles, hasTasks bool
+	if client != nil {
+		_, hasFiles = file.Declared(client.Extensions)
+		hasTasks = client.Extensions[tasksExtension] != nil
+	}
+	hasForm := shows(client, "form")
+	listed := make([]*mcp.Tool, 0, len(tools))
+	for _, tool := range tools {
 		variant := *tool
-		if function.answer != nil && shows(client, "form") {
-			variant.InputSchema = function.answer.unfilled
+		declared, _ := a.declared.Load(tool.Name)
+		function, _ := declared.(*offered)
+		if function != nil {
+			if function.answer != nil && hasForm {
+				variant.InputSchema = function.answer.unfilled
+			}
+			if j := function.jobs; j != nil && j.get != function && j.result != nil && hasTasks {
+				variant.OutputSchema = j.result.output.schema
+			}
 		}
-		if j := function.jobs; j != nil && j.get != function && j.result != nil && client != nil && client.Extensions[tasksExtension] != nil {
-			variant.OutputSchema = j.result.output.schema
+		if input, ok := variant.InputSchema.(*jsonschema.Schema); !hasFiles && ok && (function == nil || function.inline > 0) {
+			takesFile := func(name string) bool {
+				inline, _ := inlineBytes(input.Properties[name], name)
+				return inline > 0
+			}
+			if slices.ContainsFunc(input.Required, takesFile) {
+				continue
+			}
+			rest := *input
+			rest.Properties = maps.Clone(input.Properties)
+			maps.DeleteFunc(rest.Properties, func(name string, _ *jsonschema.Schema) bool { return takesFile(name) })
+			variant.InputSchema = &rest
 		}
-		listed[i] = &variant
+		listed = append(listed, &variant)
 	}
 	return listed
 }

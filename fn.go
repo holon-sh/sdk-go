@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	"github.com/holon-sh/sdk-go/internal/file"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -22,20 +21,6 @@ const (
 	effectWrite
 	effectDestructive
 )
-
-type runningKey struct{}
-
-type running struct {
-	name   string
-	effect effect
-}
-
-func runningIn(ctx context.Context) running {
-	if function, ok := ctx.Value(runningKey{}).(running); ok {
-		return function
-	}
-	return running{effect: effectDestructive}
-}
 
 // Void adapts a function that returns only an error to return struct{}, so it can be declared with [Fn.Write] or
 // [Fn.Read] as a void tool.
@@ -58,8 +43,8 @@ type Callable[In, Out any] interface {
 // see which as MCP's readOnlyHint and destructiveHint: a write may destroy something unless it is marked
 // [WriteFn.NonDestructive].
 //
-// A function cannot call another app's tool that does more than it declares, and a confirmation callback can call only
-// what a Read function can. Any declaration error is accumulated on the [App] (see [App.Err]).
+// holon check, which a deploy runs too, refuses a function that calls one that does more than it declares, in the app or in
+// another. A confirmation callback may only read. Any declaration error is accumulated on the [App] (see [App.Err]).
 type Fn struct{ app *App }
 
 // Read declares a function that changes nothing. name is what callers call it by, and description tells them, and the
@@ -110,7 +95,7 @@ func (w *WriteFn[In, Out]) Idempotent() *WriteFn[In, Out] {
 }
 
 // Confirm asks the caller the question that fn returns, made by [Ask], before the function runs. fn gets the function's
-// input, and a [ToolError] from it refuses the call. A client that cannot ask gets an error, and the function does not run.
+// input, and a [FnError] from it refuses the call. A client that cannot ask gets an error, and the function does not run.
 func (w *WriteFn[In, Out]) Confirm(fn func(context.Context, In) (Question, error)) *WriteFn[In, Out] {
 	if fn == nil {
 		w.fn.app.record(fmt.Errorf("holon: %s Confirm was given a nil function", w.fn.name))
@@ -119,9 +104,9 @@ func (w *WriteFn[In, Out]) Confirm(fn func(context.Context, In) (Question, error
 	w.fn.mutate(func() {
 		w.fn.ask = func(ctx context.Context, req *mcp.CallToolRequest, in any) (*mcp.CallToolResult, error) {
 			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
-				return nil, &ToolError{Message: w.fn.name + " was not confirmed, so it did nothing."}
+				return nil, &FnError{Message: w.fn.name + " was not confirmed, so it did nothing."}
 			}
-			question, err := fn(context.WithValue(ctx, runningKey{}, running{w.fn.name + "'s confirm", effectRead}), in.(In))
+			question, err := fn(ctx, in.(In))
 			if err != nil {
 				return nil, err
 			}
@@ -277,94 +262,60 @@ func (a *App) add(o *offered, missing bool, err error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	o.serve = handler(o.name, o.call)
+	o.serve = o.call
 	o.publish()
 }
 
 func (o *offered) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	readable := false
-	in, err := o.decode(ctx, req.Params.Arguments, &readable)
-	if err != nil {
-		return nil, err
-	}
-	o.app.mu.Lock()
-	now := *o
-	o.app.mu.Unlock()
-	if now.ask != nil {
-		if asked, err := now.ask(ctx, req, in); asked != nil || err != nil {
-			return asked, err
+	req.Params.Arguments = normalizeArgs(req.Params.Arguments)
+	result, failed := executeBoundary(ctx, o.name, func() (*mcp.CallToolResult, error) {
+		readable := false
+		in, err := o.decode(ctx, req.Params.Arguments, &readable)
+		if err != nil {
+			return nil, err
 		}
+		o.app.mu.Lock()
+		now := *o
+		o.app.mu.Unlock()
+		if now.ask != nil {
+			if asked, err := now.ask(ctx, req, in); asked != nil || err != nil {
+				return asked, err
+			}
+		}
+		readable = true
+		result, err := now.do(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		if now.jobs != nil {
+			return now.jobs.pack(ctx, req, o, result)
+		}
+		return now.output.pack(ctx, result)
+	})
+	if failed != nil {
+		return failed.toolResult()
 	}
-	readable = true
-	result, err := now.do(ctx, in)
-	if err != nil {
-		return nil, err
-	}
-	if now.jobs != nil {
-		return now.jobs.pack(ctx, req, o, result)
-	}
-	return now.output.pack(ctx, result)
+	return result, nil
 }
 
 func (o *offered) do(ctx context.Context, in any) (any, error) {
 	if o.effect != effectRead {
 		defer o.app.Changed(ctx)
 	}
-	return o.run(context.WithValue(ctx, runningKey{}, running{o.name, o.effect}), in)
+	return o.run(ctx, in)
 }
 
 func decodeAndValidate[In any](ctx context.Context, validateRaw func(json.RawMessage) error, raw json.RawMessage, unmarshalers *jsonv2.Unmarshalers) (In, error) {
 	var in In
-	var err error
-	if validateRaw != nil {
-		err = validateRaw(raw)
-	}
+	err := validateRaw(raw)
 	if err == nil {
 		err = unmarshalInput(raw, &in, jsonv2.JoinUnmarshalers(callersTaskID(ctx), unmarshalers))
 	}
 	if v, ok := any(&in).(interface{ Validate() error }); ok && err == nil {
 		err = v.Validate()
 	}
-	if _, ok := errors.AsType[*ToolError](err); err != nil && !ok {
-		err = &ToolError{Message: "Input validation error: " + err.Error()}
+	if _, ok := errors.AsType[*FnError](err); err != nil && !ok {
+		err = &FnError{Message: "Input validation error: " + err.Error()}
 	}
 	return in, err
-}
-
-// outputOptions write nil values as {}, [] or "" rather than null, because output schemas declare maps as objects and
-// non-pointer slices as arrays (or strings for []byte).
-var outputOptions = jsonv2.JoinOptions(json.DefaultOptionsV1(), jsonv2.FormatNilMapAsNull(false), jsonv2.FormatNilSliceAsNull(false))
-
-// output is how callers get a value that a function returns.
-type output struct {
-	kind     string
-	schema   any
-	validate func(json.RawMessage) error
-}
-
-func (o output) pack(ctx context.Context, out any) (*mcp.CallToolResult, error) {
-	if returned, ok := out.(file.File); ok {
-		return embedFile(ctx, returned)
-	}
-	if o.kind == "void" {
-		return &mcp.CallToolResult{Content: []mcp.Content{}, StructuredContent: map[string]any{"result": nil}}, nil
-	}
-	encoded, err := jsonv2.Marshal(out, outputOptions)
-	if err != nil {
-		return nil, err
-	}
-	text := string(encoded)
-	if o.kind == "value" {
-		encoded = []byte(`{"result":` + text + `}`)
-	}
-	if err := o.validate(encoded); err != nil {
-		return nil, fmt.Errorf("output validation error: %w", err)
-	}
-	if bare, ok := out.(string); ok {
-		text = bare
-	}
-	return &mcp.CallToolResult{
-		Content:           []mcp.Content{&mcp.TextContent{Text: text}},
-		StructuredContent: json.RawMessage(encoded),
-	}, nil
 }

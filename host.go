@@ -26,6 +26,7 @@ import (
 	"github.com/holon-sh/protocol"
 	"github.com/holon-sh/protocol/runtimecontract"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 const (
@@ -38,13 +39,16 @@ const (
 	txnTokenHeader  = "Txn-Token" // https://datatracker.ietf.org/doc/html/draft-ietf-oauth-transaction-tokens-11#section-12.1
 )
 
+// Subject is a principal's ID at its issuer.
+type Subject string
+
 // Principal is the signed-in person or service that made a request.
 type Principal struct {
 	// Issuer is the identity provider that vouches for the principal. Neither it nor Subject is empty in a request's
 	// Principal.
 	Issuer string `json:"issuer"`
 	// Subject is the principal's ID at Issuer. Another issuer may give the same ID to someone else, so compare both.
-	Subject string `json:"subject"`
+	Subject Subject `json:"subject"`
 	// ClientID is the OAuth client the principal signed in through.
 	ClientID string `json:"clientId"`
 	// Scopes are the OAuth scopes the request was granted.
@@ -54,6 +58,12 @@ type Principal struct {
 	// Actor is the act claim of RFC 8693 §4.1 as a raw JSON object, which names the party acting for the principal. It
 	// is nil if there is none.
 	Actor json.RawMessage `json:"actor,omitempty"`
+}
+
+// Claim returns the string claim called name, or "" if there is none.
+func (p *Principal) Claim(name string) (value string) {
+	_ = json.Unmarshal(p.Claims[name], &value)
+	return value
 }
 
 // Caller is the app of the same session that made a request. A lifecycle hook's job calls as its app.
@@ -70,20 +80,26 @@ func (c Caller) Identifier() (string, error) {
 	return protocol.BindingIdentifier(c.App, c.Session)
 }
 
-// Binding is what a binding provider's bind tool returns for the calling app: Env, the environment variables to set for
-// that app, and Egress, the network destinations to let it reach.
-type Binding = protocol.Binding
-
-// EgressDestination is a network destination in a [Binding]: Host, an exact DNS name or public IP address, and Ports,
-// the TCP ports to allow on it, of which there must be at least one.
+// EgressDestination is a network destination that an app may reach: Host, an exact DNS name or public IP address, and
+// Ports, the TCP ports to allow on it, of which there must be at least one. An app declares its own in
+// [AppConfig.Egress], where {NAME} in Host stands for the setting NAME, which must not be a secret. A bind tool returns
+// those that it lets the calling app reach.
 type EgressDestination = protocol.EgressDestination
 
-// RequestContext says who made a request. Principal is nil for one that is not signed in, and Caller for one that no app
-// made. Caller is also nil when an app whose server.json says reach: person acts for the person, with [ActAs], on an app
-// that it does not require. Then [Principal.Actor] names it.
+// RequestContext says who made a request. Principal fails for one that is not signed in. Caller is nil for one no app
+// made. Caller is also nil when an app acts for a person, with [WithSubject], on an app that it does not require. Then
+// [Principal.Actor] names it.
 type RequestContext struct {
-	Principal *Principal `json:"principal"`
-	Caller    *Caller    `json:"caller"`
+	principal *Principal
+	Caller    *Caller `json:"caller"`
+}
+
+// Principal returns who is signed in, or a [FnError] asking the caller to sign in first.
+func (c RequestContext) Principal() (*Principal, error) {
+	if c.principal == nil {
+		return nil, &FnError{Message: "Sign in first."}
+	}
+	return c.principal, nil
 }
 
 type scopeKey struct{}
@@ -91,7 +107,6 @@ type scopeKey struct{}
 type requestScope struct {
 	token     string
 	identity  RequestContext
-	trace     http.Header
 	expiresAt time.Time
 	ended     atomic.Bool
 }
@@ -107,17 +122,17 @@ func Context(ctx context.Context) RequestContext {
 }
 
 // Owner returns a stable identifier for who made the request ctx belongs to: "user:<issuer>:<subject>" for a signed-in
-// principal, or [Caller.Identifier] when an app called without one. If neither is present, it returns a [ToolError]
+// principal, or [Caller.Identifier] when an app called without one. If neither is present, it returns a [FnError]
 // asking the caller to sign in first.
 func Owner(ctx context.Context) (string, error) {
 	who := Context(ctx)
-	if who.Principal != nil {
-		return "user:" + who.Principal.Issuer + ":" + who.Principal.Subject, nil
+	if who.principal != nil {
+		return "user:" + who.principal.Issuer + ":" + string(who.principal.Subject), nil
 	}
 	if who.Caller != nil {
 		return who.Caller.Identifier()
 	}
-	return "", &ToolError{Message: "Sign in first."}
+	return "", &FnError{Message: "Sign in first."}
 }
 
 var (
@@ -139,8 +154,8 @@ func admit(r *http.Request) (*requestScope, bool) {
 		Scope     string          `json:"scope"`
 		Actor     *jsontext.Value `json:"act"`
 		SubjectID *struct {
-			Issuer  string `json:"iss"`
-			Subject string `json:"sub"`
+			Issuer  string  `json:"iss"`
+			Subject Subject `json:"sub"`
 		} `json:"sub_id"`
 		Context struct {
 			Claims map[string]json.RawMessage `json:"claims"`
@@ -173,12 +188,12 @@ func admit(r *http.Request) (*requestScope, bool) {
 		if id.Issuer == "" || id.Subject == "" || actor != nil && actor.Kind() != jsontext.KindBeginObject {
 			return nil, false
 		}
-		scope.identity.Principal = &Principal{
+		scope.identity.principal = &Principal{
 			Issuer: id.Issuer, Subject: id.Subject, ClientID: claims.ClientID, Claims: claims.Context.Claims,
 			Scopes: strings.FieldsFunc(claims.Scope, func(char rune) bool { return char == ' ' }),
 		}
 		if actor != nil {
-			scope.identity.Principal.Actor = *actor
+			scope.identity.principal.Actor = *actor
 		}
 	}
 	return scope, true
@@ -197,7 +212,7 @@ type FrontendOption func(*frontendConfig)
 
 type frontendConfig struct {
 	files    fs.FS
-	fallback func(url.URL) Fallback
+	fallback func(url.URL) (status int, target string)
 }
 
 type directory string
@@ -231,34 +246,18 @@ func openWebRoot(files fs.FS) (fs.FS, func()) {
 	return files, func() {}
 }
 
-// Fallback is how a frontend answers a GET or HEAD request that matches no file on disk. The zero value answers 404.
-type Fallback struct {
-	target   string // A file or location. Empty answers 404.
-	redirect int    // The status to redirect with, or 0 to serve target as a file.
-}
-
-// ServeFile answers a missing request with path inside the frontend directory.
-func ServeFile(path string) Fallback { return Fallback{target: path} }
-
-// Redirect answers a missing request with a 302 redirect to location.
-func Redirect(location string) Fallback { return Fallback{location, http.StatusFound} }
-
-// PermanentRedirect answers a missing request with a 301 redirect to location.
-func PermanentRedirect(location string) Fallback {
-	return Fallback{location, http.StatusMovedPermanently}
-}
-
-func (f Fallback) open(root fs.FS, urlPath string) (pageFile, bool) {
-	if f.target == "" || f.redirect != 0 {
+func substitute(root fs.FS, urlPath string, status int, target string) (pageFile, bool) {
+	if target == "" || status != http.StatusOK {
 		return pageFile{}, false
 	}
-	file, found := page(root, f.target)
+	file, found := page(root, target)
 	file.index = file.index || strings.HasSuffix(urlPath, "/")
 	return file, found
 }
 
-// WithFallback resolves GET and HEAD requests that match no file in the frontend directory.
-func WithFallback(resolve func(url.URL) Fallback) FrontendOption {
+// WithFallback answers GET and HEAD requests that match no file. Status 200 serves the file target, a 3xx status
+// redirects to target, and any other answers 404.
+func WithFallback(resolve func(url.URL) (status int, target string)) FrontendOption {
 	return func(c *frontendConfig) { c.fallback = resolve }
 }
 
@@ -279,9 +278,8 @@ func WithFrontend(dir string, opts ...FrontendOption) Option {
 // Serve serves server at /mcp and /mcp/<app> on HOST and PORT, 127.0.0.1:3000 unless they are set, until ctx ends or
 // the process receives SIGTERM, after which subscriptions end and other requests in flight finish.
 //
-// Those requests have 50 seconds to finish. Then their ctx ends, and they have 3 more to clean up. After SIGTERM, Serve
-// returns nil if they finish in time and [context.DeadlineExceeded] if they do not. When ctx ends, it returns ctx.Err()
-// either way. It returns a failure to listen or serve as it is.
+// Those requests have 50 seconds to finish. Then their ctx ends, and they have 3 more to clean up. Serve returns nil if
+// they finish in time and [context.DeadlineExceeded] if they do not. It returns a failure to listen or serve as it is.
 func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 	var o options
 	for _, opt := range opts {
@@ -326,7 +324,7 @@ func Serve(ctx context.Context, server *mcp.Server, opts ...Option) error {
 		_ = app.Close() // ends the ctx of the calls that are left
 		time.Sleep(3 * time.Second)
 	}
-	return cmp.Or(ctx.Err(), err)
+	return err
 }
 
 func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr func() error) http.Handler {
@@ -350,9 +348,9 @@ func newHandler(server *mcp.Server, platform bool, site frontendConfig, checkErr
 					return
 				}
 			}
-			scope.trace = http.Header{"Traceparent": r.Header["Traceparent"], "Tracestate": r.Header["Tracestate"]}
+			ctx := propagation.TraceContext{}.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 			defer scope.ended.Store(true)
-			r = r.Clone(context.WithValue(r.Context(), scopeKey{}, scope))
+			r = r.Clone(context.WithValue(ctx, scopeKey{}, scope))
 			for name := range r.Header {
 				if strings.EqualFold(name, protocol.HeaderAuthorization) || strings.EqualFold(name, txnTokenHeader) || strings.HasPrefix(strings.ToLower(name), "x-holon-") {
 					delete(r.Header, name)
@@ -396,7 +394,7 @@ func markdownTwin(root fs.FS, file pageFile) (pageFile, bool) {
 //
 // [RFC 8288 §3]: https://www.rfc-editor.org/rfc/rfc8288.html#section-3
 // [RFC 9110 §12.5.5]: https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
-func frontend(w http.ResponseWriter, r *http.Request, root fs.FS, fallback func(url.URL) Fallback) {
+func frontend(w http.ResponseWriter, r *http.Request, root fs.FS, fallback func(url.URL) (int, string)) {
 	escaped := r.URL.EscapedPath()
 	file, found := page(root, r.URL.Path)
 	switch {
@@ -404,12 +402,12 @@ func frontend(w http.ResponseWriter, r *http.Request, root fs.FS, fallback func(
 	case strings.HasSuffix(escaped, ".md"):
 		file, found = twinned(root, r.URL, fallback)
 	case fallback != nil && !hiddenPath(r.URL.Path):
-		fb := fallback(*r.URL)
-		if fb.target != "" && fb.redirect != 0 {
-			http.Redirect(w, r, fb.target, fb.redirect)
+		status, target := fallback(*r.URL)
+		if target != "" && status/100 == 3 {
+			http.Redirect(w, r, target, status)
 			return
 		}
-		file, found = fb.open(root, r.URL.Path)
+		file, found = substitute(root, r.URL.Path, status, target)
 	}
 	if !found {
 		missing(w, r, root)
@@ -486,7 +484,7 @@ func hypertext(contentType string) bool {
 	return strings.TrimSpace(mediaType) == "text/html"
 }
 
-func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (pageFile, bool) {
+func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) (int, string)) (pageFile, bool) {
 	if hiddenPath(reqURL.Path) {
 		return pageFile{}, false
 	}
@@ -499,7 +497,8 @@ func twinned(root fs.FS, reqURL *url.URL, fallback func(url.URL) Fallback) (page
 	if !found && fallback != nil {
 		candidate := *reqURL
 		candidate.Path = base
-		source, found = fallback(candidate).open(root, base)
+		status, target := fallback(candidate)
+		source, found = substitute(root, base, status, target)
 	}
 	if !found {
 		return pageFile{}, false

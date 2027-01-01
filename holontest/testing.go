@@ -29,7 +29,7 @@
 //			t.Fatal(err)
 //		}
 //		_, err := holontest.Call(t.Context(), ada, priceOf, tea)
-//		if refusal, ok := errors.AsType[*holon.ToolError](err); !ok || refusal.Message != "tea is not on sale." {
+//		if refusal, ok := errors.AsType[*holon.CallError](err); !ok || refusal.Message != "tea is not on sale." {
 //			t.Errorf("price_of a removed item: %v", err)
 //		}
 //	}
@@ -63,7 +63,7 @@ const unsignedJWTHeader = "eyJhbGciOiJub25lIn0" // {"alg":"none"}
 type Option func(*Client)
 
 // As makes calls as subject, or anonymously when it is empty.
-func As(subject string) Option {
+func As(subject holon.Subject) Option {
 	return WithPrincipal(holon.Principal{Subject: subject})
 }
 
@@ -113,7 +113,7 @@ func (c *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r.URL = &url.URL{Scheme: "http", Host: "app.test", Path: "/mcp"}
 	if p := c.principal; p.Subject != "" {
 		claims := map[string]any{
-			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": p.Subject},
+			"sub_id":    map[string]string{"format": "iss_sub", "iss": cmp.Or(p.Issuer, "https://issuer.test"), "sub": string(p.Subject)},
 			"client_id": cmp.Or(p.ClientID, "holon-testing"),
 			"scope":     strings.Join(p.Scopes, " "),
 		}
@@ -156,7 +156,7 @@ func (c *Client) RawSession(ctx context.Context) (*mcp.ClientSession, error) {
 }
 
 // Call invokes a typed Holon function or awaits a typed Holon task, decoding its typed output. A tool error is returned
-// as a *holon.ToolError. If the function asks its caller first, Call returns an error and the function does not run;
+// as a *holon.CallError. If the function asks its caller first, Call returns an error and the function does not run;
 // use [CallConfirmed]. A task whose Result returns another type than its job takes [Start], and [Task] with that type.
 func Call[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Out], in In) (Out, error) {
 	_, out, err := run(ctx, c, tool, in, nil, nil, true)
@@ -185,7 +185,7 @@ func StartConfirmed[In, Out any](ctx context.Context, c *Client, tool holon.Call
 // Task returns the task handle for id as c sees it. Out is the type of its completed value.
 func Task[Out any](c *Client, id string) *holon.Task[Out] {
 	c.t.Helper()
-	return holon.TaskOf(c.peer(nil), "", id, decodeResult[Out])
+	return holon.Remote[Out]{Caller: c.peer(nil), Decode: decodeResult[Out]}.Task(id)
 }
 
 // Tasks returns MCP's own task calls as c makes them, with which a test answers what a task asks.
@@ -201,7 +201,6 @@ func (c *Client) peer(elicit func(context.Context, *mcp.ElicitRequest) (*mcp.Eli
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	c.t.Cleanup(func() { session.Close() })
 	return session
 }
 
@@ -221,7 +220,7 @@ func run[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Ou
 		}
 		return &mcp.ElicitResult{Action: "accept", Content: content}, nil
 	})
-	task, err = holon.StartTask(ctx, session, tool.Name(), in, decodeResult[Out])
+	task, err = holon.Remote[Out]{Caller: session, Name: tool.Name(), Decode: decodeResult[Out]}.Start(ctx, in)
 	if err == nil && wait {
 		out, err = task.Result(ctx)
 	}
@@ -232,12 +231,6 @@ func run[In, Out any](ctx context.Context, c *Client, tool holon.Callable[In, Ou
 }
 
 func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
-	if res.IsError {
-		return out, &holon.ToolError{Message: extractText(res), Data: res.StructuredContent}
-	}
-	for _, asked := range res.InputRequests {
-		return out, fmt.Errorf("the task waits for an answer: %+v", asked)
-	}
 	rt := reflect.TypeFor[Out]()
 	switch rt {
 	case reflect.TypeFor[struct{}]():
@@ -269,13 +262,4 @@ func decodeResult[Out any](res *mcp.CallToolResult) (out Out, err error) {
 		return out, err
 	}
 	return wrapped.Result, err
-}
-
-func extractText(res *mcp.CallToolResult) string {
-	for _, c := range res.Content {
-		if tc, ok := c.(*mcp.TextContent); ok {
-			return tc.Text
-		}
-	}
-	return ""
 }
