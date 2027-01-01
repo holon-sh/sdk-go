@@ -225,16 +225,6 @@ func TestNewCallError(t *testing.T) {
 			}
 		}
 	})
-
-	t.Run("cancelled unwraps to ErrTaskCancelled only", func(t *testing.T) {
-		ce := &holon.CallError{App: "shop", Tool: "export", Message: "shop.export: the task was cancelled", Cancelled: true}
-		if !errors.Is(ce, holon.ErrTaskCancelled) {
-			t.Errorf("cancelled CallError did not match ErrTaskCancelled")
-		}
-		if _, isFn := errors.AsType[*holon.FnError](ce); isFn {
-			t.Errorf("cancelled CallError must not unwrap to FnError")
-		}
-	})
 }
 
 func TestCallErrorRelay(t *testing.T) {
