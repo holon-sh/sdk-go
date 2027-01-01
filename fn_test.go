@@ -86,6 +86,7 @@ func TestInvalidFunctions(t *testing.T) {
 	)
 	noopPoll := func(context.Context, sample, string) ([]row, error) { return nil, nil }
 	noopNow := func(context.Context, sample) (string, error) { return "", nil }
+	echo := func(context.Context, sample) (sample, error) { return sample{}, nil }
 	for _, tc := range []struct {
 		declare func(*holon.App)
 		want    string
@@ -161,18 +162,10 @@ func TestInvalidFunctions(t *testing.T) {
 		}, "duplicate"},
 		{func(app *holon.App) { app.Fn.Read[sample, sample]("f", "T.", nil) }, "nil function"},
 		{func(app *holon.App) { app.Fn.Write("f", "T.", holon.Void[sample](nil)) }, "nil function"},
-		{func(app *holon.App) {
-			app.Fn.Write("f", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil }).Confirm(nil)
-		}, "Confirm was given a nil function"},
-		{func(app *holon.App) {
-			app.Fn.Read("then", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil })
-		}, "reserved"},
-		{func(app *holon.App) {
-			app.Fn.Read("get sample", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil })
-		}, "invalid function name"},
-		{func(app *holon.App) {
-			app.Fn.Read("f", "T.", func(context.Context, sample) (sample, error) { return sample{}, nil }).PageVisibility("user")
-		}, "invalid page visibility"},
+		{func(app *holon.App) { app.Fn.Write("f", "T.", echo).Confirm(nil) }, "Confirm was given a nil function"},
+		{func(app *holon.App) { app.Fn.Read("then", "T.", echo) }, "reserved"},
+		{func(app *holon.App) { app.Fn.Read("get sample", "T.", echo) }, "invalid function name"},
+		{func(app *holon.App) { app.Fn.Read("f", "T.", echo).PageVisibility("user") }, "invalid page visibility"},
 		{func(app *holon.App) {
 			app.Task(app.Fn.Read("f", "T.", start), app.Fn.Read("get", "T.", func(context.Context, sample) (*job, error) { return nil, nil }))
 		}, "get takes a struct whose one field is a TaskID"},
