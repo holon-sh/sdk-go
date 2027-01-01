@@ -58,9 +58,9 @@
 //
 // # Calling other apps
 //
-// [Connect] opens a session with an MCP server that the app's server.json requires. "holon types generate" writes a
-// typed client for it into the package holon/<name> of the app's module, with these methods for a function orders, a
-// task export_orders and an event order_placed:
+// [Connect] opens a session with an MCP server that the app declares in [AppConfig.Requires]. "holon types generate"
+// writes a typed client for it into the package holon/<name> of the app's module, with these methods for a function
+// orders, a task export_orders and an event order_placed:
 //
 //	session, err := holon.Connect(ctx, "shop")
 //	if err != nil {

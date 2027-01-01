@@ -276,10 +276,10 @@ func TestEvents(t *testing.T) {
 			t.Errorf("%v: %s, want %s", tc.params, got, tc.want)
 		}
 	}
-	logs := recordLogs(t)
+	drain := recordLogs(t)
 	cancelPoll.Store(true)
 	if aborted := ask("events/poll", "placed", object{"name": "placed", "cursor": "start"}); aborted.Error == nil ||
-		aborted.Error.Code != -32603 || aborted.Error.Message != "placed was cancelled." || len(logs.drain()) != 0 {
+		aborted.Error.Code != -32603 || aborted.Error.Message != "placed was cancelled." || len(drain()) != 0 {
 		t.Errorf("aborted poll = %+v", aborted)
 	}
 }

@@ -148,12 +148,7 @@ func classify(ctx context.Context, tool string, err error) *outcome {
 		if traceID := trace.SpanContextFromContext(ctx).TraceID(); traceID.IsValid() {
 			attrs = append(attrs, slog.String("trace_id", traceID.String()))
 		}
-		for _, a := range extra {
-			if a.Key != "" {
-				attrs = append(attrs, a)
-			}
-		}
-		slog.LogAttrs(ctx, slog.LevelWarn, tool+" refused", attrs...)
+		slog.LogAttrs(ctx, slog.LevelWarn, tool+" refused", append(attrs, extra...)...)
 		return &outcome{kind: outcomeRefusal, message: message, data: data}
 	}
 
@@ -170,7 +165,7 @@ func classify(ctx context.Context, tool string, err error) *outcome {
 
 	if ce, _ := errors.AsType[*CallError](err); ce != nil {
 		data, _ := marshalObjectData(ce.Data)
-		var appAttr, toolAttr slog.Attr
+		var appAttr, toolAttr slog.Attr // a slog.Handler ignores the zero Attr
 		if ce.App != "" {
 			appAttr = slog.String("peer_app", ce.App)
 		}
@@ -268,9 +263,6 @@ type problemEnvelope struct {
 // is a JSON object (and returns nil data otherwise); for all other Holon problems it returns the problem object itself.
 // It returns an empty problemType for any other input.
 func parseProblem(raw json.RawMessage) (problemType string, data json.RawMessage) {
-	if jsontext.Value(raw).Kind() != jsontext.KindBeginObject {
-		return "", nil
-	}
 	var env problemEnvelope
 	if jsonv2.Unmarshal(raw, &env) != nil || !strings.HasPrefix(env.Type, problemTypePrefix) {
 		return "", nil

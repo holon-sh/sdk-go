@@ -80,8 +80,10 @@ func (c Caller) Identifier() (string, error) {
 	return protocol.BindingIdentifier(c.App, c.Session)
 }
 
-// EgressDestination is a network destination that a bind tool lets the calling app reach: Host, an exact DNS name or
-// public IP address, and Ports, the TCP ports to allow on it, of which there must be at least one.
+// EgressDestination is a network destination that an app may reach: Host, an exact DNS name or public IP address, and
+// Ports, the TCP ports to allow on it, of which there must be at least one. An app declares its own in
+// [AppConfig.Egress], where {NAME} in Host stands for the setting NAME, which must not be a secret. A bind tool returns
+// those that it lets the calling app reach.
 type EgressDestination = protocol.EgressDestination
 
 // RequestContext says who made a request. Principal fails for one that is not signed in. Caller is nil for one no app

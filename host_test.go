@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -418,33 +417,33 @@ func TestRequestContext(t *testing.T) {
 	t.Run("errors log under trace ID", func(t *testing.T) {
 		var toolErr error
 		hosted.Fn.Read("fail", "Fail.", func(context.Context, struct{}) (string, error) { return "", toolErr })
-		logs := recordLogs(t)
+		drain := recordLogs(t)
 
 		const trace = "0af7651916cd43dd8448eb211c80319c"
 		traced := http.Header{"Traceparent": {"00-" + trace + "-b7ad6b7169203331-01"}}
 		toolErr = errors.New("no such table")
 		for _, good := range []string{traced.Get("Traceparent"), "01-" + trace + "-b7ad6b7169203331-01-extra"} {
 			_, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {good}}, "fail")
-			got := logs.drain()
+			got := drain()
 			rpcErr, ok := errors.AsType[*jsonrpc.Error](err)
 			wantMsg := "fail failed. The app's logs have the cause, under " + trace + "."
-			wantAttrs := map[string]string{"reference": trace, "cause": "no such table"}
+			want := map[string]string{"level": "ERROR", "msg": "fail failed", "reference": trace, "cause": "no such table"}
 			if !ok || rpcErr.Code != jsonrpc.CodeInternalError || rpcErr.Message != wantMsg ||
-				len(got) != 1 || got[0].level != slog.LevelError || got[0].msg != "fail failed" || !maps.Equal(got[0].attrs, wantAttrs) {
+				len(got) != 1 || !maps.Equal(got[0], want) {
 				t.Errorf("trace %q: err=%v logs=%+v", good, err, got)
 			}
 		}
 		for _, bad := range []string{"", "00-invalid", "ff-" + trace + "-b7ad6b7169203331-01", "00-" + trace + "-b7ad6b7169203331-01-extra"} {
 			_, err := tryTool(t.Context(), platformOrigin+"/mcp", http.Header{"Traceparent": {bad}}, "fail")
-			got := logs.drain()
+			got := drain()
 			rpcErr, ok := errors.AsType[*jsonrpc.Error](err)
-			if !ok || rpcErr.Code != jsonrpc.CodeInternalError || len(got) != 1 || got[0].level != slog.LevelError || got[0].msg != "fail failed" {
+			if !ok || rpcErr.Code != jsonrpc.CodeInternalError || len(got) != 1 || got[0]["level"] != "ERROR" || got[0]["msg"] != "fail failed" {
 				t.Errorf("bad trace %q: err=%v logs=%+v", bad, err, got)
 				continue
 			}
-			ref := got[0].attrs["reference"]
+			ref := got[0]["reference"]
 			wantMsg := "fail failed. The app's logs have the cause, under " + ref + "."
-			if _, parseErr := uuid.Parse(ref); parseErr != nil || rpcErr.Message != wantMsg || got[0].attrs["cause"] != "no such table" {
+			if _, parseErr := uuid.Parse(ref); parseErr != nil || rpcErr.Message != wantMsg || got[0]["cause"] != "no such table" {
 				t.Errorf("bad trace %q: err=%v logs=%+v", bad, err, got)
 			}
 		}
@@ -453,14 +452,14 @@ func TestRequestContext(t *testing.T) {
 			hdr  http.Header
 			want map[string]string
 		}{
-			{&holon.FnError{Message: "Sign in first."}, traced, map[string]string{"message": "Sign in first.", "trace_id": trace}},
-			{&holon.FnError{Message: "Sign in first."}, nil, map[string]string{"message": "Sign in first."}},
-			{&holon.FnError{Message: "Unavailable.", Cause: errors.New("db down")}, traced, map[string]string{"message": "Unavailable.", "trace_id": trace, "cause": "db down"}},
+			{&holon.FnError{Message: "Sign in first."}, traced, map[string]string{"level": "WARN", "msg": "fail refused", "message": "Sign in first.", "trace_id": trace}},
+			{&holon.FnError{Message: "Sign in first."}, nil, map[string]string{"level": "WARN", "msg": "fail refused", "message": "Sign in first."}},
+			{&holon.FnError{Message: "Unavailable.", Cause: errors.New("db down")}, traced, map[string]string{"level": "WARN", "msg": "fail refused", "message": "Unavailable.", "trace_id": trace, "cause": "db down"}},
 		} {
 			toolErr = tc.err
 			res, err := tryTool(t.Context(), platformOrigin+"/mcp", tc.hdr, "fail")
-			got := logs.drain()
-			if err != nil || !res.IsError || len(got) != 1 || got[0].level != slog.LevelWarn || got[0].msg != "fail refused" || !maps.Equal(got[0].attrs, tc.want) {
+			got := drain()
+			if err != nil || !res.IsError || len(got) != 1 || !maps.Equal(got[0], tc.want) {
 				t.Errorf("refusal %v: res=%+v err=%v logs=%+v", tc.err, res, err, got)
 			}
 		}

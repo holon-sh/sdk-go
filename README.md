@@ -57,6 +57,14 @@ func main() {
 
 That is a whole app. Holon describes each function to its callers from its name, description and Go types, and checks what they send against those types.
 
+What the app needs from Holon goes in its `AppConfig` too, such as its settings, the hosts it connects to and the apps it calls:
+
+```go
+Settings: []holon.Setting{{Name: "STRIPE_KEY", Description: "Key of the Stripe account", IsRequired: true, IsSecret: true}},
+Egress:   []holon.EgressDestination{{Host: "api.stripe.com", Ports: []int32{443}}},
+Requires: map[string]holon.Requirement{"warehouse": {}},
+```
+
 ## Get started
 
 ```sh

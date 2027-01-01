@@ -68,7 +68,7 @@ type single struct {
 
 func (s single) GetSession() mcp.Session { return s.session }
 
-// Connect opens an MCP session with a dependency, the MCP server that the app's server.json requires as name. The
+// Connect opens an MCP session with a dependency, the MCP server that [AppConfig.Requires] has under name. The
 // endpoint comes from the environment variable <NAME>_MCP_URL, where NAME is name in upper case with "-" replaced by
 // "_", and its bearer token, if any, from <NAME>_MCP_TOKEN. If the endpoint is unset, name can be any other app of the
 // session, and each call asks Holon where it is. If Holon knows no such app, or starts this app only to read its functions,
@@ -257,8 +257,8 @@ func WithSubject(ctx context.Context, subject Subject, opts ...SubjectOption) co
 	return context.WithValue(ctx, actingKey{}, a)
 }
 
-// WithActor names app, when it is not this app, as the one acting for the subject, the actor of [RFC 8693 §2.1]. Its
-// server.json lets this app act for it with mayAct.
+// WithActor names app, when it is not this app, as the one acting for the subject, the actor of [RFC 8693 §2.1]. That
+// app lets this one act for it with [Requirement.MayAct].
 // An empty app omits the actor header. A call with an actor and an empty subject fails.
 //
 // [RFC 8693 §2.1]: https://www.rfc-editor.org/rfc/rfc8693.html#section-2.1

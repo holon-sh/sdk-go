@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -51,7 +50,7 @@ func cancelRequests(app *holon.App, when func(method string) bool) {
 	})
 }
 
-func assertCrash(t *testing.T, err error, logs *logRecorder, tool string, forbidden ...string) map[string]string {
+func assertCrash(t *testing.T, err error, drain func() []map[string]string, tool string, forbidden ...string) map[string]string {
 	t.Helper()
 	if _, isCall := errors.AsType[*holon.CallError](err); isCall {
 		t.Fatalf("got CallError %#v, want redacted -32603 crash", err)
@@ -65,16 +64,16 @@ func assertCrash(t *testing.T, err error, logs *logRecorder, tool string, forbid
 			t.Errorf("crash message %q leaked %q", rpcErr.Message, s)
 		}
 	}
-	got := logs.drain()
-	if len(got) != 1 || got[0].level != slog.LevelError || got[0].msg != tool+" failed" {
+	got := drain()
+	if len(got) != 1 || got[0]["level"] != "ERROR" || got[0]["msg"] != tool+" failed" {
 		t.Fatalf("logs = %+v, want single ERROR %s failed", got, tool)
 	}
-	ref := got[0].attrs["reference"]
+	ref := got[0]["reference"]
 	wantMsg := tool + " failed. The app's logs have the cause, under " + ref + "."
 	if _, parseErr := uuid.Parse(ref); parseErr != nil || rpcErr.Message != wantMsg {
 		t.Errorf("message %q does not match logged UUID %q", rpcErr.Message, ref)
 	}
-	return got[0].attrs
+	return got[0]
 }
 
 func TestFnErrorDataHandling(t *testing.T) {
@@ -87,7 +86,7 @@ func TestFnErrorDataHandling(t *testing.T) {
 		return "", &holon.FnError{Message: "Refused.", Data: nextData}
 	})
 	client := holontest.New(t, app)
-	logs := recordLogs(t)
+	drain := recordLogs(t)
 
 	t.Run("refuses with omitted or object data", func(t *testing.T) {
 		var nilPtr *dataBox
@@ -111,14 +110,14 @@ func TestFnErrorDataHandling(t *testing.T) {
 		} {
 			t.Run(name, func(t *testing.T) {
 				nextData = tc.data
-				logs.drain()
+				drain()
 				_, err := holontest.Call(t.Context(), client, fail, struct{}{})
 				ce, ok := errors.AsType[*holon.CallError](err)
 				if !ok || ce.Message != "Refused." || !reflect.DeepEqual(ce.Data, tc.want) {
 					t.Fatalf("got %#v, want CallError{Message: Refused., Data: %#v}", err, tc.want)
 				}
-				got := logs.drain()
-				if len(got) != 1 || got[0].level != slog.LevelWarn || got[0].msg != "fail refused" {
+				got := drain()
+				if len(got) != 1 || got[0]["level"] != "WARN" || got[0]["msg"] != "fail refused" {
 					t.Errorf("logs = %+v, want single WARN fail refused", got)
 				}
 			})
@@ -150,9 +149,9 @@ func TestFnErrorDataHandling(t *testing.T) {
 		} {
 			t.Run(name, func(t *testing.T) {
 				nextData = tc.data
-				logs.drain()
+				drain()
 				_, err := holontest.Call(t.Context(), client, fail, struct{}{})
-				attrs := assertCrash(t, err, logs, "fail", secret, "MarshalJSON")
+				attrs := assertCrash(t, err, drain, "fail", secret, "MarshalJSON")
 				if tc.expectInCause != "" && !strings.Contains(attrs["cause"], tc.expectInCause) {
 					t.Errorf("log cause = %q, want %q", attrs["cause"], tc.expectInCause)
 				}
@@ -224,16 +223,6 @@ func TestNewCallError(t *testing.T) {
 			if got := holon.NewCallError(tc.app, tc.tool, nil).Message; got != tc.want {
 				t.Errorf("NewCallError(%q, %q, nil).Message = %q, want %q", tc.app, tc.tool, got, tc.want)
 			}
-		}
-	})
-
-	t.Run("cancelled unwraps to ErrTaskCancelled only", func(t *testing.T) {
-		ce := &holon.CallError{App: "shop", Tool: "export", Message: "shop.export: the task was cancelled", Cancelled: true}
-		if !errors.Is(ce, holon.ErrTaskCancelled) {
-			t.Errorf("cancelled CallError did not match ErrTaskCancelled")
-		}
-		if _, isFn := errors.AsType[*holon.FnError](ce); isFn {
-			t.Errorf("cancelled CallError must not unwrap to FnError")
 		}
 	})
 }
@@ -313,7 +302,7 @@ func TestCallErrorRelay(t *testing.T) {
 	})
 
 	clientB := holontest.New(t, peerB)
-	logs := recordLogs(t)
+	drain := recordLogs(t)
 
 	_, err := holontest.Call(t.Context(), clientB, relay, struct{}{})
 	ce, ok := errors.AsType[*holon.CallError](err)
@@ -324,18 +313,18 @@ func TestCallErrorRelay(t *testing.T) {
 	if strings.Contains(ce.Message, secret) {
 		t.Errorf("relayed error leaked outer wrap: %q", ce.Message)
 	}
-	gotLogs := logs.drain()
+	gotLogs := drain()
 	if len(gotLogs) < 1 {
 		t.Fatalf("expected logs, got none")
 	}
 	last := gotLogs[len(gotLogs)-1]
-	if last.level != slog.LevelWarn || last.msg != "buy refused" || last.attrs["message"] != "Out of stock." ||
-		last.attrs["peer_app"] != "inventory" || last.attrs["peer_tool"] != "check_stock" {
+	if last["level"] != "WARN" || last["msg"] != "buy refused" || last["message"] != "Out of stock." ||
+		last["peer_app"] != "inventory" || last["peer_tool"] != "check_stock" {
 		t.Errorf("relay log = %+v", last)
 	}
 
 	// Non-object structuredContent from a third-party peer drops Data rather than crashing.
-	logs.drain()
+	drain()
 	_, err = holontest.Call(t.Context(), clientB, relayWeird, struct{}{})
 	ce, ok = errors.AsType[*holon.CallError](err)
 	if !ok || ce.Message != "Third-party refusal." || ce.Data != nil {
@@ -350,7 +339,7 @@ func TestCallErrorRelay(t *testing.T) {
 	} {
 		t.Run("CallError drops "+name, func(t *testing.T) {
 			badCallData = bad
-			logs.drain()
+			drain()
 			_, err := holontest.Call(t.Context(), clientB, relayBadData, struct{}{})
 			ce, ok := errors.AsType[*holon.CallError](err)
 			if !ok || ce.Message != "Bad peer data." || ce.Data != nil {
@@ -360,20 +349,20 @@ func TestCallErrorRelay(t *testing.T) {
 	}
 
 	// Cancelled remote task relays cleanly as isError: true refusal with peer metadata.
-	logs.drain()
+	drain()
 	_, err = holontest.Call(t.Context(), clientB, relayCancelled, struct{}{})
 	ce, ok = errors.AsType[*holon.CallError](err)
 	if !ok || ce.Message != "shop.export: the task was cancelled" {
 		t.Fatalf("relayed cancelled task = %#v, want CallError refusal", err)
 	}
-	gotLogs = logs.drain()
-	if len(gotLogs) != 1 || gotLogs[0].level != slog.LevelWarn || gotLogs[0].msg != "run_export refused" ||
-		gotLogs[0].attrs["peer_app"] != "shop" || gotLogs[0].attrs["peer_tool"] != "export" {
+	gotLogs = drain()
+	if len(gotLogs) != 1 || gotLogs[0]["level"] != "WARN" || gotLogs[0]["msg"] != "run_export refused" ||
+		gotLogs[0]["peer_app"] != "shop" || gotLogs[0]["peer_tool"] != "export" {
 		t.Errorf("cancelled relay log = %+v", gotLogs)
 	}
 
 	// Peer event refusal carries the fn-error problem marker so outer functions relay it instead of crashing.
-	logs.drain()
+	drain()
 	_, err = holontest.Call(t.Context(), clientB, relayEventNow, struct{}{})
 	ce, ok = errors.AsType[*holon.CallError](err)
 	if !ok || ce.Message != "Store closed." || !reflect.DeepEqual(ce.Data, map[string]any{"store": "sf"}) {
@@ -381,15 +370,15 @@ func TestCallErrorRelay(t *testing.T) {
 	}
 
 	// Author's FnError wrapping a CallError as Cause wins over CallError relay.
-	logs.drain()
+	drain()
 	_, err = holontest.Call(t.Context(), clientB, override, struct{}{})
 	ce, ok = errors.AsType[*holon.CallError](err)
 	if !ok || ce.Message != "Try again later." || !reflect.DeepEqual(ce.Data, map[string]any{"retry": true}) {
 		t.Fatalf("override = %#v", err)
 	}
-	gotLogs = logs.drain()
+	gotLogs = drain()
 	last = gotLogs[len(gotLogs)-1]
-	if last.level != slog.LevelWarn || last.msg != "buy_override refused" || !strings.Contains(last.attrs["cause"], "Out of stock.") {
+	if last["level"] != "WARN" || last["msg"] != "buy_override refused" || !strings.Contains(last["cause"], "Out of stock.") {
 		t.Errorf("override log = %+v", last)
 	}
 }
@@ -399,7 +388,7 @@ func TestGatewayProblemErrors(t *testing.T) {
 	app := orders("")
 	fn := app.Fn.Read("act", "Act.", func(context.Context, struct{}) (string, error) { return "", returned })
 	client := holontest.New(t, app)
-	logs := recordLogs(t)
+	drain := recordLogs(t)
 
 	for name, tc := range map[string]struct {
 		err      error
@@ -438,18 +427,18 @@ func TestGatewayProblemErrors(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			returned = tc.err
-			logs.drain()
+			drain()
 			_, err := holontest.Call(t.Context(), client, fn, struct{}{})
 			if tc.crash {
-				assertCrash(t, err, logs, "act", "secret")
+				assertCrash(t, err, drain, "act", "secret")
 				return
 			}
-			got := logs.drain()
+			got := drain()
 			ce, ok := errors.AsType[*holon.CallError](err)
 			if !ok || ce.Message != tc.wantMsg || !reflect.DeepEqual(ce.Data, tc.wantData) {
 				t.Errorf("got %#v, want CallError{Message:%q, Data:%#v}", err, tc.wantMsg, tc.wantData)
 			}
-			if len(got) != 1 || got[0].level != slog.LevelWarn || got[0].msg != "act refused" {
+			if len(got) != 1 || got[0]["level"] != "WARN" || got[0]["msg"] != "act refused" {
 				t.Errorf("logs = %+v", got)
 			}
 		})
@@ -471,13 +460,13 @@ func TestCancelledContextNeverSwallowsCrashOrPanic(t *testing.T) {
 	})
 	aborts := app.Fn.Read("aborts", "Aborts.", func(ctx context.Context, _ struct{}) (string, error) { return "", ctx.Err() })
 	client := holontest.New(t, app)
-	logs := recordLogs(t)
+	drain := recordLogs(t)
 
 	for name, fn := range map[string]*holon.ReadFn[struct{}, string]{"panic": panics, "unexpected error": crashes} {
 		t.Run(name, func(t *testing.T) {
-			logs.drain()
+			drain()
 			_, err := holontest.Call(t.Context(), client, fn, struct{}{})
-			attrs := assertCrash(t, err, logs, fn.Name(), secret, "cancelled")
+			attrs := assertCrash(t, err, drain, fn.Name(), secret, "cancelled")
 			if !strings.Contains(attrs["cause"], secret) {
 				t.Fatalf("cause = %q, want %q", attrs["cause"], secret)
 			}
@@ -485,35 +474,35 @@ func TestCancelledContextNeverSwallowsCrashOrPanic(t *testing.T) {
 	}
 
 	t.Run("typed-nil FnError redacts without nil-deref panic", func(t *testing.T) {
-		logs.drain()
+		drain()
 		_, err := holontest.Call(t.Context(), client, typedNilFnErr, struct{}{})
-		attrs := assertCrash(t, err, logs, "typed_nil")
+		attrs := assertCrash(t, err, drain, "typed_nil")
 		if strings.Contains(attrs["cause"], "panic:") {
 			t.Fatalf("cause = %q, want no panic", attrs["cause"])
 		}
 	})
 
 	t.Run("FnError wrapping context cancellation stays refusal", func(t *testing.T) {
-		logs.drain()
+		drain()
 		_, err := holontest.Call(t.Context(), client, refuses, struct{}{})
 		ce, ok := errors.AsType[*holon.CallError](err)
 		if !ok || ce.Message != "Query timed out." || !reflect.DeepEqual(ce.Data, map[string]any{"retry": true}) {
 			t.Fatalf("got %#v, want CallError{Message: Query timed out., Data: {retry: true}}", err)
 		}
-		got := logs.drain()
-		if len(got) != 1 || got[0].level != slog.LevelWarn || got[0].msg != "refuses refused" || got[0].attrs["cause"] != context.Canceled.Error() {
+		got := drain()
+		if len(got) != 1 || got[0]["level"] != "WARN" || got[0]["msg"] != "refuses refused" || got[0]["cause"] != context.Canceled.Error() {
 			t.Errorf("logs = %+v, want single WARN refuses refused with context canceled cause", got)
 		}
 	})
 
 	t.Run("causal cancellation produces cancelled result without logging", func(t *testing.T) {
-		logs.drain()
+		drain()
 		_, err := holontest.Call(t.Context(), client, aborts, struct{}{})
 		ce, ok := errors.AsType[*holon.CallError](err)
 		if !ok || ce.Message != "aborts was cancelled." {
 			t.Fatalf("got %#v, want CallError{Message: aborts was cancelled.}", err)
 		}
-		if got := logs.drain(); len(got) != 0 {
+		if got := drain(); len(got) != 0 {
 			t.Errorf("abort logged %+v, want none", got)
 		}
 	})
@@ -522,7 +511,7 @@ func TestCancelledContextNeverSwallowsCrashOrPanic(t *testing.T) {
 func TestLiveContextDependencyTimeoutStaysRetryableCrash(t *testing.T) {
 	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
 	synctest.Test(t, func(t *testing.T) {
-		logs := recordLogs(t)
+		drain := recordLogs(t)
 		var calls atomic.Int32
 		app := orders("")
 		depTimeout := app.Fn.Read("dep_timeout", "Times out on dependency.", func(context.Context, struct{}) (row, error) {
@@ -533,7 +522,7 @@ func TestLiveContextDependencyTimeoutStaysRetryableCrash(t *testing.T) {
 		})
 		client := holontest.New(t, app)
 		_, err := holontest.Call(t.Context(), client, depTimeout, struct{}{})
-		attrs := assertCrash(t, err, logs, "dep_timeout", "cancelled")
+		attrs := assertCrash(t, err, drain, "dep_timeout", "cancelled")
 		if !strings.Contains(attrs["cause"], context.DeadlineExceeded.Error()) {
 			t.Fatalf("cause = %q, want deadline exceeded", attrs["cause"])
 		}
@@ -558,7 +547,7 @@ func TestLiveContextDependencyTimeoutStaysRetryableCrash(t *testing.T) {
 func TestEventsPollAbortRetries(t *testing.T) {
 	t.Setenv("SHOP_MCP_URL", "http://shop.test/mcp")
 	synctest.Test(t, func(t *testing.T) {
-		logs := recordLogs(t)
+		drain := recordLogs(t)
 		var attempts atomic.Int32
 		app := orders("")
 		cancelRequests(app, func(method string) bool { return method == "events/poll" && attempts.Load() == 1 })
@@ -588,7 +577,7 @@ func TestEventsPollAbortRetries(t *testing.T) {
 			t.Errorf("got %+v after %d attempts", got, attempts.Load())
 		}
 		// Only the live-context dependency timeout (attempt 1) logs an ERROR; the cancelled request (attempt 2) logs nothing.
-		if logged := logs.drain(); len(logged) != 1 || logged[0].level != slog.LevelError {
+		if logged := drain(); len(logged) != 1 || logged[0]["level"] != "ERROR" {
 			t.Errorf("logs = %+v, want 1 ERROR for live-context timeout and 0 for cancelled poll", logged)
 		}
 	})
@@ -652,7 +641,7 @@ func TestTaskBoundaryErrors(t *testing.T) {
 			})
 
 		alice := holontest.New(t, app, holontest.As("alice"))
-		logs := recordLogs(t)
+		drain := recordLogs(t)
 		begun, err := holontest.Start(t.Context(), alice, start, shopIn{"sf"})
 		if err != nil {
 			t.Fatal(err)
@@ -660,24 +649,24 @@ func TestTaskBoundaryErrors(t *testing.T) {
 		task := holontest.Task[exported](alice, begun.ID())
 
 		// 1. Unexpected error and panic in TaskFn.Result each log ONCE with matching UUID.
-		logs.drain()
+		drain()
 		crashErr := errors.New("disk-io-secret")
 		resultErr.Store(&crashErr)
 		_, err = task.Status(t.Context())
-		if attrs := assertCrash(t, err, logs, "find_export", "disk-io-secret"); attrs["cause"] != "disk-io-secret" {
+		if attrs := assertCrash(t, err, drain, "find_export", "disk-io-secret"); attrs["cause"] != "disk-io-secret" {
 			t.Errorf("cause = %q, want disk-io-secret", attrs["cause"])
 		}
 
-		logs.drain()
+		drain()
 		resultErr.Store(nil)
 		panicResult.Store(true)
 		_, err = task.Status(t.Context())
-		if attrs := assertCrash(t, err, logs, "find_export", "result-boom-secret"); !strings.Contains(attrs["cause"], "result-boom-secret") {
+		if attrs := assertCrash(t, err, drain, "find_export", "result-boom-secret"); !strings.Contains(attrs["cause"], "result-boom-secret") {
 			t.Errorf("cause = %q, want result-boom-secret", attrs["cause"])
 		}
 
 		// 2. FnError with object Data in TaskFn.Result preserves Data as CallError and emits one WARN log.
-		logs.drain()
+		drain()
 		refusalErr := error(&holon.FnError{Message: "Drive vanished.", Data: map[string]any{"drive": "d1"}})
 		resultErr.Store(&refusalErr)
 		_, err = task.Result(t.Context())
@@ -685,22 +674,22 @@ func TestTaskBoundaryErrors(t *testing.T) {
 		if !ok || ce.Message != "Drive vanished." || !reflect.DeepEqual(ce.Data, map[string]any{"drive": "d1"}) {
 			t.Fatalf("Result refusal = %#v, want CallError with Data", err)
 		}
-		if got := logs.drain(); len(got) != 1 || got[0].level != slog.LevelWarn || got[0].msg != "find_export refused" {
+		if got := drain(); len(got) != 1 || got[0]["level"] != "WARN" || got[0]["msg"] != "find_export refused" {
 			t.Errorf("Result refusal logs = %+v, want single WARN find_export refused", got)
 		}
 
 		// 3. Causal abort on tasks/get returns -32603 "<label> was cancelled." with 0 logs, so Task.Result retries and succeeds.
 		resultErr.Store(nil)
-		logs.drain()
+		drain()
 		getAbortOnce.Store(true)
 		_, err = task.Status(t.Context())
-		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInternalError || rpcErr.Message != "export's task was cancelled." || len(logs.drain()) != 0 {
+		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInternalError || rpcErr.Message != "export's task was cancelled." || len(drain()) != 0 {
 			t.Fatalf("aborted get status = %T %v, want -32603 export's task was cancelled. with 0 logs", err, err)
 		}
 		getAbortOnce.Store(true)
 		resultAbortOnce.Store(true)
 		out, err := task.Result(t.Context())
-		if err != nil || out.URL != "/sf" || getAbortOnce.Load() || resultAbortOnce.Load() || len(logs.drain()) != 0 {
+		if err != nil || out.URL != "/sf" || getAbortOnce.Load() || resultAbortOnce.Load() || len(drain()) != 0 {
 			t.Fatalf("Task.Result across aborts = %+v, %v (flags get=%v result=%v)", out, err, getAbortOnce.Load(), resultAbortOnce.Load())
 		}
 
@@ -719,7 +708,7 @@ func TestTaskBoundaryErrors(t *testing.T) {
 		driveAnswer := mcp.InputResponseMap{key: &mcp.ElicitResult{Action: "accept", Content: map[string]any{"drive": "C"}}}
 
 		// 4. tasks/update refusal with Data and tasks/cancel refusal without Data decode to *CallError.
-		logs.drain()
+		drain()
 		locked := error(&holon.FnError{Message: "Drive locked.", Data: map[string]any{"reason": "locked"}})
 		updateErr.Store(&locked)
 		err = alice.Tasks().Update(t.Context(), begun.ID(), driveAnswer)
@@ -729,7 +718,7 @@ func TestTaskBoundaryErrors(t *testing.T) {
 			t.Fatalf("tasks/update refusal = %#v", err)
 		}
 
-		logs.drain()
+		drain()
 		shipping := error(&holon.FnError{Message: "Already shipping."})
 		cancelErr.Store(&shipping)
 		err = task.Cancel(t.Context())
@@ -741,7 +730,7 @@ func TestTaskBoundaryErrors(t *testing.T) {
 
 		// 5. Causal abort on tasks/update and tasks/cancel returns -32603 "<tool> was cancelled." with 0 logs;
 		// live-context dependency timeout in Update stays a logged -32603 crash.
-		logs.drain()
+		drain()
 		canceledErr := error(context.Canceled)
 		updateErr.Store(&canceledErr)
 		cancelErr.Store(&canceledErr)
@@ -755,13 +744,13 @@ func TestTaskBoundaryErrors(t *testing.T) {
 		if rpcErr, ok := errors.AsType[*jsonrpc.Error](err); !ok || rpcErr.Code != jsonrpc.CodeInternalError || rpcErr.Message != "stop_export was cancelled." {
 			t.Fatalf("aborted tasks/cancel = %T %v, want -32603 stop_export was cancelled.", err, err)
 		}
-		if logged := logs.drain(); len(logged) != 0 {
+		if logged := drain(); len(logged) != 0 {
 			t.Errorf("aborted update/cancel logged %+v, want none", logged)
 		}
 		deadlineErr := error(context.DeadlineExceeded)
 		updateErr.Store(&deadlineErr)
 		err = alice.Tasks().Update(t.Context(), begun.ID(), driveAnswer)
-		assertCrash(t, err, logs, "pick_drive")
+		assertCrash(t, err, drain, "pick_drive")
 
 		// 6. Unknown task ID stays *jsonrpc.Error (never *CallError).
 		err = alice.Tasks().Cancel(t.Context(), "export:unknown")

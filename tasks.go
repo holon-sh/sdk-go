@@ -429,8 +429,8 @@ func (a *App) getTask(ctx context.Context, _ *mcp.ServerSession, params *taskPar
 	return answer, nil
 }
 
-func runTask(ctx context.Context, tool string, fn func() error) error {
-	if _, failed := executeBoundary(ctx, tool, func() (struct{}, error) { return struct{}{}, fn() }); failed != nil {
+func runTask(ctx context.Context, fn *offered, held *heldJob) error {
+	if _, failed := executeBoundary(ctx, fn.name, func() (any, error) { return fn.do(ctx, held) }); failed != nil {
 		return failed.rpcError(jsonrpc.CodeInvalidParams)
 	}
 	return nil
@@ -440,7 +440,7 @@ func runTask(ctx context.Context, tool string, fn func() error) error {
 func (a *App) cancelTask(ctx context.Context, _ *mcp.ServerSession, params *taskParams) (*cancelResult, error) {
 	j, held, err := a.lookupTask(ctx, params.TaskID)
 	if err == nil && j.cancel != nil && !held.ended() {
-		err = runTask(ctx, j.cancel.name, func() error { _, err := j.cancel.do(ctx, held); return err })
+		err = runTask(ctx, j.cancel, held)
 	}
 	if err != nil {
 		return nil, err
@@ -457,16 +457,11 @@ func (a *App) updateTask(ctx context.Context, _ *mcp.ServerSession, params *task
 	switch {
 	case held.state.Status != TaskInputRequired || said == nil || said.Action == "cancel":
 	case held.state.URL == "":
-		fn := j.updateFor(held.state)
-		err = runTask(ctx, fn.name, func() error {
-			if err := j.answer(held, said); err != nil {
-				return err
-			}
-			_, err := fn.do(ctx, held)
-			return err
-		})
+		if err = j.answer(held, said); err == nil {
+			err = runTask(ctx, j.updateFor(held.state), held)
+		}
 	case said.Action == "decline":
-		err = runTask(ctx, j.cancel.name, func() error { _, err := j.cancel.do(ctx, held); return err })
+		err = runTask(ctx, j.cancel, held)
 	}
 	if err != nil {
 		return nil, err
