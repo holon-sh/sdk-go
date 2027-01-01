@@ -260,6 +260,14 @@ func TestReturnedFile(t *testing.T) {
 			`{"type":"resource","resource":{"uri":"file:///q3%20orders.csv","mimeType":"text/csv","blob":"b3JkZQ=="}}],"resultType":"complete"}`,
 		{Size: 4}: `{"content":[{"type":"text","text":"file (application/octet-stream, 4 bytes)"},` +
 			`{"type":"resource","resource":{"uri":"file:///file","mimeType":"application/octet-stream","blob":"b3JkZQ=="}}],"resultType":"complete"}`,
+		{"shot.png", "image/png; charset=binary", 4}: `{"content":[{"type":"text","text":"shot.png (image/png, 4 bytes)"},` +
+			`{"type":"image","mimeType":"image/png","data":"b3JkZQ==","_meta":{"sh.holon/name":"shot.png"}}],"resultType":"complete"}`,
+		{"", "IMAGE/WEBP", 4}: `{"content":[{"type":"text","text":"file (image/webp, 4 bytes)"},` +
+			`{"type":"image","mimeType":"image/webp","data":"b3JkZQ=="}],"resultType":"complete"}`,
+		{"diagram.svg", "image/svg+xml", 4}: `{"content":[{"type":"text","text":"diagram.svg (image/svg+xml, 4 bytes)"},` +
+			`{"type":"resource","resource":{"uri":"file:///diagram.svg","mimeType":"image/svg+xml","blob":"b3JkZQ=="}}],"resultType":"complete"}`,
+		{"bad.png", "image/png; =bad", 4}: `{"content":[{"type":"text","text":"bad.png (image/png; =bad, 4 bytes)"},` +
+			`{"type":"resource","resource":{"uri":"file:///bad.png","mimeType":"image/png; =bad","blob":"b3JkZQ=="}}],"resultType":"complete"}`,
 	} {
 		result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Meta: undeclared, Name: "export", Arguments: in})
 		if err != nil {
@@ -267,8 +275,34 @@ func TestReturnedFile(t *testing.T) {
 		}
 		result.Meta = nil
 		if got, _ := json.Marshal(result); string(got) != want {
-			t.Errorf("result = %s", got)
+			t.Errorf("%+v: result = %s, want %s", in, got, want)
 		}
+	}
+
+	got, err := holontest.Call(t.Context(), client, exports, export{"shot.png", "image/png", 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, err := contents(t.Context(), got); err != nil || body != content(4) || got.Name != "shot.png" || got.MIMEType != "image/png" || got.Size != 4 {
+		t.Errorf("round-tripped image = %+v, body %q, err %v", got, body, err)
+	}
+
+	type entry struct{ name, mime, body string }
+	var actual []entry
+	for _, f := range files.Downloads(&mcp.CallToolResult{Content: []mcp.Content{
+		&mcp.TextContent{Text: "ignored"},
+		&mcp.ImageContent{Data: []byte("webp"), MIMEType: "image/webp", Meta: mcp.Meta{"sh.holon/name": "../../shot.webp"}},
+		&mcp.ImageContent{MIMEType: "image/gif", Meta: mcp.Meta{"sh.holon/name": 123}},
+		&mcp.AudioContent{Data: []byte("ID3"), MIMEType: "audio/mpeg", Meta: mcp.Meta{"sh.holon/name": "clip.mp3"}},
+	}}) {
+		body, err := contents(t.Context(), f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actual = append(actual, entry{f.Name, f.MIMEType, body})
+	}
+	if want := []entry{{"shot.webp", "image/webp", "webp"}, {"", "image/gif", ""}, {"clip.mp3", "audio/mpeg", "ID3"}}; !reflect.DeepEqual(actual, want) {
+		t.Errorf("Downloads = %+v, want %+v", actual, want)
 	}
 
 	closed.Store(false)

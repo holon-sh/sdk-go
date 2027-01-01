@@ -17,7 +17,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const Extension = "io.modelcontextprotocol/files"
+const (
+	Extension = "io.modelcontextprotocol/files"
+	NameMeta  = "sh.holon/name"
+)
 
 type File struct {
 	Name     string
