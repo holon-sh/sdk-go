@@ -263,9 +263,6 @@ type problemEnvelope struct {
 // is a JSON object (and returns nil data otherwise); for all other Holon problems it returns the problem object itself.
 // It returns an empty problemType for any other input.
 func parseProblem(raw json.RawMessage) (problemType string, data json.RawMessage) {
-	if jsontext.Value(raw).Kind() != jsontext.KindBeginObject {
-		return "", nil
-	}
 	var env problemEnvelope
 	if jsonv2.Unmarshal(raw, &env) != nil || !strings.HasPrefix(env.Type, problemTypePrefix) {
 		return "", nil
