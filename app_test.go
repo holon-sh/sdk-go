@@ -79,7 +79,7 @@ func TestOwner(t *testing.T) {
 	client := holontest.New(t, app)
 	if _, err := holontest.Call(t.Context(), client, who, struct{}{}); err == nil {
 		t.Error("signed-out caller got an owner")
-	} else if refused, ok := errors.AsType[*holon.ToolError](err); !ok || refused.Message != "Sign in first." {
+	} else if refused, ok := errors.AsType[*holon.CallError](err); !ok || refused.Message != "Sign in first." {
 		t.Errorf("signed-out error = %T %v", err, err)
 	}
 	if got, err := holontest.Call(t.Context(), client.With(holontest.As("ada")), who, struct{}{}); err != nil || got != "user:https://issuer.test:ada" {

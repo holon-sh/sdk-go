@@ -29,8 +29,6 @@ const (
 	deadHeartbeats = 3
 )
 
-type sinceKey struct{}
-
 // Event declares an event source, exposed on events/list and events/poll (never in tools/list).
 //
 // poll returns the rows after since, oldest first; when a subscriber starts from an empty table, since is "". Each Row
@@ -81,42 +79,57 @@ func newEventSource[In, Row any](
 	if err != nil {
 		return nil, err
 	}
-	run := func(label string, fn func(context.Context, In) (any, error)) mcp.ToolHandler {
-		return handler(label, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			in, err := decodeAndValidate[In](ctx, validateRaw, req.Params.Arguments, inputUnmarshalers)
-			if err != nil {
-				return nil, err
-			}
-			out, err := fn(ctx, in)
-			return &mcp.CallToolResult{StructuredContent: out}, err
-		})
-	}
 	return &eventSource{
 		listed: listedEvent{name, strings.TrimSpace(description), []string{"poll"}, inSchema, rowSchema},
-		now:    run(name+"'s now", func(ctx context.Context, in In) (any, error) { return now(ctx, in) }),
-		poll: run(name, func(ctx context.Context, in In) (any, error) {
-			since, _ := ctx.Value(sinceKey{}).(string)
-			rows, err := poll(ctx, in, since)
-			if err != nil {
-				return nil, err
-			}
-			encoded := make([]json.RawMessage, len(rows))
-			for i, row := range rows {
-				if encoded[i], err = jsonv2.Marshal(row, outputOptions); err != nil {
+		now: func(ctx context.Context, raw json.RawMessage) (string, error) {
+			return runEvent(ctx, name+"'s now", raw, validateRaw, now)
+		},
+		poll: func(ctx context.Context, raw json.RawMessage, since string) ([]json.RawMessage, error) {
+			return runEvent(ctx, name, raw, validateRaw, func(ctx context.Context, in In) ([]json.RawMessage, error) {
+				rows, err := poll(ctx, in, since)
+				if err != nil {
 					return nil, err
 				}
-				if err := validateRow(encoded[i]); err != nil {
-					return nil, fmt.Errorf("output validation error: %w", err)
+				encoded := make([]json.RawMessage, len(rows))
+				for i, row := range rows {
+					if encoded[i], err = jsonv2.Marshal(row, outputOptions); err != nil {
+						return nil, err
+					}
+					if err := validateRow(encoded[i]); err != nil {
+						return nil, fmt.Errorf("output validation error: %w", err)
+					}
 				}
-			}
-			return encoded, nil
-		}),
+				return encoded, nil
+			})
+		},
 	}, nil
 }
 
+func runEvent[In, Out any](
+	ctx context.Context,
+	label string,
+	raw json.RawMessage,
+	validateRaw func(json.RawMessage) error,
+	fn func(context.Context, In) (Out, error),
+) (Out, error) {
+	out, failed := executeBoundary(ctx, label, func() (Out, error) {
+		in, err := decodeAndValidate[In](ctx, validateRaw, normalizeArgs(raw), inputUnmarshalers)
+		if err != nil {
+			var zero Out
+			return zero, err
+		}
+		return fn(ctx, in)
+	})
+	if failed != nil {
+		return out, failed.rpcError(eventRefusedCode)
+	}
+	return out, nil
+}
+
 type eventSource struct {
-	listed    listedEvent
-	now, poll mcp.ToolHandler
+	listed listedEvent
+	now    func(context.Context, json.RawMessage) (string, error)
+	poll   func(context.Context, json.RawMessage, string) ([]json.RawMessage, error)
 }
 
 type listedEvent struct {
@@ -176,31 +189,27 @@ func (a *App) listEvents(context.Context, *mcp.ServerSession, *listEventsParams)
 }
 
 // pollEvents answers events/poll with the rows after a cursor, or without one with the cursor of the newest row.
-func (a *App) pollEvents(ctx context.Context, session *mcp.ServerSession, asked *pollEventsParams) (*pollEventsResult, error) {
+func (a *App) pollEvents(ctx context.Context, _ *mcp.ServerSession, asked *pollEventsParams) (*pollEventsResult, error) {
 	declared, _ := a.declared.Load(asked.Name)
 	source, ok := declared.(*eventSource)
 	if !ok {
 		return nil, &jsonrpc.Error{Code: -32023, Message: "There is no event " + asked.Name}
 	}
-	run := source.now
-	if asked.Cursor != nil {
-		since := *asked.Cursor
-		if since == beginning {
-			since = ""
+	if asked.Cursor == nil {
+		cursor, err := source.now(ctx, asked.Arguments)
+		if err != nil {
+			return nil, err
 		}
-		ctx, run = context.WithValue(ctx, sinceKey{}, since), source.poll
+		return &pollEventsResult{ResultType: "complete", Events: []occurrence{}, Cursor: cmp.Or(cursor, beginning), NextPollMs: 10_000}, nil
 	}
-	result, err := run(ctx, &mcp.CallToolRequest{Session: session, Params: &mcp.CallToolParamsRaw{Name: asked.Name, Arguments: asked.Arguments}})
+	since := *asked.Cursor
+	if since == beginning {
+		since = ""
+	}
+	rows, err := source.poll(ctx, asked.Arguments, since)
 	if err != nil {
 		return nil, err
 	}
-	if result.IsError {
-		return nil, &jsonrpc.Error{Code: -32024, Message: textContent(result)}
-	}
-	if asked.Cursor == nil {
-		return &pollEventsResult{ResultType: "complete", Events: []occurrence{}, Cursor: cmp.Or(result.StructuredContent.(string), beginning), NextPollMs: 10_000}, nil
-	}
-	rows := result.StructuredContent.([]json.RawMessage)
 	hasMore := asked.MaxEvents > 0 && len(rows) > asked.MaxEvents
 	if hasMore {
 		rows = rows[:asked.MaxEvents]

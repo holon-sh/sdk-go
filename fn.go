@@ -95,7 +95,7 @@ func (w *WriteFn[In, Out]) Idempotent() *WriteFn[In, Out] {
 }
 
 // Confirm asks the caller the question that fn returns, made by [Ask], before the function runs. fn gets the function's
-// input, and a [ToolError] from it refuses the call. A client that cannot ask gets an error, and the function does not run.
+// input, and a [FnError] from it refuses the call. A client that cannot ask gets an error, and the function does not run.
 func (w *WriteFn[In, Out]) Confirm(fn func(context.Context, In) (Question, error)) *WriteFn[In, Out] {
 	if fn == nil {
 		w.fn.app.record(fmt.Errorf("holon: %s Confirm was given a nil function", w.fn.name))
@@ -104,7 +104,7 @@ func (w *WriteFn[In, Out]) Confirm(fn func(context.Context, In) (Question, error
 	w.fn.mutate(func() {
 		w.fn.ask = func(ctx context.Context, req *mcp.CallToolRequest, in any) (*mcp.CallToolResult, error) {
 			if answer, _ := req.Params.InputResponses["confirm"].(*mcp.ElicitResult); answer != nil && answer.Action != "accept" {
-				return nil, &ToolError{Message: w.fn.name + " was not confirmed, so it did nothing."}
+				return nil, &FnError{Message: w.fn.name + " was not confirmed, so it did nothing."}
 			}
 			question, err := fn(ctx, in.(In))
 			if err != nil {
@@ -262,33 +262,40 @@ func (a *App) add(o *offered, missing bool, err error) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	o.serve = handler(o.name, o.call)
+	o.serve = o.call
 	o.publish()
 }
 
 func (o *offered) call(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	readable := false
-	in, err := o.decode(ctx, req.Params.Arguments, &readable)
-	if err != nil {
-		return nil, err
-	}
-	o.app.mu.Lock()
-	now := *o
-	o.app.mu.Unlock()
-	if now.ask != nil {
-		if asked, err := now.ask(ctx, req, in); asked != nil || err != nil {
-			return asked, err
+	req.Params.Arguments = normalizeArgs(req.Params.Arguments)
+	result, failed := executeBoundary(ctx, o.name, func() (*mcp.CallToolResult, error) {
+		readable := false
+		in, err := o.decode(ctx, req.Params.Arguments, &readable)
+		if err != nil {
+			return nil, err
 		}
+		o.app.mu.Lock()
+		now := *o
+		o.app.mu.Unlock()
+		if now.ask != nil {
+			if asked, err := now.ask(ctx, req, in); asked != nil || err != nil {
+				return asked, err
+			}
+		}
+		readable = true
+		result, err := now.do(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		if now.jobs != nil {
+			return now.jobs.pack(ctx, req, o, result)
+		}
+		return now.output.pack(ctx, result)
+	})
+	if failed != nil {
+		return failed.toolResult()
 	}
-	readable = true
-	result, err := now.do(ctx, in)
-	if err != nil {
-		return nil, err
-	}
-	if now.jobs != nil {
-		return now.jobs.pack(ctx, req, o, result)
-	}
-	return now.output.pack(ctx, result)
+	return result, nil
 }
 
 func (o *offered) do(ctx context.Context, in any) (any, error) {
@@ -307,8 +314,8 @@ func decodeAndValidate[In any](ctx context.Context, validateRaw func(json.RawMes
 	if v, ok := any(&in).(interface{ Validate() error }); ok && err == nil {
 		err = v.Validate()
 	}
-	if _, ok := errors.AsType[*ToolError](err); err != nil && !ok {
-		err = &ToolError{Message: "Input validation error: " + err.Error()}
+	if _, ok := errors.AsType[*FnError](err); err != nil && !ok {
+		err = &FnError{Message: "Input validation error: " + err.Error()}
 	}
 	return in, err
 }

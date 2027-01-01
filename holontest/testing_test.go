@@ -368,7 +368,7 @@ type window struct {
 
 func (w *window) Validate() error {
 	if w.From == "" {
-		return &holon.ToolError{Message: "from is empty", Data: map[string]any{"field": "from"}}
+		return &holon.FnError{Message: "from is empty", Data: map[string]any{"field": "from"}}
 	}
 	if w.From > w.To {
 		return errors.New("from is after to")
@@ -490,7 +490,7 @@ type unreadable struct{ error }
 func (unreadable) Unwrap() error { panic(secret) }
 
 func TestErrors(t *testing.T) {
-	refusal := &holon.ToolError{Message: "No such order.", Data: map[string]any{"code": "missing"}, Cause: errors.New(secret)}
+	refusal := &holon.FnError{Message: "No such order.", Data: map[string]any{"code": "missing"}, Cause: errors.New(secret)}
 	app := newApp()
 	fail := func(name string, run func() error) *holon.ReadFn[struct{}, struct{}] {
 		return app.Fn.Read(name, "Fail.", holon.Void(func(context.Context, struct{}) error { return run() }))
@@ -515,8 +515,15 @@ func TestErrors(t *testing.T) {
 			if said := fmt.Sprint(err); !strings.Contains(said, want) || strings.Contains(said, secret) {
 				t.Errorf("caller saw %v", err)
 			}
-			if refused, ok := errors.AsType[*holon.ToolError](err); ok == strings.Contains(want, "logs") || function.Name() == "refused" && !reflect.DeepEqual(refused.Data, refusal.Data) {
+			refused, ok := errors.AsType[*holon.CallError](err)
+			if ok == strings.Contains(want, "logs") {
 				t.Errorf("caller saw %#v", err)
+			}
+			if ok && function.Name() == "refused" && !reflect.DeepEqual(refused.Data, refusal.Data) {
+				t.Errorf("refused.Data = %#v, want %#v", refused.Data, refusal.Data)
+			}
+			if ok && function.Name() == "unallowed" && !reflect.DeepEqual(refused.Data, map[string]any{"type": "https://holonlabs.ai/problems/delegation-required"}) {
+				t.Errorf("unallowed.Data = %#v", refused.Data)
 			}
 			if !strings.Contains(logs.String(), secret) || function.Name() == "panicked" && !strings.Contains(logs.String(), "testing_test.go:") {
 				t.Errorf("logs = %q", logs.String())
@@ -533,7 +540,7 @@ func removal(app *holon.App) *holon.WriteFn[order, order] {
 		}).
 		Confirm(func(ctx context.Context, _ order) (holon.Question, error) {
 			if principal, _ := holon.Context(ctx).Principal(); principal.Subject != "ada" {
-				return holon.Question{}, &holon.ToolError{Message: "You have no such order."}
+				return holon.Question{}, &holon.FnError{Message: "You have no such order."}
 			}
 			return holon.Ask("Remove it?"), nil
 		})

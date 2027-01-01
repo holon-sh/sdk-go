@@ -94,10 +94,10 @@ type RequestContext struct {
 	Caller    *Caller `json:"caller"`
 }
 
-// Principal returns who is signed in, or a [ToolError] asking the caller to sign in first.
+// Principal returns who is signed in, or a [FnError] asking the caller to sign in first.
 func (c RequestContext) Principal() (*Principal, error) {
 	if c.principal == nil {
-		return nil, &ToolError{Message: "Sign in first."}
+		return nil, &FnError{Message: "Sign in first."}
 	}
 	return c.principal, nil
 }
@@ -122,7 +122,7 @@ func Context(ctx context.Context) RequestContext {
 }
 
 // Owner returns a stable identifier for who made the request ctx belongs to: "user:<issuer>:<subject>" for a signed-in
-// principal, or [Caller.Identifier] when an app called without one. If neither is present, it returns a [ToolError]
+// principal, or [Caller.Identifier] when an app called without one. If neither is present, it returns a [FnError]
 // asking the caller to sign in first.
 func Owner(ctx context.Context) (string, error) {
 	who := Context(ctx)
@@ -132,7 +132,7 @@ func Owner(ctx context.Context) (string, error) {
 	if who.Caller != nil {
 		return who.Caller.Identifier()
 	}
-	return "", &ToolError{Message: "Sign in first."}
+	return "", &FnError{Message: "Sign in first."}
 }
 
 var (

@@ -28,7 +28,7 @@ var prices = map[string]int{"tea": 450}
 func priceOf(_ context.Context, in Product) (int, error) {
 	cents, ok := prices[in.Item]
 	if !ok {
-		return 0, &holon.ToolError{Message: in.Item + " is not on sale."}
+		return 0, &holon.FnError{Message: in.Item + " is not on sale."}
 	}
 	return cents, nil
 }
