@@ -181,8 +181,21 @@ func embedFile(ctx context.Context, returned file.File) (*mcp.CallToolResult, er
 		return nil, err
 	}
 	name := cmp.Or(returned.Name, "file")
-	text := fmt.Sprintf("%s (%s, %d bytes)", name, returned.MIMEType, returned.Size)
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}, &mcp.EmbeddedResource{
+	var block mcp.Content = &mcp.EmbeddedResource{
 		Resource: &mcp.ResourceContents{URI: "file:///" + url.PathEscape(name), MIMEType: returned.MIMEType, Blob: data},
-	}}}, nil
+	}
+	shown := returned.MIMEType
+	if media, _, err := mime.ParseMediaType(returned.MIMEType); err == nil {
+		switch media {
+		case "image/png", "image/jpeg", "image/gif", "image/webp":
+			shown = media
+			var meta mcp.Meta
+			if returned.Name != "" {
+				meta = mcp.Meta{file.NameMeta: returned.Name}
+			}
+			block = &mcp.ImageContent{Data: data, MIMEType: media, Meta: meta}
+		}
+	}
+	text := fmt.Sprintf("%s (%s, %d bytes)", name, shown, returned.Size)
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}, block}}, nil
 }

@@ -48,20 +48,38 @@ func Reader(name, mimeType string, size int64, r io.Reader) File {
 	})
 }
 
-// Downloads returns the files in a tool's result: its embedded resources.
+// Downloads returns the files in a tool's result: its embedded resources, images, and audio.
 func Downloads(result *mcp.CallToolResult) []File {
 	var files []File
 	for _, content := range result.Content {
-		embedded, ok := content.(*mcp.EmbeddedResource)
-		if !ok || embedded.Resource == nil {
+		var name, mimeType string
+		var data []byte
+		switch part := content.(type) {
+		case *mcp.EmbeddedResource:
+			if part == nil || part.Resource == nil {
+				continue
+			}
+			held := part.Resource
+			data, mimeType = held.Blob, held.MIMEType
+			if data == nil {
+				data, mimeType = []byte(held.Text), cmp.Or(mimeType, "text/plain")
+			}
+			name, _ = url.PathUnescape(held.URI[:strings.IndexAny(held.URI+"?", "?#")])
+		case *mcp.ImageContent:
+			if part == nil {
+				continue
+			}
+			name, _ = part.Meta[file.NameMeta].(string)
+			data, mimeType = part.Data, part.MIMEType
+		case *mcp.AudioContent:
+			if part == nil {
+				continue
+			}
+			name, _ = part.Meta[file.NameMeta].(string)
+			data, mimeType = part.Data, part.MIMEType
+		default:
 			continue
 		}
-		held := embedded.Resource
-		data, mimeType := held.Blob, held.MIMEType
-		if data == nil {
-			data, mimeType = []byte(held.Text), cmp.Or(mimeType, "text/plain")
-		}
-		name, _ := url.PathUnescape(held.URI[:strings.IndexAny(held.URI+"?", "?#")])
 		files = append(files, file.New(name, mimeType, int64(len(data)), func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(bytes.NewReader(data)), nil
 		}))
